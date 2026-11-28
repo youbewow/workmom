@@ -20,7 +20,7 @@
 
 - 现在：
   - 面板余额改**实时**：`load_credits()` 先走 `fetch_credits_many()`，60 秒 TTL 内复用缓存，
-    过期才打官方接口 `POST https://www.codebuddy.cn/v2/billing/meter/get-user-resource`，
+    过期才打官方接口 `POST /v2/billing/meter/get-user-resource`（codebuddy.cn / workbuddy.cn 双域名轮试），
     对 `CycleCapacityRemainPrecise` 求和；接口取不到时回落旧快照，并在面板余额后标 `*` 表示非实时。
   - 守护主循环加 `keepalive_tick()`：距上次成功保活满 10 天，就把**全部账号**的凭证强制换新一轮，
     `access` 与 `refresh` 同时顺延，形成滚动续期，任何账号都不会走到 30 天硬墙。

@@ -487,7 +487,7 @@ curl -s http://127.0.0.1:18793/admin/model_health
 
 | 项 | 0.5.5 及以前 | 0.5.6 起 |
 | --- | --- | --- |
-| 数据来源 | `data/credits.json` 历史快照 | 官方 `POST /v2/billing/meter/get-user-resource` |
+| 数据来源 | `data/credits.json` 历史快照 | 官方 `POST /v2/billing/meter/get-user-resource`（`codebuddy.cn` / `workbuddy.cn` 双域名轮试） |
 | 写入时机 | 只有额度巡检命令 | 面板每次刷新按需触发 |
 | 缓存 | 无（快照即全部） | 60 秒 TTL（`CREDIT_LIVE_TTL`），过期才真打接口 |
 | 取不到时 | 直接显示旧值，无任何标记 | 回落旧快照，并在余额后标 `*` 表示非实时 |
