@@ -1208,6 +1208,11 @@ def main():
     handled = st.get("handled_6004_at") or 0
     try:
         while True:
+            # 0) 凭证保活：每 10 天全账号轮刷一次，滚动续期避免 refresh 过期失效
+            try:
+                WM.keepalive_tick(log=log)
+            except Exception as e:
+                log("!! 凭证保活异常: %s" % str(e)[:120])
             if "--once" in args:
                 pass
 

@@ -85,9 +85,29 @@ def read_json(path, default=None):
         return default if default is not None else {}
 
 
+CREDIT_STALE = set(); CREDIT_ASOF = {}
 def load_credits():
-    d = read_json(CREDIT_CACHE, {})
-    return {u: (v.get("credits") if isinstance(v, dict) else None) for u, v in d.items()}
+    """实时余额优先（官方 get-user-resource），取不到才回落 WorkDaddy 旧缓存。"""
+    out = {}; stale = set(); asof = {}
+    try:
+        many = WM.fetch_credits_many([u for u, _n in ACCOUNTS])
+    except Exception:
+        many = {}
+    for uid, _n in ACCOUNTS:
+        r = many.get(uid) or {}
+        c = r.get("credits")
+        if isinstance(c, (int, float)):
+            out[uid] = float(c); asof[uid] = int(r.get("at") or 0)
+        else:
+            stale.add(uid)
+    old = read_json(CREDIT_CACHE, {})
+    for u in stale:
+        v = old.get(u); c = (v.get("credits") if isinstance(v, dict) else None)
+        if isinstance(c, (int, float)):
+            out[u] = float(c)
+    CREDIT_STALE.clear(); CREDIT_STALE.update(stale)
+    CREDIT_ASOF.clear(); CREDIT_ASOF.update(asof)
+    return out
 
 
 def load_usage():
@@ -616,7 +636,7 @@ class App:
                 tags.append("now")
                 name = "▶ " + name
             iid = self.t1.insert("", "end", values=(
-                name, fmt_credits(cr), fmt_credits(total) if total else "0.00",
+                name, fmt_credits(cr) + ("*" if uid in CREDIT_STALE else ""), fmt_credits(total) if total else "0.00",
                 u["count"] if u["count"] else "未用过",
                 ("%d 个" % len(u["models"])) if u["models"] else "未用过", share, st_txt,
                 q_txt,
@@ -665,7 +685,7 @@ class App:
             self.mmodel[iid] = m
 
         # 统计条
-        self.stat_labels["total"].config(text=fmt_credits(total_credits))
+        self.stat_labels["total"].config(text=fmt_credits(total_credits) + ((" 旧缓存%d个" % len(CREDIT_STALE)) if CREDIT_STALE else ""))
         self.stat_labels["ok"].config(text="%d / %d" % (n_ok, len(ACCOUNTS)), fg=GREEN)
         self.stat_labels["limited"].config(text="%d 个" % n_lim, fg=RED if n_lim else MUTED)
         self.stat_labels["exhausted"].config(text="%d 个" % n_exh, fg=RED if n_exh else MUTED)

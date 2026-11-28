@@ -929,6 +929,13 @@ def refresh_token_of(auth):
         nxt["expiresAt"] = exp
         nxt["expiresIn"] = max(0, int((exp - now) / 1000))
     rexp = _norm_ts(data.get("refreshExpiresAt") or data.get("refresh_expires_at"))
+    if rexp is None:
+        # 上游只回 refreshExpiresIn（相对秒），必须据此重算，否则 refresh 到期时间不会顺延
+        try:
+            _ri = float(data.get("refreshExpiresIn") or data.get("refresh_expires_in") or 0)
+            rexp = now + int(_ri * 1000) if _ri > 0 else None
+        except Exception:
+            rexp = None
     if rexp:
         nxt["refreshExpiresAt"] = rexp
         nxt["refreshExpiresIn"] = max(0, int((rexp - now) / 1000))
@@ -1754,6 +1761,230 @@ def refresh_model_health(models=None, allow_switch=True, reason="manual", limit=
 
 
 # ------------------------------------------------------------------ 自检
+
+# ---------------------------------------------------------------- 实时余额（官方接口）
+CREDIT_PATH = "/v2/billing/meter/get-user-resource"
+CREDIT_LIVE_FILE = os.path.join(DATA, "credit-live-cache.json")
+CREDIT_LIVE_TTL = 60
+
+
+def credit_endpoints(token):
+    """余额接口地址：优先用 token 自带签发域，回落到配置域。"""
+    c = cfg()
+    host = _jwt_iss_origin(token)
+    hosts = [host] if host in ISSUER_HOSTS else [str(c["api_host"]).rstrip("/")]
+    if host not in ISSUER_HOSTS:
+        for h in ("https://www.codebuddy.cn", "https://www.workbuddy.cn"):
+            if h not in hosts:
+                hosts.append(h)
+    return [h + CREDIT_PATH for h in hosts]
+
+
+def _credit_data(payload):
+    """下钻到真正装 Accounts 的那层：data.Response.Data。"""
+    d = (payload or {}).get("data") or payload or {}
+    for _ in range(4):
+        if not isinstance(d, dict):
+            return {}
+        if d.get("Accounts") or d.get("accounts"):
+            return d
+        nxt = None
+        for k in ("Response", "Data", "data"):
+            if isinstance(d.get(k), dict):
+                nxt = d[k]
+                break
+        if nxt is None:
+            return d
+        d = nxt
+    return d if isinstance(d, dict) else {}
+
+
+def parse_credits(payload):
+    """解析 get-user-resource 响应，返回剩余额度合计（各资源包精确余量求和）。"""
+    data = _credit_data(payload)
+    accs = data.get("Accounts") or data.get("accounts") or []
+    total = 0.0
+    hit = False
+    unlimited = False
+    for a in accs:
+        if not isinstance(a, dict):
+            continue
+        if a.get("IsUnlimited") or a.get("isUnlimited"):
+            unlimited = True
+        for k in ("CycleCapacityRemainPrecise", "CycleCapacityRemain",
+                  "cycleCapacityRemainPrecise", "cycleCapacityRemain"):
+            v = a.get(k)
+            if v in (None, ""):
+                continue
+            try:
+                total += float(v)
+                hit = True
+            except Exception:
+                continue
+            break
+    if unlimited and not hit:
+        return None
+    return round(total, 2) if hit else None
+
+
+def load_credit_live():
+    try:
+        with open(CREDIT_LIVE_FILE, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def save_credit_live(d):
+    ensure_dirs()
+    _atomic_write(CREDIT_LIVE_FILE, json.dumps(d, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL):
+    """实时查单个账号余额。返回 {credits, at, from, err}；ttl 秒内复用缓存。"""
+    now = int(time.time())
+    store = load_credit_live()
+    ent = dict(store.get(uid) or {})
+    if (not force) and ent.get("at") and (now - int(ent["at"])) < ttl and ent.get("credits") is not None:
+        ent["from"] = "cache"
+        return ent
+    ok, tok, err = ensure_fresh_token(uid)
+    if not ok or not tok:
+        ent.update({"err": err or "无可用凭证", "from": "token"})
+        return ent
+    last = ""
+    for url in credit_endpoints(tok):
+        origin = "/".join(url.split("/")[:3])
+        headers = {
+            "accept": "application/json, text/plain, */*",
+            "content-type": "application/json",
+            "x-client-platform": "web",
+            "origin": origin,
+            "referer": origin + "/profile/plans-usage",
+            "authorization": "Bearer " + tok,
+            "x-user-id": str(uid or ""),
+            "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"),
+        }
+        req = urllib.request.Request(url, data=b"{}", method="POST", headers=headers)
+        try:
+            with _OPENER.open(req, timeout=20) as r:
+                body = r.read().decode("utf-8", "replace")
+                status = r.status
+        except urllib.error.HTTPError as e:
+            last = "HTTP %s" % e.code
+            continue
+        except Exception as e:
+            last = "%s: %s" % (type(e).__name__, str(e)[:80])
+            continue
+        try:
+            o = json.loads(body or "{}")
+        except Exception:
+            last = "非 JSON 响应"
+            continue
+        if o.get("code") not in (0, 200, None):
+            last = str(o.get("msg") or o.get("message") or ("code=%s" % o.get("code")))[:120]
+            continue
+        cr = parse_credits(o)
+        if cr is None:
+            last = "响应无额度字段"
+            continue
+        res = {"credits": cr, "at": now, "from": "live", "url": url, "err": ""}
+        store[uid] = res
+        try:
+            save_credit_live(store)
+        except Exception:
+            pass
+        return dict(res)
+    ent.update({"from": "fail", "err": last or "查询失败"})
+    return ent
+
+
+# ---------------------------------------------------------------- 凭证保活（固定周期）
+KEEPALIVE_FILE = os.path.join(DATA, "keepalive-state.json")
+KEEPALIVE_DAYS = 10
+
+
+def _auth_times(uid):
+    """读备份里的凭证时间：at=access 到期，rt=refresh 到期（毫秒）。"""
+    out = {"at": 0, "rt": 0}
+    try:
+        plain = decrypt_tree(read_raw(backup_path(uid)))
+        auth = dict(plain.get("auth") or {})
+        out["at"] = _norm_ts(auth.get("expiresAt") or auth.get("expires_at")) or 0
+        out["rt"] = _norm_ts(auth.get("refreshExpiresAt") or auth.get("refresh_expires_at")) or 0
+    except Exception:
+        pass
+    return out
+
+
+def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL):
+    """批量取余额：一次读缓存、一次落盘，只有过期项才真正打接口。"""
+    now = int(time.time())
+    store = load_credit_live()
+    out = {}
+    dirty = False
+    for uid in uids:
+        ent = dict(store.get(uid) or {})
+        if (not force) and ent.get("at") and (now - int(ent["at"])) < ttl and ent.get("credits") is not None:
+            ent["from"] = "cache"
+            out[uid] = ent
+            continue
+        one = fetch_credits(uid, force=True, ttl=0)
+        out[uid] = one
+        if one.get("credits") is not None:
+            dirty = True
+    if dirty:
+        try:
+            save_credit_live(load_credit_live())
+        except Exception:
+            pass
+    return out
+
+
+def keepalive_all(force=True, min_ttl_h=20):
+    """全账号轮刷凭证。force=True 时无视剩余有效期强制换新，实现滚动续期。"""
+    rows = []
+    for uid in list_backups():
+        b = _auth_times(uid)
+        ok, tok, err = ensure_fresh_token(uid, force=force, min_ttl_h=min_ttl_h)
+        a = _auth_times(uid)
+        rows.append({"uid": uid, "ok": bool(ok), "err": err or "",
+                     "atBefore": b["at"], "atAfter": a["at"],
+                     "rtBefore": b["rt"], "rtAfter": a["rt"]})
+    try:
+        ensure_dirs()
+        _atomic_write(KEEPALIVE_FILE, json.dumps(
+            {"last_at": int(time.time()), "last_rows": rows},
+            ensure_ascii=False, indent=2).encode("utf-8"))
+    except Exception:
+        pass
+    return rows
+
+
+def keepalive_loaded():
+    try:
+        with open(KEEPALIVE_FILE, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def keepalive_tick(interval_days=KEEPALIVE_DAYS, log=None):
+    """守护主循环调用：距上次成功保活超过 interval_days 天才执行一次。"""
+    st = keepalive_loaded()
+    last = int(st.get("last_at") or 0)
+    if last and (time.time() - last) < interval_days * 86400:
+        return None
+    rows = keepalive_all()
+    if log:
+        bad = [r for r in rows if not r["ok"]]
+        log("凭证保活 %d 个号，失败 %d 个%s" % (
+            len(rows), len(bad),
+            ("：" + ",".join(r["uid"][:8] for r in bad)) if bad else ""))
+    return rows
+
+
 if __name__ == "__main__":
     ensure_dirs()
     import_external_backups()
