@@ -1,4 +1,4 @@
-# workmom —— WorkBuddy 账号 / 模型 总控（自研，不依赖 WorkDaddy）
+﻿# workmom —— WorkBuddy 账号 / 模型 总控（自研，不依赖 WorkDaddy）
 
 一个本地小工具集，把 WorkBuddy 桌面端的「账号」和「模型」拆成两个互不干扰的维度来管：
 
@@ -489,7 +489,7 @@ curl -s http://127.0.0.1:18793/admin/model_health
 | --- | --- | --- |
 | 数据来源 | `data/credits.json` 历史快照 | 官方 `POST /v2/billing/meter/get-user-resource` |
 | 写入时机 | 只有额度巡检命令 | 面板每次刷新按需触发 |
-| 缓存 | 无（快照即全部） | 300 秒 TTL（`CREDIT_LIVE_TTL`），过期才真打接口 |
+| 缓存 | 无（快照即全部） | 60 秒 TTL（`CREDIT_LIVE_TTL`），过期才真打接口 |
 | 取不到时 | 直接显示旧值，无任何标记 | 回落旧快照，并在余额后标 `*` 表示非实时 |
 | 数值口径 | 各字段分别相加 | `CycleCapacityRemainPrecise` 求和 |
 
@@ -513,7 +513,7 @@ WorkBuddy 的凭证两条命：`access` 约 28 天、`refresh` 约 30 天。前�
 python -c "import workmom_core as WM, json; print(json.dumps(WM.keepalive_all(), ensure_ascii=False, indent=2))"
 ```
 
-想改周期或缓存时长的，改 `workmom_core.py` 顶部两个常量：`KEEPALIVE_DAYS = 10`、`CREDIT_LIVE_TTL = 300`。
+想改周期或缓存时长的，改 `workmom_core.py` 顶部两个常量：`KEEPALIVE_DAYS = 10`、`CREDIT_LIVE_TTL = 60`。
 
 ## 七、排障
 

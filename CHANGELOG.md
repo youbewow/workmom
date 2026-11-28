@@ -1,4 +1,4 @@
-# 更新记录
+﻿# 更新记录
 
 ## 0.5.6 — 2026-11-28
 
@@ -19,7 +19,7 @@
   3. `refresh_token_of()` 取的是 `access` 的到期字段，拿 access 的时间去判断 refresh，判据本身错了。
 
 - 现在：
-  - 面板余额改**实时**：`load_credits()` 先走 `fetch_credits_many()`，300 秒 TTL 内复用缓存，
+  - 面板余额改**实时**：`load_credits()` 先走 `fetch_credits_many()`，60 秒 TTL 内复用缓存，
     过期才打官方接口 `POST https://www.codebuddy.cn/v2/billing/meter/get-user-resource`，
     对 `CycleCapacityRemainPrecise` 求和；接口取不到时回落旧快照，并在面板余额后标 `*` 表示非实时。
   - 守护主循环加 `keepalive_tick()`：距上次成功保活满 10 天，就把**全部账号**的凭证强制换新一轮，
