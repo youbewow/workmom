@@ -478,6 +478,43 @@ curl -s http://127.0.0.1:18793/admin/model_health
 
 `--model-check` 退出码：`0` = 当前模型存活，`2` = 当前模型已下线（方便接进开机脚本/监控）。
 
+## 六·六、余额实时化与凭证保活（0.5.6 起）
+
+### 面板余额不再读旧账
+
+0.5.5 之前 `data/credits.json` 只在跑 `--quota-check` 时写一次，面板刷新只重读那份快照，从来不打接口。
+结果是余额可以停更几天甚至几周，面板显示的和真实用量彻底脱钩。
+
+| 项 | 0.5.5 及以前 | 0.5.6 起 |
+| --- | --- | --- |
+| 数据来源 | `data/credits.json` 历史快照 | 官方 `POST /v2/billing/meter/get-user-resource` |
+| 写入时机 | 只有额度巡检命令 | 面板每次刷新按需触发 |
+| 缓存 | 无（快照即全部） | 300 秒 TTL（`CREDIT_LIVE_TTL`），过期才真打接口 |
+| 取不到时 | 直接显示旧值，无任何标记 | 回落旧快照，并在余额后标 `*` 表示非实时 |
+| 数值口径 | 各字段分别相加 | `CycleCapacityRemainPrecise` 求和 |
+
+看到余额后带 `*` 不是 bug，是本轮没拿到官方响应、退回旧快照了。点「刷新」或等下一轮即可。
+
+### refresh 到期为什么必须滚动续期
+
+WorkBuddy 的凭证两条命：`access` 约 28 天、`refresh` 约 30 天。前者 WorkBuddy 自己会刷，
+但**库里的 `refreshExpiresAt` 只在扫码登录那一刻写一次**，到点就整号失效，8 个号就是 8 次重新扫码。
+
+0.5.6 起守护主循环每轮检查 `data/keepalive-state.json` 里的 `last_at`，距上次成功保活满 10 天，
+就把**全部账号**强制换一轮新凭证：`access` 与 `refresh` 同时顺延，任何账号都停在 30 天硬墙之内。
+
+- 修了 `refresh_token_of()` 的判据：以前拿 `access` 的到期字段去判断 `refresh`，判据本身是错的；
+- `ensure_fresh_token()` 换完 token 把新的 `refreshExpiresAt` 一并落库，续期才真正成立；
+- 每个号的 before/after 时间戳记进 `data/keepalive-state.json`，失败的号写守护日志。
+
+手动触发一轮全账号保活（不改配置、不动进程）：
+
+```bat
+python -c "import workmom_core as WM, json; print(json.dumps(WM.keepalive_all(), ensure_ascii=False, indent=2))"
+```
+
+想改周期或缓存时长的，改 `workmom_core.py` 顶部两个常量：`KEEPALIVE_DAYS = 10`、`CREDIT_LIVE_TTL = 300`。
+
 ## 七、排障
 
 | 现象 | 先看哪 |
@@ -504,6 +541,8 @@ curl -s http://127.0.0.1:18793/admin/model_health
 | 某个号明明没用过，面板却标「额度耗尽」 | 0.5.3 已修（旧快照不看 `reset_at` 就直接判满）。想当场核实：`python workmom_guard.py --quota-check --probe` 看它真实用了多少；若面板仍标红，先确认跑的是新进程（`stop_all.bat` 后重起），再删 `data/quota_probe_cache.json` 让巡检重探一轮 |
 | 点「刷新」没反应 | 0.5.3 起面板默认置顶；若关掉了置顶，按钮可能被别的窗口压住（点的是别的程序）。看 `data/panel_actions.log` 有没有新行：没有＝点击根本没进面板，把窗口切上来再点；有＝刷新已执行，看状态栏「手动第 N 次 · 耗时」 |
 | 响应头里 `X-WM-Quota-Percent` 突然没了 | 正常。0.5.3 起过期快照不再发（八成是当前号那条读数已跨过 `reset_at` 或超 TTL），等下一次成功请求会重新带上 |
+| 面板余额后面带 `*` | 正常，不是 bug。0.5.6 起余额改走官方实时接口，本轮没拿到响应就回落旧快照并打星标。点「刷新」重试；确认是否真卡住可 `curl -s http://127.0.0.1:18793/relay_state` 看该号 `credits` 的时间戳有没有更新 |
+| 多个号同一时间一起掉线、要重新扫码登录 | 0.5.5 及以前的老毛病：`refreshExpiresAt` 只在扫码时写一次，从不顺延，登录满约 30 天整批失效。0.5.6 起守护每 10 天给全部账号滚动续期一次，已掉线的号仍需手动重登一次，之后不会再集体失效。核实续期有没有跑：看 `data/keepalive-state.json` 的 `last_at` |
 | 日志里切号成功刚 10 秒就又报「额度 93% 超阈值但暂不动」 | 正常。切号瞬间反代进程还按旧号视角回 `/relay_state`，那几秒读到的仍是旧号残留读数；`current_quota` 有 uid 校验 + `quota_stale_since` 双重过滤，判不出当前号就 `None` 不动，不会瞎切。等反代刷新到新号即恢复（通常十几秒），想立刻确认跑 `--quota-check` |
 | 每轮输入 token 都很大，像历史被重发了一整遍 | 先确认瘦身是开着的：`curl -s http://127.0.0.1:18793/health` 看 `slim.enabled` 与 `slim.requests` 有没有在涨；再看响应头 `X-WM-Slim-Pct`（省了多少百分比）。如果 `saved_est_total` 一直是 0，多半是 `config.json` 里 `slim_enabled=false` 或进程没重启 |
 | 想确认「额度主动换号」到底判没判、为什么没换 | 跑 `python workmom_guard.py --quota-check`（零副作用，绝不切号）。它会逐条打印：阈值多少、当前号该模型已用多少、距上次换号多久、号池里有没有更干净的号，最后一句结论。四条件缺哪条一目了然 |

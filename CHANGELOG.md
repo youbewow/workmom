@@ -1,5 +1,36 @@
 # 更新记录
 
+## 0.5.6 — 2026-11-28
+
+**面板余额是九天前的账，refresh 到期从不顺延：号看着好好的，第 30 天集体掉线**
+
+0.5.5 之前余额只在跑 `--quota-check` 时才写一次快照，面板刷新只重读快照，从不打接口；
+同时 `refreshExpiresIn` 被 WorkBuddy 自己天天改，但库里 `refreshExpiresAt` 只在登录时写一次，
+到点全账号一起失效，没有任何地方去续它。
+
+- 现象一：面板上 8 个号的余额从 11-19 起一动不动，其中两个号实际已经花掉一半，面板仍显示满额；
+  点「刷新」也不变，重启也不变。
+- 现象二：`/relay_state` 里 `refresh` 剩余天数只减不增，登录满 30 天那天所有号同时掉线，
+  只能重新扫码登录（8 个号 = 8 次扫码）。
+- 根因：
+  1. `dashboard.load_credits()` 读的是 `data/credits.json` 历史快照，写它的只有额度巡检命令；
+  2. `ensure_fresh_token()` 只在 `access` 快过期时才换 token，换完只落 `expiresAt`，
+     `refreshExpiresAt` 原样保留 —— 滚动续期从根上不成立；
+  3. `refresh_token_of()` 取的是 `access` 的到期字段，拿 access 的时间去判断 refresh，判据本身错了。
+
+- 现在：
+  - 面板余额改**实时**：`load_credits()` 先走 `fetch_credits_many()`，300 秒 TTL 内复用缓存，
+    过期才打官方接口 `POST https://www.codebuddy.cn/v2/billing/meter/get-user-resource`，
+    对 `CycleCapacityRemainPrecise` 求和；接口取不到时回落旧快照，并在面板余额后标 `*` 表示非实时。
+  - 守护主循环加 `keepalive_tick()`：距上次成功保活满 10 天，就把**全部账号**的凭证强制换新一轮，
+    `access` 与 `refresh` 同时顺延，形成滚动续期，任何账号都不会走到 30 天硬墙。
+  - 修 `refresh_token_of()`：判据改为 `refreshExpiresAt`；`ensure_fresh_token()` 换 token 后
+    把新的 `refreshExpiresAt` 一并落库。
+  - 保活结果写 `data/keepalive-state.json`（每个号 before/after 时间戳），失败的号记日志。
+
+- 实测（2026-11-28）：手动跑一轮，8/8 号保活成功，`refresh` 到期从 11-28 顺延至 2026-12-28；
+  余额合计 25924.87，与官方控制台一致。
+
 ## 0.5.5 — 2026-11-19
 
 **体检只探前 6 个，流式降级不吭声：模型死了，台账却写了「存活」**
