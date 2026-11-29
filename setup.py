@@ -376,6 +376,9 @@ def write_config():
         "wd_dir": "",
         "default_model": "kimi-k3.1-pro",
         "checkin_concurrency": 3,
+        "restart_kill_foreign": False,
+        "restart_kill_portless": True,
+        "restart_fail_cooldown": 600,
     }
     for k, v in defaults.items():
         data.setdefault(k, v)
