@@ -2278,7 +2278,27 @@ def _health_extra():
                  "last": _SLIM_STAT.get("last") or {}},
         "model_health": _model_health_summary(),
         "usage": usage,
+        "wb_restart": _wb_restart_state(),
     }
+
+
+def _wb_restart_state():
+    """兜底重启的最近一次结果（workmom_core 落盘的 data/restart-state.json）。
+
+    有了它，面板和 /health 能直接看到"为什么没重启成功"，不用翻日志猜。
+    """
+    try:
+        st = WM.restart_state() or {}
+    except Exception:
+        return {}
+    if not st:
+        return {}
+    return {"at": st.get("at"),
+            "at_text": st.get("at_text"),
+            "ok": bool(st.get("ok")),
+            "port": st.get("port"),
+            "restart_fail_reason": st.get("restart_fail_reason") or "",
+            "detail": st.get("detail") or ""}
 
 
 PANEL_HTML = r"""<!doctype html>

@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -40,6 +41,9 @@ MODEL_FILE = os.path.join(DATA, "current_model.json")
 CONFIG_FILE = os.path.join(BASE, "config.json")
 LOG_FILE = os.path.join(LOGS_DIR, "workmom.log")
 KEY_PROBE_JS = os.path.join(DATA, "_keyprobe.js")
+# 兜底重启的结果落盘：成功时 restart_fail_reason 清空，失败时写明原因，
+# 面板 / /health 都能读到，不用再翻日志猜"为什么不重启"
+RESTART_STATE_FILE = os.path.join(DATA, "restart-state.json")
 
 APP_NAME = "workmom"
 
@@ -208,6 +212,11 @@ DEF = {
         "hy4-free", "hy4-preview", "hy3", "wb-lite",
     ],
     "checkin_concurrency": 3,
+    # ---- 兜底重启策略：只动属于本应用 CDP 端口的实例，别家的实例默认不碰 ----
+    "cdp_wait": 120,                  # 重启后等 CDP 就绪的上限（秒）
+    "restart_kill_foreign": False,    # 存在别的调试端口实例（如 WorkDaddy 的 9222）时也一起杀
+    "restart_kill_portless": True,    # 无调试端口的普通启动实例（手动双击起的）允许接管
+    "restart_fail_cooldown": 600,     # 重启失败后多少秒内不再重试，避免两个守护互相拉锯
 }
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -837,32 +846,278 @@ def seamless_switch(uid, reload=True, allow_restart=False):
     return False, {"error": info.get("error") or info2.get("error") or "切换失败", "fallback_tried": True}
 
 
-def restart_wb():
-    """兜底：重启 WorkBuddy（带 CDP 端口）。正常切号不需要。"""
+# -------------------------------------------------- WorkBuddy 进程归属（防互杀）
+_WB_PORT_RE = re.compile(r"--remote-debugging-port(?:=|\s+)(\d+)", re.I)
+_WB_PS_ARGS = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+
+
+def _wb_processes():
+    """枚举 WorkBuddy 进程并解析各自的调试端口。
+
+    返回 [{"pid": int, "port": int|None, "cmd": str, "is_main": bool, "port_known": bool}]。
+    is_main=False 的是 Electron 的 --type= 子进程；port_known=False 表示拿不到命令行
+    （PowerShell 被策略禁用等），这时无法判断归属，只能按"无端口实例"处理。
+    """
+    ps = ("@(Get-CimInstance Win32_Process -Filter \"Name='WorkBuddy.exe'\" | "
+          "ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; cmd=[string]$_.CommandLine } }) "
+          "| ConvertTo-Json -Compress -Depth 3")
+    raw = ""
+    try:
+        r = subprocess.run(_WB_PS_ARGS + [ps], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=30)
+        raw = (r.stdout or "").strip()
+    except Exception:
+        raw = ""
+    items = []
+    if raw:
+        try:
+            d = json.loads(raw)
+        except Exception:
+            d = None
+        if isinstance(d, dict):
+            d = [d]
+        if isinstance(d, list):
+            for it in d:
+                try:
+                    pid = int((it or {}).get("pid") or 0)
+                except Exception:
+                    continue
+                if pid <= 0:
+                    continue
+                cmd = str((it or {}).get("cmd") or "")
+                m = _WB_PORT_RE.search(cmd)
+                low = cmd.lower()
+                # Electron 渲染/GPU 等子进程带 --type=；app.asar 里的 daemon / sidecar 入口
+                # 是同一实例的附属进程（不带独立调试端口），都不算独立实例，
+                # 否则同一份 WorkBuddy 永远被判成 mixed
+                is_main = ("--type=" not in cmd) and ("app.asar" not in low)
+                items.append({"pid": pid, "cmd": cmd,
+                              "port": int(m.group(1)) if m else None,
+                              "is_main": is_main,
+                              "port_known": bool(cmd)})
+        if items:
+            return items
+    # 退路：PowerShell 不可用时 tasklist 只能给 PID，端口未知
+    try:
+        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe", "/NH"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=15)
+        for ln in (r.stdout or "").splitlines():
+            ln = ln.strip()
+            if not ln.lower().startswith("workbuddy.exe"):
+                continue
+            pid = 0
+            for tok in ln.split()[1:]:
+                t = tok.replace(",", "")
+                if t.isdigit():
+                    pid = int(t)
+                    break
+            if pid:
+                items.append({"pid": pid, "cmd": "", "port": None,
+                              "is_main": True, "port_known": False})
+    except Exception:
+        pass
+    return items
+
+
+def _fmt_procs(items, limit=5):
+    out = ["%d@%s" % (p["pid"], p["port"] if p["port"] else "-") for p in items[:limit]]
+    if len(items) > limit:
+        out.append("+%d" % (len(items) - limit))
+    return ",".join(out) if out else "(none)"
+
+
+def wb_instances(port=None):
+    """按端口归属给当前 WorkBuddy 主进程分类，返回 (state, items)。
+
+    state ∈ none / self / portless / foreign / mixed：
+    self=只有本应用端口的实例；foreign=只有别家端口的实例；
+    portless=只有不带调试端口的普通实例；mixed=几种混在一起。
+    """
+    c = {}
+    try:
+        c = cfg() if port is None else {}
+        port = int(port if port is not None else (c.get("cdp_port") or 9226))
+    except Exception:
+        port = 9226
+    mains = [p for p in _wb_processes() if p["is_main"]]
+    if not mains:
+        return "none", []
+    mine = [p for p in mains if p["port"] == port]
+    plain = [p for p in mains if p["port"] is None]
+    other = [p for p in mains if p["port"] not in (None, port)]
+    if sum(1 for g in (mine, plain, other) if g) > 1:
+        return "mixed", mains
+    if mine:
+        return "self", mains
+    if other:
+        return "foreign", mains
+    return "portless", mains
+
+
+def restart_state():
+    """读兜底重启的最近一次结果（含 restart_fail_reason）。"""
+    try:
+        with open(RESTART_STATE_FILE, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _save_restart_state(ok, reason="", detail="", port=None):
+    """落盘兜底重启结果：成功清空 restart_fail_reason，失败写具体原因。"""
+    rec = {"at": int(time.time()),
+           "at_text": time.strftime("%Y-%m-%d %H:%M:%S"),
+           "ok": bool(ok),
+           "port": int(port) if port else None,
+           "restart_fail_reason": "" if ok else str(reason or "unknown"),
+           "detail": str(detail or "")[:400]}
+    try:
+        ensure_dirs()
+        _atomic_write(RESTART_STATE_FILE, json.dumps(rec, ensure_ascii=False, indent=2))
+    except Exception as e:
+        log("写 restart-state.json 失败: %s" % e)
+    return rec
+
+
+def kill_workbuddy(port=None, kill_foreign=None, kill_portless=None, wait=25):
+    """按端口归属安全终止 WorkBuddy，返回 (ok, detail)。
+
+    只杀属于本应用 CDP 端口的实例，以及默认允许接管的无端口实例；带别家调试端口的
+    实例默认不碰，避免 WorkDaddy(9222) 与 workmom(9226) 互杀。taskkill 返回码与进程
+    复查都检查，杀不死就如实返回失败而不是当成功。
+    """
     c = cfg()
-    exe = c["wb_exe"]
-    if not os.path.exists(exe):
+    try:
+        port = int(port if port is not None else (c.get("cdp_port") or 9226))
+    except Exception:
+        port = 9226
+    if kill_foreign is None:
+        kill_foreign = bool(c.get("restart_kill_foreign", False))
+    if kill_portless is None:
+        kill_portless = bool(c.get("restart_kill_portless", True))
+    state, mains = wb_instances(port)
+    if state == "none":
+        return True, "no-process"
+    mine = [p for p in mains if p["port"] == port]
+    plain = [p for p in mains if p["port"] is None]
+    other = [p for p in mains if p["port"] not in (None, port)]
+    targets = list(mine)
+    if kill_portless:
+        targets += plain
+    if kill_foreign:
+        targets += other
+    if not targets:
+        return False, ("检测到 WorkBuddy 由别家端口占用（%s），不属于本应用端口 %d，未终止；"
+                       "确需接管请在 config.json 置 restart_kill_foreign=true"
+                       % (_fmt_procs(other + plain), port))
+    unknown_port = any(not p["port_known"] for p in targets)
+    for p in targets:
+        try:
+            r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(p["pid"])],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=30)
+            out = ((r.stdout or "") + (r.stderr or "")).strip()
+            if r.returncode != 0 and "not found" not in out.lower() \
+                    and "找不到" not in out and "没有" not in out:
+                log("!! taskkill PID %d 返回码 %s: %s" % (p["pid"], r.returncode, out[:160]))
+        except Exception as e:
+            log("!! taskkill PID %d 异常: %s: %s" % (p["pid"], type(e).__name__, e))
+    # 复查：目标 PID 必须全部消失，否则不能当成功
+    deadline = time.time() + max(int(wait), 5)
+    while True:
+        alive = {q["pid"] for q in _wb_processes()}
+        left = [p for p in targets if p["pid"] in alive]
+        if not left:
+            return True, "killed %s%s" % (_fmt_procs(targets),
+                                          "（端口未知，按无端口实例处理）" if unknown_port else "")
+        if time.time() >= deadline:
+            return False, "taskkill 后仍未退出: %s" % _fmt_procs(left)
+        time.sleep(1)
+
+
+def restart_wb(config=None, force=False):
+    """兜底：重启 WorkBuddy（带 CDP 端口）。正常切号不需要。
+
+    config 允许 guard 传入自己的配置；force=True 跳过失败冷却。只杀属于本应用端口的
+    实例；杀不死 / 起不来都写进 data/restart-state.json 的 restart_fail_reason。
+    """
+    c = dict(config) if config else cfg()
+    exe = str(c.get("wb_exe") or "")
+    try:
+        port = int(c.get("cdp_port") or 9226)
+    except Exception:
+        port = 9226
+    try:
+        wait_sec = int(c.get("cdp_wait") or 120)
+    except Exception:
+        wait_sec = 120
+    if not exe or not os.path.exists(exe):
+        detail = "WorkBuddy.exe 不存在: %s" % (exe or "(未配置)")
+        _save_restart_state(False, "exe_missing", detail, port)
+        log("!! 重启 WorkBuddy 中止：%s" % detail)
         return False
-    subprocess.run(["taskkill", "/F", "/IM", "WorkBuddy.exe"], capture_output=True, timeout=30)
-    time.sleep(3)
+    # 失败冷却：上一次没成，冷却期内不再重复杀+重启，避免和别家守护拉锯
+    # （guard 传进来的配置若没这几个键，一律回落到 DEF，不再默默退化成 0）
+    try:
+        cool = int(c.get("restart_fail_cooldown",
+                         DEF.get("restart_fail_cooldown") or 0) or 0)
+    except Exception:
+        cool = 0
+    st = restart_state()
+    if st and not st.get("ok") and cool > 0 and not force:
+        left = int(st.get("at") or 0) + cool - int(time.time())
+        if left > 0:
+            log("!! 上次重启失败（%s: %s），冷却中还剩 %ds，本次跳过"
+                % (st.get("restart_fail_reason"), str(st.get("detail"))[:120], left))
+            return False
+    ok, detail = kill_workbuddy(port)
+    if not ok:
+        _save_restart_state(False, "kill_blocked", detail, port)
+        log("!! 重启 WorkBuddy 中止：%s" % detail)
+        return False
+    log("   旧实例处理完成（%s），拉起 %s --remote-debugging-port=%d"
+        % (detail, os.path.basename(exe), port))
+    time.sleep(1.5)
     DETACHED = 0x00000008 | 0x00000200
     try:
-        subprocess.Popen([exe, "--remote-debugging-port=%d" % int(c["cdp_port"])],
+        subprocess.Popen([exe, "--remote-debugging-port=%d" % port],
                          close_fds=True, creationflags=DETACHED,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:
-        log("重启 WorkBuddy 失败: %s" % e)
+        detail = "%s: %s" % (type(e).__name__, str(e)[:160])
+        _save_restart_state(False, "spawn_failed", detail, port)
+        log("!! 启动 WorkBuddy 失败: %s" % detail)
         return False
-    deadline = time.time() + 120
-    while time.time() < deadline:
+    t0 = time.time()
+    next_proc_check = t0 + 20
+    while True:
         try:
-            with _OPENER.open("http://127.0.0.1:%d/json/version" % int(c["cdp_port"]), timeout=3) as r:
+            with _OPENER.open("http://127.0.0.1:%d/json/version" % port, timeout=3) as r:
                 r.read()
-            log("WorkBuddy 已重启，CDP 就绪")
+            secs = time.time() - t0
+            _save_restart_state(True, "", "cdp ready in %.1fs" % secs, port)
+            log("WorkBuddy 已重启，CDP %d 就绪（%.1fs）" % (port, secs))
             return True
         except Exception:
-            time.sleep(1)
-    return False
+            pass
+        now = time.time()
+        if now - t0 > wait_sec:
+            detail = "拉起后 %ds 内 CDP %d 未就绪" % (wait_sec, port)
+            _save_restart_state(False, "cdp_timeout", detail, port)
+            log("!! %s" % detail)
+            return False
+        # 启动 20s 后开始查进程：进程自己没了就别干等到超时
+        if now >= next_proc_check:
+            next_proc_check = now + 10
+            alive = [p for p in _wb_processes() if p["is_main"]]
+            if not any(p["port"] in (port, None) for p in alive):
+                detail = ("拉起后 %ds 进程已消失（当前实例 %s），未监听 CDP %d"
+                          % (int(now - t0), _fmt_procs(alive), port))
+                _save_restart_state(False, "wb_exited", detail, port)
+                log("!! WorkBuddy 启动后立即退出：%s" % detail)
+                return False
+        time.sleep(1)
 
 
 # ------------------------------------------------------------------ 凭证保活

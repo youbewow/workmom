@@ -987,7 +987,11 @@ class App:
             if ok:
                 self.msgq.put(("done", "✔ WorkBuddy 已带 CDP %d 重启完成" % int(WM.cfg()["cdp_port"]), GREEN))
             else:
-                self.msgq.put(("done", "重启失败，看 %s" % WM.LOG_FILE, RED))
+                st = WM.restart_state() if hasattr(WM, "restart_state") else {}
+                why = (st.get("restart_fail_reason") or "未知原因")
+                detail = str(st.get("detail") or "")
+                self.msgq.put(("done", "重启失败：%s%s（详见 %s）"
+                               % (why, ("｜" + detail[:80]) if detail else "", WM.LOG_FILE), RED))
         except Exception as e:
             self.msgq.put(("done", "重启炸了: %s: %s" % (type(e).__name__, e), RED))
 

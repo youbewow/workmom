@@ -1,5 +1,32 @@
 ﻿# 更新记录
 
+## 0.5.7 — 2026-11-29
+
+**兜底重启是"全杀"：WorkDaddy 和 workmom 互相以为对方死了，反复杀同一个 WorkBuddy**
+
+- 现象：WorkBuddy 窗口隔一阵自己消失又自己回来，事件日志里没有任何崩溃记录；
+  同时装着 WorkDaddy 的机器上尤其明显，两个守护各自的 CDP 探活都判"对方挂了"。
+- 根因：
+  1. `workmom_core.restart_wb()` 用 `taskkill /F /IM WorkBuddy.exe` 杀**全部**实例，
+     不分辨那个实例是谁拉起来的、带的是谁的调试端口；
+  2. 杀完直接 `Popen` 新实例，不看 `taskkill` 返回码——杀不死也当成功，然后白等 120 秒；
+  3. WorkDaddy 固定 9222、workmom 固定 9226，于是一个杀一个拉，窗口反复闪。
+
+- 现在：
+  - 重启前先枚举 WorkBuddy 进程并解析命令行里的 `--remote-debugging-port`，**端口等于自己的
+    `cdp_port` 才算自己的实例**；别家端口（9222 之类）默认不碰（`restart_kill_foreign=false`），
+    没带端口的普通实例默认接管（`restart_kill_portless=true`）。守护进程（daemon/sidecar 附属进程）
+    不算独立实例，避免误判成"多个实例抢占"。
+  - `taskkill` 返回码 + 进程复查双重校验，杀不干净直接失败返回，不再盲目拉起。
+  - 失败原因写 `data/restart-state.json`，并透到 `/health` / `/relay_state` 的 `wb_restart` 字段；
+    面板点「重启 WB(兜底)」失败时直接显示原因（`exe_missing` / `kill_failed` / `kill_blocked` /
+    `cdp_timeout` / `cooldown`）与细节，不再是"看日志去吧"。
+  - 新增 `restart_fail_cooldown`（默认 600 秒）：一次没成，冷却期内不再重复杀+拉，杜绝与别家守护拉锯。
+  - `workmom_guard.restart_wb()` 改为委托 `workmom_core.restart_wb(cfg, force=force)`，
+    全部重启路径共用同一套安全逻辑，不再各写一份。
+
+---
+
 ## 0.5.6 — 2026-11-28
 
 **面板余额是九天前的账，refresh 到期从不顺延：号看着好好的，第 30 天集体掉线**

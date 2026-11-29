@@ -182,6 +182,11 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
 - `+ 无感登录新号` = 生成官方 OAuth 链接并打开浏览器，登录完自动入库，全程不打断 WorkBuddy
 - `一键领全部积分` = 给所有号领当日积分（凭证过期会先自动 refresh）
 - `重启 WB(兜底)` = 只有无感切号失败、CDP 不可用时才用，会重启 WorkBuddy
+  - 0.5.7 起**只杀占着自己调试端口的实例**：别家端口（例如 WorkDaddy 的 9222）的实例一律不碰，
+    没带端口的普通实例才接管
+  - 杀不掉会明确报原因（`kill_failed`），不再"杀失败也照样拉起、白等 120 秒"；
+    失败原因落 `data/restart-state.json`，同步出现在 `/health` 的 `wb_restart` 里，
+    并在 `restart_fail_cooldown`（默认 600 秒）内不再重复尝试
 
 ## 四·五、模型选在哪、怎么接进 agent
 
@@ -220,6 +225,10 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
 | `relay_port` | `18793` | 反代监听端口（命令行参数优先） |
 | `default_model` | `kimi-k3.1-pro` | 兜底默认模型；真正生效的是 `data/current_model.json` |
 | `cdp_timeout_sec` | `300` | 单次 CDP 往返超时 |
+| `cdp_wait` | `120` | 兜底重启后等 CDP 就绪的最长秒数，超时记 `cdp_timeout` |
+| `restart_kill_foreign` | `false` | 带**别家**调试端口（如 WorkDaddy 的 9222）的实例要不要一起杀，默认不碰 |
+| `restart_kill_portless` | `true` | 没带调试端口的普通实例是否接管（杀掉并按自己的 `cdp_port` 重启） |
+| `restart_fail_cooldown` | `600` | 一次重启失败后多久内不再重复尝试（秒），`0` = 每次都试 |
 | `transport` | `auto` | `auto` 直连优先失败回落 / `direct` 只直连 / `cdp` 只走渲染进程 |
 | `max_concurrency` | `4` | 直连通道最大并发（超出排队） |
 | `direct_timeout_sec` | `600` | 直连单次请求总超时 |

@@ -69,6 +69,12 @@ DEF = {
     "wb_exe": "",
     "cdp_port": 9226,
     "cdp_wait": 120,
+    # 兜底重启的安全边界（与 workmom_core.DEF 保持一致）：
+    # 带别家调试端口的实例默认不碰，无端口的普通实例可以接管；
+    # 一次重启失败后冷却 10 分钟，避免和别家守护反复互杀。
+    "restart_kill_foreign": False,
+    "restart_kill_portless": True,
+    "restart_fail_cooldown": 600,
     # WorkDaddy（可选的切号退路工具，留空表示不用）
     "wd_dir": "",
     # 轮换队列：按额度由多到少、按最近使用由少到多排的
@@ -526,36 +532,38 @@ def do_switch_headless(cfg, uid, dry=False, allow_restart=False):
     return False, info2
 
 
-def restart_wb(cfg, dry=False):
-    """杀掉 WorkBuddy 全部进程，再带 CDP 参数重启，并等 9226 就绪。
-    仅作兜底：正常切号走 do_switch_headless，不需要重启。"""
-    exe = cfg["wb_exe"]
-    if not os.path.exists(exe):
-        log("!! WorkBuddy.exe 不存在: %s" % exe)
+def restart_wb(cfg, dry=False, force=False):
+    """兜底重启：委托核心模块按端口归属安全重启。
+
+    只杀属于本应用 CDP 端口的实例（带别家端口的实例默认不碰，避免和 WorkDaddy 互杀）；
+    taskkill 返回码、进程复查、失败原因落盘统一由 workmom_core 处理，
+    和面板 / server 共用同一套实现和同一份 restart-state.json。
+    """
+    exe = str(cfg.get("wb_exe") or "")
+    if not exe or not os.path.exists(exe):
+        detail = "WorkBuddy.exe 不存在: %s" % (exe or "(未配置)")
+        log("!! %s" % detail)
+        try:
+            import workmom_core as _wm
+            _wm._save_restart_state(False, "exe_missing", detail, cfg.get("cdp_port"))
+        except Exception:
+            pass
         return False
     if dry:
         log("[dry-run] 将重启 WorkBuddy: %s --remote-debugging-port=%d" % (exe, cfg["cdp_port"]))
         return True
-    subprocess.run(["taskkill", "/F", "/IM", "WorkBuddy.exe"],
-                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
-    time.sleep(3)
-    # 确认真的没了
-    for _ in range(10):
-        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe", "/NH"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
-        if "WorkBuddy.exe" not in (r.stdout or ""):
-            break
-        time.sleep(1)
     try:
-        DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen([exe, "--remote-debugging-port=%d" % cfg["cdp_port"]],
-                         close_fds=True, creationflags=DETACHED,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import workmom_core as _wm
     except Exception as e:
-        log("!! 启动 WorkBuddy 失败: %s" % e)
+        log("!! 核心模块不可用，无法重启 WorkBuddy: %s" % e)
         return False
-    log("   WorkBuddy 已重启，等 CDP %d ..." % cfg["cdp_port"])
-    return wait_cdp(cfg)
+    ok = _wm.restart_wb(cfg, force=force)
+    if not ok:
+        st = _wm.restart_state()
+        if st:
+            log("   重启未成功：%s（%s）" % (st.get("restart_fail_reason"),
+                                          str(st.get("detail"))[:160]))
+    return ok
 
 
 def wait_cdp(cfg):
