@@ -510,10 +510,27 @@ def reload_wb_page(cfg, uid="", wait=45):
 
 def do_switch_headless(cfg, uid, dry=False, allow_restart=False):
     """无感切号总入口：daemon API 优先，失败退自研 CDP 刷新，全程不杀 WorkBuddy。
-    allow_restart=True 时两条无感路都失败才退到重启（给无人值守的自动守护用）。"""
+    allow_restart=True 时两条无感路都失败才退到重启（给无人值守的自动守护用）。
+
+    0.5.8 起切之前先体检快照登录态：上游 401 的直接跳过该号，绝不写进官方登录位
+    —— 自动巡检半夜切到一个已注销的号，比不切更糟（当场掉线 + 号被清）。
+    """
     if dry:
         log("[dry-run] 无感切号到 %s（WorkDaddy API 优先，退自研 CDP 刷新）" % uid)
         return True, {"mode": "dry-run"}
+    try:
+        pr = WM.probe_backup_token(uid)
+    except Exception as e:
+        pr = {"alive": None, "msg": "%s: %s" % (type(e).__name__, str(e)[:100])}
+    if pr.get("alive") is False:
+        msg = "快照登录态已失效（%s），已跳过，请重新登录该号" % (pr.get("msg") or "上游 401")
+        log("!! 拒绝切到 %s：%s" % (uid[:8], msg))
+        return False, {"skip": "snapshot_stale", "error": msg,
+                       "need_relogin": True, "uid": uid}
+    if pr.get("alive") is None:
+        log("   快照 %s 体检没结论（%s），按原逻辑继续切" % (uid[:8], pr.get("msg") or "?"))
+    else:
+        log("   快照 %s 体检通过（%s，%sms）" % (uid[:8], pr.get("msg"), pr.get("ms")))
     ok, info = wd_api_switch(cfg, uid)
     if ok:
         log("   无感切号成功（WorkDaddy API，reloaded=%s）" % info.get("reloaded"))

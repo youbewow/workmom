@@ -1,5 +1,52 @@
 ﻿# 更新记录
 
+## 0.5.8 — 2026-12-02
+
+**切号前不看快照死活：一个被注销的号，能把健康的号一起带下线**
+
+- 现象：从 Liuzizi 切回主号，WorkBuddy 立刻掉登录，客户端日志一路
+  `business API 401 → [AuthRefresh] started → unauthorized → Logging out`；
+  更糟的是官方端发现凭证非法会清 `workbuddy-desktop.info`，于是**当前健康的那个号也被污染**，
+  只能重登。反复切 Liuzizi 就反复重演。
+- 根因：换号链路（`backup_current()` → `write_login_from_backup(uid)`）只校验备份文件里的
+  `account.uid` 跟目标 uid 一致，**从不问上游这份 token 还认不认**。快照里存的不是"过期凭证"，
+  而是**服务端已注销的会话**——JSON 结构完好、uid 也对、exp 还是未来时间，于是被原字节写回
+  官方登录位，WorkBuddy 一读就 401，接着自己登出、清文件。
+
+- 现在：写回前先体检，`0.5.8` 的三道闸。
+  1. **本地判定**：从快照解出 `auth`，取 `accessToken` 的 JWT `exp`（不是 JWT 就退回 `expiresAt`
+     归一化到毫秒）。已过期的不直接判死，先 `refresh`：refresh 还认这个号才算活（新的 accessToken
+     顺手回写快照），refresh 也被拒（401）就是被注销的死快照。
+  2. **上游判定**：未过期的打一发 `GET /v2/plugin/login/account`，带 `Authorization: Bearer <token>`
+     和 `x-domain`。有效 token 回 HTTP 200 + 业务码 12151（"没给 state"，属正常回包）；同一路径
+     换伪造 Bearer 立刻 401。**不耗额度、不发消息、不轮换凭证**，纯只读鉴权探测。
+  3. **三态结论**：`alive=True` 放行；`alive=False`（401/403、refresh 被拒、快照缺失、解密失败）
+     **抛 `SnapshotStaleError` 拒绝写回**，登录文件一个字节不动，并在 meta 里落
+     `stale / stale_reason / stale_at`；`alive=None`（超时、5xx、网络异常、体检关掉）
+     **不当作证据**，照原逻辑放行——绝不因为探不到就误杀一个好号。
+
+- 落到界面上：
+  - 面板双击切号失败时不再显示"无感切号没成"，而是直接说清楚：
+    「✘ 没切：X 的快照登录态已被服务端注销，写回去你现在就掉线，已拦住。要切它，先在 WorkBuddy 里
+    重新登录这个号。」
+  - 账号列表里被判死的号名字前带 `⚠` 并沿用限流配色，扫一眼就知道这号得重登，别再点。
+  - 守护进程自动巡检（`switch_next` / `try_one`）切之前同样体检，死号整条跳过并写日志
+    「!! 拒绝切到 xxxxxxxx：快照登录态已失效……」，不再半夜自己把自己切下线。
+  - 面板双击第二下的 force 语义**只表示"限流号也切"**，不跳过体检——手滑不该以掉线为代价；
+    真要硬写死号，走命令行 `--force`。
+
+- 新增配置（`data/config.json`，不写就是默认值）：
+  - `switch_probe`：默认 `true`，关掉即退回 0.5.7 的"只校验 uid"行为；
+  - `switch_probe_timeout`：默认 `10` 秒；
+  - `switch_probe_path`：默认 `/v2/plugin/login/account`。
+
+- 验证（沙盒里造场景跑，真实登录文件只做只读引用，跑完 sha 校验一字未变）：
+  健康快照 200 判活、伪造 token 401 判死、死快照写回被拦且 `.info` 字节未变、
+  `force=True` 才允许硬写、`seamless_switch` 返回 `need_relogin=True`、健康号完整切号成功
+  且 `stale` 标记被清、快照缺失/损坏/关闭体检三种边界各按预期走。18 项断言全过。
+
+---
+
 ## 0.5.7 — 2026-11-29
 
 **兜底重启是"全杀"：WorkDaddy 和 workmom 互相以为对方死了，反复杀同一个 WorkBuddy**

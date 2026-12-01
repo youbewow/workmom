@@ -217,6 +217,12 @@ DEF = {
     "restart_kill_foreign": False,    # 存在别的调试端口实例（如 WorkDaddy 的 9222）时也一起杀
     "restart_kill_portless": True,    # 无调试端口的普通启动实例（手动双击起的）允许接管
     "restart_fail_cooldown": 600,     # 重启失败后多少秒内不再重试，避免两个守护互相拉锯
+    # ---- 切号前快照体检（0.5.8）：失效快照一律拒绝写回，避免把官方登录位怼成掉线 ----
+    "switch_probe": True,             # 写回登录文件前先验快照 token 还活着没
+    "switch_probe_timeout": 10,       # 体检请求超时（秒）
+    # 体检端点：有效 token 返回 200（业务码 12151 属正常），失效 token 直接被网关打 401；
+    # 不耗额度、不发消息、不轮换凭证，是当前能找到的最轻的活性判据
+    "switch_probe_path": "/v2/plugin/login/account",
 }
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -642,8 +648,135 @@ def list_accounts():
 
 
 # ------------------------------------------------------------------ 无感切换
-def write_login_from_backup(uid):
-    """把备份文件原字节写回登录文件（真正的换号动作）。"""
+class SnapshotStaleError(RuntimeError):
+    """快照里的登录态已被上游判死（401），拒绝写回官方登录位。
+
+    为什么要有这个异常：写回一个服务端已注销的快照，等于当场把 WorkBuddy 踢下线；
+    更狠的是官方端发现凭证非法会清 auth 文件，反过来把健康账号的登录态也污染掉。
+    """
+
+
+def _jwt_exp_ms(tok):
+    """从 JWT 里抠 exp（毫秒）。抠不到（opaque token / 非 JWT）就返回 0。"""
+    try:
+        part = str(tok or "").split(".")
+        if len(part) < 2:
+            return 0
+        seg = part[1].replace("-", "+").replace("_", "/")
+        seg += "=" * ((4 - len(seg) % 4) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8", "replace"))
+        exp = payload.get("exp")
+        return int(float(exp) * 1000) if exp else 0
+    except Exception:
+        return 0
+
+
+def probe_backup_token(uid, timeout=None, use_network=None):
+    """切号前体检：这份快照里的登录态，上游现在还认不认？
+
+    返回 {"uid","alive","http","msg","source","ms","at","exp"}：
+      alive=True   上游认（HTTP 200），或已过期但 refresh 刚换回了新凭证
+      alive=False  上游明确不认（401/403），或本地已过期且 refresh 也被拒 —— 这份快照是死的
+      alive=None   说不清（超时 / 5xx / 网络异常 / 关掉了体检），不能当证据，调用方按原逻辑走
+
+    判据为什么用 /v2/plugin/login/account：
+      带有效 Bearer 打过去，网关 200 + 业务码 12151（没给 state，属正常回包）；
+      同一路径换成伪造 Bearer 立刻 401。既不耗额度、不发消息，也不轮换凭证 —— 只读鉴权探测。
+    """
+    out = {"uid": uid, "alive": None, "http": None, "msg": "", "source": "",
+           "ms": 0, "at": int(time.time()), "exp": 0}
+    t0 = time.time()
+
+    def _done(alive, msg="", source="", http=None):
+        out.update(alive=alive, msg=msg, source=source or out["source"], http=http)
+        out["ms"] = int((time.time() - t0) * 1000)
+        return out
+
+    src = backup_path(uid)
+    if not os.path.exists(src):
+        return _done(False, "快照文件不存在", "local")
+    out["source"] = "local"
+    try:
+        plain = decrypt_tree(read_raw(src)) or {}
+        auth = dict(plain.get("auth") or {})
+    except Exception as e:
+        # 解密不出来就写回一个坏文件，同样要拦
+        return _done(False, "快照解密失败: %s" % str(e)[:120], "local")
+
+    tok = _tv(auth, "accessToken", "access_token")
+    if not tok:
+        return _done(False, "快照里没有 accessToken", "local")
+
+    exp = _jwt_exp_ms(tok) or _norm_ts(auth.get("expiresAt") or auth.get("expires_at")) or 0
+    out["exp"] = exp
+    now_ms = int(time.time() * 1000)
+    if exp and exp <= now_ms:
+        # access token 已过期：只有 refresh 还认这个号才算活，否则就是被注销的死快照
+        out["source"] = "refresh"
+        try:
+            ok, nxt, err = refresh_token_of(auth)
+        except Exception as e:
+            ok, nxt, err = False, None, "%s: %s" % (type(e).__name__, str(e)[:100])
+        if not ok:
+            return _done(False, "凭证已过期且 refresh 被拒（%s）" % (err or "未知原因"), "refresh")
+        try:
+            update_backup_auth(uid, nxt)
+            out["source"] = "refresh"
+            return _done(True, "accessToken 已过期，refresh 成功并已回写快照", "refresh")
+        except Exception as e:
+            return _done(True, "refresh 成功（回写快照失败: %s）" % str(e)[:80], "refresh")
+
+    c = cfg()
+    if use_network is None:
+        use_network = bool(c.get("switch_probe", True))
+    if not use_network:
+        return _done(None, "已关闭网络体检（switch_probe=false），按原逻辑放行", "skip")
+    if timeout is None:
+        try:
+            timeout = float(c.get("switch_probe_timeout") or 10)
+        except Exception:
+            timeout = 10.0
+
+    host = str(c.get("api_host") or "").rstrip("/")
+    path = str(c.get("switch_probe_path") or "/v2/plugin/login/account")
+    hdr = {"accept": "application/json", "authorization": "Bearer " + tok}
+    dom = str(auth.get("domain") or "")
+    if dom:
+        hdr["x-domain"] = dom
+    out["source"] = "http"
+    try:
+        req = urllib.request.Request(host + path, method="GET", headers=hdr)
+        with _OPENER.open(req, timeout=timeout) as r:
+            body = r.read(600).decode("utf-8", "replace")
+            code = r.status
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read(600).decode("utf-8", "replace")
+        except Exception:
+            pass
+        code = e.code
+    except Exception as e:
+        return _done(None, "%s: %s（不算证据，放行）" % (type(e).__name__, str(e)[:110]), "http")
+
+    out["http"] = code
+    if code in (401, 403):
+        return _done(False, "上游拒绝该 token（HTTP %s）" % code, "http", code)
+    if code == 200:
+        # 200 里再兜一层：业务码要是 401 类，同样算死
+        if ("401" in body and "code" in body):
+            return _done(False, "上游回 200 但业务码判未授权", "http", code)
+        return _done(True, "上游认这枚 token（HTTP 200）", "http", code)
+    return _done(None, "HTTP %s 非鉴权类错误（不算证据，放行）" % code, "http", code)
+
+
+def write_login_from_backup(uid, force=False, probe=None):
+    """把备份文件原字节写回登录文件（真正的换号动作）。
+
+    0.5.8 起写回前先体检快照：上游判 401 就抛 SnapshotStaleError 拒绝写回，
+    把「切一下就连锁掉线、号还可能被注销」变成「一句话拦住，让你去重登」。
+    force=True 时跳过体检（面板上确认过要硬上，或命令行 --force）。
+    """
     src = backup_path(uid)
     if not os.path.exists(src):
         raise RuntimeError("账号备份不存在: %s" % uid)
@@ -653,6 +786,33 @@ def write_login_from_backup(uid):
     got = str(((obj or {}).get("account") or {}).get("uid") or "")
     if got and got != uid:
         raise RuntimeError("备份文件 uid 不匹配（%s != %s）" % (got[:8], uid[:8]))
+
+    if probe is None:
+        try:
+            probe = bool(cfg().get("switch_probe", True))
+        except Exception:
+            probe = True
+    if probe and not force:
+        r = probe_backup_token(uid)
+        if r.get("alive") is False:
+            reason = str(r.get("msg") or "上游 401")[:160]
+            try:
+                update_meta(uid, stale=True, stale_reason=reason, stale_at=int(time.time()))
+            except Exception:
+                pass
+            log("拒绝写回 %s：快照登录态已失效（%s）" % (uid[:8], reason))
+            raise SnapshotStaleError(
+                "该账号快照登录态已失效（%s）。写回去会让 WorkBuddy 当场掉登录，已拦住；"
+                "请重新登录这个号再切。" % reason)
+        if r.get("alive") is None:
+            log("快照 %s 体检没结论（%s），按原逻辑继续写回" % (uid[:8], r.get("msg")))
+        else:
+            try:
+                update_meta(uid, stale=False, stale_reason="")
+            except Exception:
+                pass
+            log("快照 %s 体检通过（%s，%sms）" % (uid[:8], r.get("msg"), r.get("ms")))
+
     cur = auth_file()
     try:
         if os.path.exists(cur):
@@ -814,8 +974,12 @@ def wd_api_switch(uid, timeout=180):
     return False, {"error": "WorkDaddy daemon 未监听"}
 
 
-def seamless_switch(uid, reload=True, allow_restart=False):
-    """无感切号总入口：自研写文件 + 自研 CDP 刷新；daemon 退路；不默认重启。"""
+def seamless_switch(uid, reload=True, allow_restart=False, force=False):
+    """无感切号总入口：自研写文件 + 自研 CDP 刷新；daemon 退路；不默认重启。
+
+    force=True 跳过写回前的快照体检（面板上二次确认过的强制切号走这里）。
+    快照被判死时返回 need_relogin=True，调用方据此提示「去重登」，不要重试。
+    """
     uid = str(uid or "").strip()
     if not uid:
         return False, {"error": "缺少 uid"}
@@ -824,7 +988,16 @@ def seamless_switch(uid, reload=True, allow_restart=False):
     t0 = time.time()
     try:
         backup_current()
-        write_login_from_backup(uid)
+        write_login_from_backup(uid, force=force)
+    except SnapshotStaleError as e:
+        log("拒绝切号 %s：%s" % (uid[:8], e))
+        nm = ""
+        try:
+            nm = str(account_summary(uid).get("nickname") or "")
+        except Exception:
+            nm = ""
+        return False, {"uid": uid, "error": str(e), "need_relogin": True,
+                       "stale": True, "nickname": nm}
     except Exception as e:
         log("写登录文件失败: %s" % e)
         return False, {"error": "写登录文件失败: %s" % str(e)[:160]}

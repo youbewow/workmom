@@ -625,6 +625,10 @@ class App:
                          checked_txt, status, ck, q_txt, qtip))
 
         rows.sort(key=lambda x: -x[0])
+        try:
+            _meta = WM.load_meta() or {}
+        except Exception:
+            _meta = {}
         for (total, uid, name, cr, u, st_txt, clear_at, checked_txt, status, ck,
              q_txt, qtip) in rows:
             share = ""
@@ -632,6 +636,10 @@ class App:
                 share = "%.0f%%" % (total / (total + cr) * 100) if (total + cr) else ""
             tag = "limited" if st_txt in ("限流中", "额度耗尽") else ("ok" if st_txt == "可用" else "")
             tags = [tag]
+            # 0.5.8：快照被判死（写回前体检 401）的号打醒目标记，别再去双击切它
+            if (_meta.get(uid) or {}).get("stale"):
+                name = "⚠ " + name
+                tags.append("limited")
             if uid == cur_uid:
                 tags.append("now")
                 name = "▶ " + name
@@ -785,8 +793,15 @@ class App:
             self.msgq.put(("bar", t, c))
         try:
             bar("1/3 备份当前登录态 → 写 %s 的登录文件 ……" % name)
+            # 注意：这里刻意不把 force 传成"跳过体检"。双击第二下的语义是"限流号也切"，
+            # 不是"明知快照已死也要写"——真死号写回去当场掉线，手滑一下代价太大。
             ok, info = WM.seamless_switch(uid)
             if not ok:
+                if info.get("need_relogin"):
+                    self.msgq.put(("done", "✘ 没切：%s 的快照登录态已被服务端注销，写回去你现在就掉线，"
+                                           "已拦住。要切它，先在 WorkBuddy 里重新登录这个号。"
+                                   % (info.get("nickname") or name), RED))
+                    return
                 self.msgq.put(("done", "无感切号没成：%s —— 想走老路就点右上「重启 WB(兜底)」"
                                % str(info.get("error") or info)[:150], RED))
                 return

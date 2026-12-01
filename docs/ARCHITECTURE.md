@@ -156,6 +156,9 @@ WorkBuddy 的 `.info` 登录文件不是明文，是一棵被信封加密过的�
 ## 七、无感切号（seamless_switch）
 
 ```
+probe_backup_token(uid)           0.5.8：写回前先问一句"上游还认这枚 token 吗"
+        ↓                         alive=True 放行 / alive=False 抛 SnapshotStaleError 收工
+        ↓                         alive=None（超时、5xx、体检关掉）不算证据，照原逻辑往下走
 write_login_from_backup(uid)      把目标号的 .info 写成当前 auth 文件
         ↓
 清掉页面 URL 里的 accountSnapshot  否则 reload 完还是老号（这一步最容易漏）
@@ -166,6 +169,23 @@ wb_profile() 校验当前 uid          确认真的换过来了
 ```
 
 全程 WorkBuddy 主进程不重启。失败时才退到 `wd_api_switch`（WorkDaddy API）或 `restart_wb()` 兜底。
+
+**为什么 0.5.8 非要在写回前加这一道**：`.info` 里的 `auth` 有三种状态，长得完全不一样——
+
+| 状态 | JSON 结构 | uid | JWT `exp` | 写回后果 |
+| --- | --- | --- | --- | --- |
+| 正常 | 完好 | 对 | 未来 | 切号成功 |
+| accessToken 过期 | 完好 | 对 | 已过 | 官方自己 refresh，一般也能成功 |
+| **会话被服务端注销** | **完好** | **对** | **未来** | **401 → 官方登出 → 清 auth 文件 → 当前号一起没了** |
+
+第三行是 0.5.7 及之前唯一没防住的：它骗过了所有本地校验（结构对、uid 对、时间没到），
+只能靠上游一次真实请求分辨。体检端点选 `GET /v2/plugin/login/account`——
+有效 token 回 200（业务码 12151 "没给 state"，是正常回包），同一路径换伪造 Bearer 立刻 401，
+**不耗额度、不发消息、不轮换凭证**（`/v2/chat/completions` 那类会花额度，不能拿来做体检）。
+
+判定顺序是「先本地、再上游」：JWT `exp` 已过的不直接判死，先走 `refresh_token_of()`——
+refresh 还认这个号就说明只是 accessToken 到期（新的顺手回写快照），refresh 也被拒（401）才是真死。
+
 
 ## 八、无感登录（OAuth）
 

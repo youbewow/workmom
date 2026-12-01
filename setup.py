@@ -379,6 +379,9 @@ def write_config():
         "restart_kill_foreign": False,
         "restart_kill_portless": True,
         "restart_fail_cooldown": 600,
+        "switch_probe": True,                                      # 0.5.8：切号前体检快照，401 拒绝写回
+        "switch_probe_timeout": 10,
+        "switch_probe_path": "/v2/plugin/login/account",
     }
     for k, v in defaults.items():
         data.setdefault(k, v)
