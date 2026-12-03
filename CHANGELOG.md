@@ -1,5 +1,33 @@
 ﻿# 更新记录
 
+## 0.6.0 — 2026-12-04
+**把 WorkDaddy 的「积分有效过期时间」和「派喵喵去旅游」搬进来，面板配色对标 WorkDaddy**
+
+移植方式：抽 WorkDaddy（`credit-segments.js` / `account-credit-cache.js` / `credit-rotation.js` / `growth-daily.js`）的接口逻辑，重写成 workmom 自己的模块。**不依赖 WorkDaddy 的进程、脚本、数据目录**，它卸了 workmom 照样跑。
+
+**积分有效期（能看清哪天过期，还会照着它挑号）**
+- 余额不再只有总额：`extract_credit_segments()` 从余额响应里抽出每段资源明细（余额 / `expiresAt` / 来源编码 / 不限量标记），`merge_credit_segments()` 合并同到期日的段，`nearest_expiry()` / `credit_expiry_days()` / `summarize_credit_days()` 出最近到期与到期分桶。
+- `总额 = Σ 段` 恒等：拿不到分段时补一段 `source="other"`、到期未知的兜底，面板不会出现「有余额但没段」。
+- 缓存命中条件收紧为「新鲜 + `credits is not None` + **有 `segments` 字段**」，旧结构缓存不再被误判成完整数据（这是「面板能看到余额但看不到到期日」的真正原因）。
+- 切号排序接上到期：`workmom_guard._credit_expiry_map()` 读本地积分缓存（零上游请求、零 token），`_queue_quota_rank()` 在同额度档内按最近到期升序，到期未知/不限量排最后；日志 note 变成 `无缓存 · 0.8天到期`。`credit_expiry_first=false` 可退回只看额度。
+- 面板新增：列「积分最近到期」（`exp1/exp7/exp30/exp99` 四级高亮，`credit_expiry_warn_days` 内标红）、统计条「24h内过期 / 7天内过期」、按钮「积分到期分布」（分桶条形 + 按到期排序的账号表 + 合计）。
+
+**喵喵去旅游（成长中心 buddy）**
+- 核心接口：`buddy_probe()` / `buddy_snapshot()` / `buddy_snapshot_many()` / `buddy_depart()` / `buddy_claim()` / `buddy_run_many()`；覆盖 status / info / list / switch / travel config / depart / claim，域名自动探测（token issuer + `www.workbuddy.cn` / `www.codebuddy.cn`）。
+- 面板新增：按钮「一键派喵喵旅游」「领喵喵礼物」、列「喵旅行」（在家待着 / 旅行中 X 分钟 / 可领礼物）、统计条「喵旅行在途·待领」。批量动作走后台线程，按钮防重入，完成后回状态栏并自动刷新。
+- 修掉两个会让人误判的坑：
+  1. **HTTP 403 不等于凭证失效**：上游对「还没到站」也回 403（`{"code":403,"msg":"not arrived yet"}`）。旧实现把 401/403 一律判成「凭证失效→去重新登录」，9 个号全报错。现在先读 body 的 `msg`，只有 401 或 403 且含 token/auth/expired/login/unauthor/forbidden/鉴权/登录/过期 等字样才判失效，其他 403 当业务提示继续。
+  2. **「没到站 / 无可领奖励」不算失败**：`not arrived yet`、`no unclaimed travel` 统一按 `skip=True` 处理，提示「还没回站，预计 MM-DD HH:MM 回来」，不污染 ok/bad 计数。
+
+**界面对标 WorkDaddy**
+- 配色换成 WorkDaddy 暗色系：`BG=#0a0a0c`、`PANEL=#131316`、`HEAD=#1b1b20`、`FG=#e6e6e9`、`MUTED=#9a9aa2`、`LINE=#2c2c33`、`ACCENT=#7f77dd`、`BLUE=#62a8ff`、`CYAN=#3ff3e3`、`YELLOW=#f0a347`、`RED=#e64c4c`、`GREEN=#22c55e`；散落的旧 Catppuccin 硬编码色（`#45475a` / `#313244`）统一换成常量。
+- 账号表 12 列 → 14 列；窗口默认 `1420x820`、最小 `1180x680`。
+- 「积分到期分布」弹窗初版挂在 `DIM` 这个不存在的颜色常量上（`NameError` 被 Tk 回调吞掉，窗口一闪就没）。改用 `HEAD`。
+
+**配置新增**：`credit_segment_body` / `credit_expiry_warn_days` / `credit_expiry_first`（core + guard）、`growth_host` / `buddy_ttl` / `buddy_concurrency`；`setup.py` 默认值、`config.example.json`、README「四、面板怎么用」「五·五、配置项速查」「六·七、积分有效期与喵喵旅行」同步。
+
+**验证**：`py_compile` 四个模块全过；9 个号真实余额 `总额 == Σ 段` diff=0，分桶 `h24≈635 / d7≈2529 / d30≈21876 / later≈4881`；`buddy_depart()` 实测返回 `ok=true, msg=已派去 异人之下, state=traveling`，再查状态 `traveling`；切号排序实测 `0.8天到期` 的号排在 `13.9天到期` 之前；面板实截图确认新按钮/新列/新配色。
+
 ## 0.5.8 — 2026-12-02
 
 **切号前不看快照死活：一个被注销的号，能把健康的号一起带下线**

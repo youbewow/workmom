@@ -382,6 +382,13 @@ def write_config():
         "switch_probe": True,                                      # 0.5.8：切号前体检快照，401 拒绝写回
         "switch_probe_timeout": 10,
         "switch_probe_path": "/v2/plugin/login/account",
+        # 0.6.0：移植 WorkDaddy 的「积分有效过期时间」与「派喵喵去旅游」
+        "credit_segment_body": True,        # 查余额带上资源明细，否则拿不到每段积分的到期日
+        "credit_expiry_warn_days": 7,       # 多少天内到期算「快过期」，面板高亮 + 切号优先
+        "credit_expiry_first": True,        # 切号时优先烧快到期的积分
+        "growth_host": "",                  # 成长中心域名，留空自动探测官方双域名
+        "buddy_ttl": 90,                    # 喵喵旅行状态缓存秒数
+        "buddy_concurrency": 3,             # 批量派喵喵 / 批量领礼物的并发数
     }
     for k, v in defaults.items():
         data.setdefault(k, v)

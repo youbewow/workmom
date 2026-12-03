@@ -223,6 +223,13 @@ DEF = {
     # 体检端点：有效 token 返回 200（业务码 12151 属正常），失效 token 直接被网关打 401；
     # 不耗额度、不发消息、不轮换凭证，是当前能找到的最轻的活性判据
     "switch_probe_path": "/v2/plugin/login/account",
+    # ---- 积分有效期（0.6.0）：按资源包解析每段积分的到期日，跟 WorkDaddy 一个口径 ----
+    "credit_expiry_warn_days": 7,     # 多少天内到期算"快过期"，面板高亮 + 优先消耗排序用
+    "credit_segment_body": True,      # 查余额时带上资源明细查询体（不带只能拿到总余额，看不到到期日）
+    # ---- 派喵喵去旅游（0.6.0）：成长中心 Buddy 旅行，接口口径照 WorkDaddy ----
+    "growth_host": "",                # 成长中心域名，留空则按 token issuer + 官方双域名自动探测
+    "buddy_ttl": 90,                  # 旅行状态缓存秒数
+    "buddy_concurrency": 3,           # 批量查/批量派时的并发数
 }
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -2255,6 +2262,267 @@ def parse_credits(payload):
     return round(total, 2) if hit else None
 
 
+# ================================================================ 积分有效期（0.6.0）
+# 口径对齐 WorkDaddy scripts/credit-segments.js：一个账号下可能挂着多个资源包，
+# 每包的余量 / 总额 / 到期时间各自独立。过期时间取候选字段里"最早的非空值"——
+# 月度基础包同时有扣费有效期（DeductionEndTime）和计费周期结束（CycleEndTime），
+# 积分只在两者交集内可用，取最早才不会被月底清零坑到。
+
+SEG_REMAIN_KEYS = (
+    "SlicePeriodCapacityRemainPrecise", "SlicePeriodCapacityRemain",
+    "CycleCapacityRemainPrecise", "CycleCapacityRemain",
+    "CapacityRemainPrecise", "CapacityRemain",
+    "RemainPrecise", "Remain", "Remaining", "Balance",
+)
+SEG_TOTAL_KEYS = (
+    "SlicePeriodCapacitySizePrecise", "SlicePeriodCapacitySize",
+    "CycleCapacitySizePrecise", "CycleCapacitySize",
+    "CycleCapacityPrecise", "CycleCapacity",
+    "CapacityPrecise", "Capacity",
+    "TotalCapacityPrecise", "TotalCapacity", "PackageCapacity", "Quota", "Amount",
+)
+SEG_EXPIRY_KEYS = (
+    "DeductionEndTime", "ExpiredTime", "SlicePeriodEndTime", "PackageEndTime",
+    "EndTime", "CycleEndTime", "ExpireTime", "ExpirationTime",
+    "ValidEndTime", "ValidPeriodEndTime", "EndAt", "ExpireAt",
+)
+SEG_CODE_KEYS = (
+    "PackageCode", "packageCode", "PackageName", "packageName",
+    "ResourceID", "resourceId", "ResourceCode", "ProductCode",
+    "SlicePeriodID", "slicePeriodId",
+)
+
+
+def parse_timestamp(v):
+    """把后端各种形态的时间戳统一成毫秒。数字按秒/毫秒自适应，字符串按本地时间解析。"""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        n = float(v)
+        if n <= 0:
+            return None
+        return int(n * 1000) if n < 1e12 else int(n)
+    s = str(v).strip()
+    if not s or s.lower() in ("0", "-", "null", "none", "nan"):
+        return None
+    if s.replace(".", "", 1).isdigit():
+        try:
+            n = float(s)
+        except Exception:
+            return None
+        if n <= 0:
+            return None
+        return int(n * 1000) if n < 1e12 else int(n)
+    t = s.replace("/", "-").strip()
+    if "T" in t:
+        base = t.split("+")[0].rstrip("Z").split(".")[0]
+        fmts = ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M")
+    else:
+        base = t
+        fmts = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d")
+    for f in fmts:
+        try:
+            return int(time.mktime(time.strptime(base, f)) * 1000)
+        except Exception:
+            continue
+    return None
+
+
+def _first_number(item, keys):
+    for k in keys:
+        v = item.get(k) if isinstance(item, dict) else None
+        if v in (None, "", "-"):
+            continue
+        try:
+            return float(v)
+        except Exception:
+            continue
+    return None
+
+
+def _first_text(item, keys):
+    for k in keys:
+        v = item.get(k) if isinstance(item, dict) else None
+        if v in (None, "", "-"):
+            continue
+        return str(v)
+    return ""
+
+
+def _earliest_timestamp(item, keys):
+    best = None
+    for k in keys:
+        ts = parse_timestamp((item or {}).get(k))
+        if ts is None:
+            continue
+        if best is None or ts < best:
+            best = ts
+    return best
+
+
+def _credit_accounts(payload):
+    data = _credit_data(payload)
+    accs = data.get("Accounts") or data.get("accounts") or []
+    return accs if isinstance(accs, list) else []
+
+
+def _credit_unlimited(payload):
+    for a in _credit_accounts(payload):
+        if isinstance(a, dict) and (a.get("IsUnlimited") or a.get("isUnlimited")):
+            return True
+    return False
+
+
+def _credit_bodies():
+    """余额查询的请求体候选：先资源明细体，再空体兜底。"""
+    out = []
+    try:
+        if cfg().get("credit_segment_body", True):
+            now = time.localtime()
+            end = time.localtime(time.time() + 101 * 365 * 86400)
+            body = {
+                "PageNumber": 1,
+                "PageSize": 100,
+                "ProductCode": "p_tcaca",
+                "Status": [0, 3],
+                "PackageEndTimeRangeBegin": time.strftime("%Y-%m-%d %H:%M:%S", now),
+                "PackageEndTimeRangeEnd": time.strftime("%Y-%m-%d %H:%M:%S", end),
+            }
+            out.append(json.dumps(body).encode("utf-8"))
+    except Exception:
+        pass
+    out.append(b"{}")
+    return out
+
+
+def extract_credit_segments(accounts, source="meter"):
+    """把一个账号下的资源包展开成积分段：每段带余量、总额、到期毫秒。"""
+    out = []
+    for acc in accounts or []:
+        if not isinstance(acc, dict):
+            continue
+        details = acc.get("SlicePeriodUsageDetails") or acc.get("slicePeriodUsageDetails") or []
+        items = []
+        if isinstance(details, list) and details:
+            for d in details:
+                if isinstance(d, dict):
+                    merged = dict(acc)
+                    merged.update(d)
+                    items.append(merged)
+        else:
+            items.append(acc)
+        for it in items:
+            remain = _first_number(it, SEG_REMAIN_KEYS)
+            if remain is None or remain <= 0:
+                continue
+            total = _first_number(it, SEG_TOTAL_KEYS)
+            out.append({
+                "remaining": round(float(remain), 2),
+                "total": round(float(total), 2) if total is not None else None,
+                "expiresAt": _earliest_timestamp(it, SEG_EXPIRY_KEYS),
+                "source": source,
+                "packageCode": _first_text(it, SEG_CODE_KEYS),
+            })
+    return out
+
+
+def sort_credit_segments(segments):
+    """按到期时间升序，到期时间未知的排最后（这种段无法判断新旧，只能垫底）。"""
+    segs = [s for s in (segments or []) if isinstance(s, dict)]
+    return sorted(segs, key=lambda s: (
+        1 if s.get("expiresAt") is None else 0,
+        s.get("expiresAt") or 0,
+        -(s.get("remaining") or 0)))
+
+
+def merge_credit_segments(segments):
+    """同包同到期时间的多行合并成一行，避免面板上同一天到期被拆成七八段。"""
+    buckets = {}
+    order = []
+    for s in sort_credit_segments(segments):
+        key = (s.get("packageCode") or s.get("source") or "", s.get("expiresAt"))
+        if key not in buckets:
+            buckets[key] = {"remaining": 0.0, "total": 0.0, "hasTotal": False,
+                            "expiresAt": s.get("expiresAt"),
+                            "source": s.get("source") or "",
+                            "packageCode": s.get("packageCode") or ""}
+            order.append(key)
+        b = buckets[key]
+        b["remaining"] = round(b["remaining"] + float(s.get("remaining") or 0), 2)
+        if s.get("total") is not None:
+            b["total"] = round(b["total"] + float(s.get("total") or 0), 2)
+            b["hasTotal"] = True
+    out = []
+    for k in order:
+        b = buckets[k]
+        if not b["hasTotal"]:
+            b["total"] = None
+        b.pop("hasTotal", None)
+        if b["remaining"] > 0:
+            out.append(b)
+    return sort_credit_segments(out)
+
+
+def nearest_expiry(segments):
+    """最近一次会有积分蒸发的时刻（毫秒）；全是无限期/未知则返回 None。"""
+    best = None
+    for s in segments or []:
+        ts = s.get("expiresAt") if isinstance(s, dict) else None
+        if ts is None:
+            continue
+        if (s.get("remaining") or 0) <= 0:
+            continue
+        if best is None or ts < best:
+            best = ts
+    return best
+
+
+def credit_expiry_days(expires_at, now_ms=None):
+    """距到期还有几天（浮点，可为负）；未知返回 None。"""
+    if not expires_at:
+        return None
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    return (int(expires_at) - now_ms) / 86400000.0
+
+
+def summarize_credit_days(entries, now_ms=None):
+    """把一批账号的积分段按剩余天数分桶：{已到期, 24小时内, 7天内, 30天内, 更久, 未知}。
+
+    entries 可以是 fetch_credits_many() 的返回值（uid -> {segments,...}），
+    也可以是 [{segments:[...]}, ...] 这样的列表。
+    """
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    buckets = {"expired": 0.0, "h24": 0.0, "d7": 0.0, "d30": 0.0, "later": 0.0, "unknown": 0.0}
+    rows = entries.values() if isinstance(entries, dict) else (entries or [])
+    for ent in rows:
+        if not isinstance(ent, dict):
+            continue
+        segs = ent.get("segments") or []
+        if not segs:
+            continue
+        for s in segs:
+            try:
+                rem = float(s.get("remaining") or 0)
+            except Exception:
+                continue
+            if rem <= 0:
+                continue
+            days = credit_expiry_days(s.get("expiresAt"), now_ms)
+            if days is None:
+                buckets["unknown"] += rem
+            elif days <= 0:
+                buckets["expired"] += rem
+            elif days <= 1:
+                buckets["h24"] += rem
+            elif days <= 7:
+                buckets["d7"] += rem
+            elif days <= 30:
+                buckets["d30"] += rem
+            else:
+                buckets["later"] += rem
+    return {k: round(v, 2) for k, v in buckets.items()}
+
+
 def load_credit_live():
     try:
         with open(CREDIT_LIVE_FILE, encoding="utf-8") as f:
@@ -2273,7 +2541,8 @@ def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL):
     now = int(time.time())
     store = load_credit_live()
     ent = dict(store.get(uid) or {})
-    if (not force) and ent.get("at") and (now - int(ent["at"])) < ttl and ent.get("credits") is not None:
+    if ((not force) and ent.get("at") and (now - int(ent["at"])) < ttl
+            and ent.get("credits") is not None and "segments" in ent):
         ent["from"] = "cache"
         return ent
     ok, tok, err = ensure_fresh_token(uid)
@@ -2294,36 +2563,58 @@ def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL):
             "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                            "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"),
         }
-        req = urllib.request.Request(url, data=b"{}", method="POST", headers=headers)
-        try:
-            with _OPENER.open(req, timeout=20) as r:
-                body = r.read().decode("utf-8", "replace")
-                status = r.status
-        except urllib.error.HTTPError as e:
-            last = "HTTP %s" % e.code
-            continue
-        except Exception as e:
-            last = "%s: %s" % (type(e).__name__, str(e)[:80])
-            continue
-        try:
-            o = json.loads(body or "{}")
-        except Exception:
-            last = "非 JSON 响应"
-            continue
-        if o.get("code") not in (0, 200, None):
-            last = str(o.get("msg") or o.get("message") or ("code=%s" % o.get("code")))[:120]
-            continue
-        cr = parse_credits(o)
-        if cr is None:
-            last = "响应无额度字段"
-            continue
-        res = {"credits": cr, "at": now, "from": "live", "url": url, "err": ""}
-        store[uid] = res
-        try:
-            save_credit_live(store)
-        except Exception:
-            pass
-        return dict(res)
+        # 0.6.0：先带资源明细查询体（能拿到每段积分和到期日），拿不到再回退空 body
+        for raw_body in _credit_bodies():
+            req = urllib.request.Request(url, data=raw_body, method="POST", headers=headers)
+            try:
+                with _OPENER.open(req, timeout=20) as r:
+                    body = r.read().decode("utf-8", "replace")
+                    status = r.status
+            except urllib.error.HTTPError as e:
+                last = "HTTP %s" % e.code
+                continue
+            except Exception as e:
+                last = "%s: %s" % (type(e).__name__, str(e)[:80])
+                continue
+            try:
+                o = json.loads(body or "{}")
+            except Exception:
+                last = "非 JSON 响应"
+                continue
+            if o.get("code") not in (0, 200, None):
+                last = str(o.get("msg") or o.get("message") or ("code=%s" % o.get("code")))[:120]
+                continue
+            cr = parse_credits(o)
+            segs = merge_credit_segments(extract_credit_segments(_credit_accounts(o), "meter"))
+            unlimited = _credit_unlimited(o)
+            if cr is None and not segs and not unlimited:
+                last = "响应无额度字段"
+                continue
+            if cr is None and segs:
+                cr = round(sum(s["remaining"] for s in segs), 2)
+            # 0.6.0：有余额但拆不出积分段时（接口偶尔只回汇总项），补一段“其他积分”，
+            # 有效期留空，面板显示“有效期未知”，对齐 WorkDaddy daemon.js 的 other-credit 兜底。
+            if segs and cr is not None:
+                try:
+                    segs_sum = round(sum(s["remaining"] for s in segs), 2)
+                    if cr - segs_sum > 0.01:
+                        segs = merge_credit_segments(segs + [{
+                            "remaining": round(cr - segs_sum, 2), "total": round(cr - segs_sum, 2),
+                            "expiresAt": None, "source": "other", "packageCode": ""}])
+                except Exception:
+                    pass
+            elif (not segs) and cr is not None and not unlimited and cr > 0:
+                segs = [{"remaining": round(float(cr), 2), "total": round(float(cr), 2),
+                         "expiresAt": None, "source": "other", "packageCode": ""}]
+            res = {"credits": cr, "at": now, "from": "live", "url": url, "err": "",
+                   "segments": segs, "nearestExpiry": nearest_expiry(segs),
+                   "unlimited": bool(unlimited)}
+            store[uid] = dict(res)
+            try:
+                save_credit_live(store)
+            except Exception:
+                pass
+            return dict(res)
     ent.update({"from": "fail", "err": last or "查询失败"})
     return ent
 
@@ -2411,6 +2702,335 @@ def keepalive_tick(interval_days=KEEPALIVE_DAYS, log=None):
             len(rows), len(bad),
             ("：" + ",".join(r["uid"][:8] for r in bad)) if bad else ""))
     return rows
+
+
+# ================================================================ 派喵喵去旅游（0.6.0）
+# 接口口径照 WorkDaddy scripts/growth-daily.js + builtin/automations/buddy-travel.json：
+#   GET  /activity/growth/buddy/travel/status     喵喵在不在家、回来没、今天还能派几次
+#   GET  /activity/growth/buddy/info  /list       有没有领养、当前带的是哪只
+#   POST /activity/growth/buddy/switch            没选 Buddy 时先选一只，body {instance_id}
+#   GET  /v2/activity/growth/buddy/travel/config  可去的地点
+#   POST /v2/activity/growth/buddy/travel/depart  派出去，body {location_id}
+#   POST /activity/growth/buddy/travel/claim      回来了领礼物
+GROWTH_HOST_CANDIDATES = ("https://www.workbuddy.cn", "https://www.codebuddy.cn")
+BUDDY_STATE_FILE = os.path.join(DATA, "buddy-state.json")
+_GROWTH_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
+BUDDY_STATES = {
+    "idle": "在家待着",
+    "traveling": "旅行中",
+    "arrived": "回来了（可领奖）",
+    "needs_selection": "等着选喵",
+    "locked": "未解锁",
+    "unknown": "未知",
+}
+
+
+def buddy_state_text(state):
+    return BUDDY_STATES.get(str(state or "unknown"), str(state or "未知"))
+
+
+def _growth_hosts(tok="", host=None):
+    """成长中心域名候选：配置项 > token issuer > 官方双域名。"""
+    fixed = str(host or "").strip().rstrip("/")
+    if not fixed:
+        try:
+            fixed = str(cfg().get("growth_host") or "").strip().rstrip("/")
+        except Exception:
+            fixed = ""
+    out = []
+    if fixed:
+        out.append(fixed)
+    iss = ""
+    if tok:
+        try:
+            iss = _jwt_iss_origin(tok) or ""
+        except Exception:
+            iss = ""
+    for h in (iss,) + GROWTH_HOST_CANDIDATES:
+        h = str(h or "").strip().rstrip("/")
+        if h and h not in out:
+            out.append(h)
+    return out
+
+
+def _growth_json(uid, path, method="GET", payload=None, host=None, timeout=12):
+    """成长中心通用请求：成功返回 (data, "")，失败返回 (None, 原因)。"""
+    ok, tok, err = ensure_fresh_token(uid)
+    if not ok or not tok:
+        return None, (err or "无可用凭证")
+    last = ""
+    for base in _growth_hosts(tok, host):
+        headers = {
+            "accept": "application/json, text/plain, */*",
+            "x-client-platform": "web",
+            "origin": base,
+            "referer": base + "/profile/growth-center",
+            "authorization": "Bearer " + tok,
+            "x-user-id": str(uid or ""),
+            "user-agent": _GROWTH_UA,
+        }
+        data = None
+        if str(method).upper() == "POST":
+            headers["content-type"] = "application/json"
+            data = json.dumps({} if payload is None else payload).encode("utf-8")
+        req = urllib.request.Request(base + path, data=data,
+                                     method=str(method).upper(), headers=headers)
+        try:
+            with _OPENER.open(req, timeout=timeout) as r:
+                raw = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            # 403 不一定是凭证坏了：成长中心对业务态也用 403（如 not arrived yet）
+            raw = ""
+            try:
+                raw = e.read().decode("utf-8", "replace")
+            except Exception:
+                raw = ""
+            msg = ""
+            try:
+                o = json.loads(raw or "{}")
+                msg = str(o.get("msg") or o.get("message") or "")
+            except Exception:
+                msg = ""
+            low = msg.lower()
+            auth_like = any(k in low for k in (
+                "token", "auth", "expired", "login", "unauthor", "forbidden",
+                "credential", "permission", "鉴权", "登录", "过期"))
+            if e.code == 401 or (e.code == 403 and auth_like):
+                return None, "凭证失效（HTTP %s），先在 WorkBuddy 里重新登录这个号" % e.code
+            last = (msg[:120] if msg else "HTTP %s" % e.code)
+            continue
+        except Exception as e:
+            last = "%s: %s" % (type(e).__name__, str(e)[:80])
+            continue
+        try:
+            o = json.loads(raw or "{}")
+        except Exception:
+            last = "非 JSON 响应"
+            continue
+        if o.get("code") not in (0, 200, None):
+            last = str(o.get("msg") or o.get("message") or ("code=%s" % o.get("code")))[:120]
+            continue
+        d = o.get("data")
+        return (d if isinstance(d, dict) else {}), ""
+    return None, (last or "成长中心接口请求失败")
+
+
+def _buddy_read():
+    try:
+        with open(BUDDY_STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f) or {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _buddy_write(d):
+    ensure_dirs()
+    try:
+        _atomic_write(BUDDY_STATE_FILE,
+                      json.dumps(d, ensure_ascii=False, indent=2).encode("utf-8"))
+    except Exception:
+        pass
+
+
+def buddy_probe(uid, timeout=12):
+    """查一个号的喵喵旅行状态，返回可直接给面板用的扁平结构。"""
+    st, err = _growth_json(uid, "/activity/growth/buddy/travel/status", "GET", timeout=timeout)
+    if st is None:
+        st2, err2 = _growth_json(uid, "/v2/activity/growth/buddy/travel/status",
+                                 "GET", timeout=timeout)
+        if st2 is not None:
+            st, err = st2, ""
+        else:
+            err = err2 or err
+    info, _ = _growth_json(uid, "/activity/growth/buddy/info", "GET", timeout=timeout)
+    lst, _ = _growth_json(uid, "/activity/growth/buddy/list", "GET", timeout=timeout)
+
+    st = st or {}
+    state = str(st.get("state") or "").strip().lower()
+    arrive = parse_timestamp(st.get("arrive_at") or st.get("arriveAt"))
+    try:
+        daily_left = int(st.get("daily_left") or st.get("dailyLeft") or 0)
+    except Exception:
+        daily_left = 0
+    limit_reached = bool(st.get("daily_limit_reached") in (True, 1, "1", "true"))
+    available = st.get("available")
+    available = True if available is None else bool(available)
+
+    buddies = []
+    rows = (lst or {}).get("buddies") or []
+    if isinstance(rows, list):
+        for b in rows:
+            if not isinstance(b, dict):
+                continue
+            try:
+                iid = int(b.get("instance_id") or b.get("instanceId") or 0)
+            except Exception:
+                iid = 0
+            if iid <= 0:
+                continue
+            buddies.append({
+                "instanceId": iid,
+                "name": str(b.get("name") or "Buddy")[:60],
+                "current": bool(b.get("current_buddy") in (True, 1, "1")),
+            })
+    has_buddy = bool((info or {}).get("buddy")) or bool(buddies)
+    active = bool((info or {}).get("buddy")) or any(b["current"] for b in buddies)
+
+    reward = {}
+    for k in ("reward_credit", "reward_energy", "credit", "energy"):
+        if k in st and st.get(k) not in (None, ""):
+            reward[k] = st.get(k)
+
+    snap = {
+        "state": state or "unknown",
+        "arriveAt": arrive,
+        "dailyLeft": daily_left,
+        "dailyLimitReached": limit_reached,
+        "available": available,
+        "hasBuddy": has_buddy,
+        "activeBuddy": active,
+        "buddies": buddies,
+        "reward": reward,
+        "err": "" if state else (err or ""),
+        "at": int(time.time()),
+    }
+    return snap
+
+
+def buddy_snapshot(uid, force=False, ttl=None):
+    """带缓存地取一个号的旅行状态；ttl 秒内直接复用。"""
+    try:
+        ttl = int(ttl if ttl is not None else (cfg().get("buddy_ttl") or 90))
+    except Exception:
+        ttl = 90
+    store = _buddy_read()
+    ent = dict(store.get(uid) or {})
+    if (not force) and ent.get("at") and (int(time.time()) - int(ent["at"])) < ttl and ent.get("state"):
+        ent["from"] = "cache"
+        return ent
+    snap = buddy_probe(uid)
+    snap["from"] = "live"
+    store[uid] = snap
+    _buddy_write(store)
+    return snap
+
+
+def _buddy_pool(uids, fn, concurrency=None):
+    uids = [u for u in (uids or []) if u]
+    n = int(concurrency or cfg().get("buddy_concurrency") or 3)
+    n = max(1, min(n, max(1, len(uids))))
+    out = {}
+    if not uids:
+        return out
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            futs = {ex.submit(fn, u): u for u in uids}
+            for f, u in futs.items():
+                try:
+                    out[u] = f.result()
+                except Exception as e:
+                    out[u] = {"uid": u, "state": "unknown", "ok": False,
+                              "msg": "%s: %s" % (type(e).__name__, e), "at": int(time.time())}
+    except Exception:
+        for u in uids:
+            try:
+                out[u] = fn(u)
+            except Exception as e:
+                out[u] = {"uid": u, "state": "unknown", "ok": False,
+                          "msg": "%s: %s" % (type(e).__name__, e), "at": int(time.time())}
+    return out
+
+
+def buddy_snapshot_many(uids, force=False, concurrency=None):
+    return _buddy_pool(uids, lambda u: buddy_snapshot(u, force=force), concurrency)
+
+
+def buddy_claim(uid):
+    """喵喵回来了，领礼物。"""
+    d, err = _growth_json(uid, "/activity/growth/buddy/travel/claim", "POST", {})
+    if d is None:
+        low = str(err or "").lower()
+        if ("not arrived" in low or "not arrive" in low or "未到达" in low or "还没到" in low
+                or "no unclaimed" in low or "no travel" in low or "无待领" in low):
+            snap = buddy_snapshot(uid, force=True)
+            left = snap.get("arriveAt")
+            tip = ("，预计 %s 回来" % time.strftime("%m-%d %H:%M", time.localtime(left / 1000.0))
+                   if left else "")
+            return {"uid": uid, "ok": False, "skip": True,
+                    "msg": "还没回站，暂时没礼物可领" + tip}
+        return {"uid": uid, "ok": False, "msg": "领礼物失败：%s" % err}
+    return {"uid": uid, "ok": True, "msg": "礼物已领", "data": d}
+
+
+def buddy_depart(uid):
+    """派喵喵出门：没选喵先选，回来了先领奖，然后挑第一个地点出发。"""
+    snap = buddy_probe(uid)
+    if not snap.get("hasBuddy"):
+        return {"uid": uid, "ok": False, "skip": True,
+                "msg": "还没领养 Buddy，得先在成长中心同意领养协议"}
+    if not snap.get("activeBuddy") and snap.get("buddies"):
+        first = snap["buddies"][0]
+        d, err = _growth_json(uid, "/activity/growth/buddy/switch", "POST",
+                              {"instance_id": first["instanceId"]})
+        if d is None:
+            return {"uid": uid, "ok": False, "msg": "选 Buddy 失败：%s" % err}
+        snap["activeBuddy"] = True
+    state = str(snap.get("state") or "").lower()
+
+    def _claim_then_depart():
+        cfgd, err = _growth_json(uid, "/v2/activity/growth/buddy/travel/config", "GET")
+        if cfgd is None:
+            return {"uid": uid, "ok": False, "msg": "地点查询失败：%s" % err}
+        locs = cfgd.get("locations") or []
+        loc = None
+        for it in locs:
+            if isinstance(it, dict) and it.get("id") not in (None, ""):
+                loc = it
+                break
+        if not loc:
+            return {"uid": uid, "ok": False, "msg": "暂无可用地点"}
+        d, err = _growth_json(uid, "/v2/activity/growth/buddy/travel/depart", "POST",
+                              {"location_id": loc["id"]})
+        if d is None:
+            return {"uid": uid, "ok": False, "msg": "派出失败：%s" % err}
+        nm = str(loc.get("name") or loc.get("title") or "").strip()
+        return {"uid": uid, "ok": True, "msg": ("已派去 %s" % nm) if nm else "已派出旅行",
+                "location": nm, "data": d}
+
+    if state == "arrived":
+        c = buddy_claim(uid)
+        if not c.get("ok"):
+            return c
+        state = "idle"
+    if state == "traveling":
+        left = snap.get("arriveAt")
+        tip = ("，预计 %s 回来" % time.strftime("%m-%d %H:%M", time.localtime(left / 1000.0))
+               if left else "")
+        return {"uid": uid, "ok": False, "skip": True, "msg": "正在旅行中" + tip}
+    if snap.get("dailyLimitReached"):
+        return {"uid": uid, "ok": False, "skip": True, "msg": "今日旅行次数已用完"}
+    if state == "locked":
+        return {"uid": uid, "ok": False, "skip": True, "msg": "旅行功能未解锁"}
+    return _claim_then_depart()
+
+
+def buddy_run_many(uids, mode="depart", concurrency=None):
+    """批量派喵喵 / 批量领奖。mode: depart（派，含到站领奖）/ claim（只领奖）。"""
+    if str(mode) == "claim":
+        fn = buddy_claim
+    else:
+        fn = buddy_depart
+
+    def work(u):
+        try:
+            return fn(u)
+        except Exception as e:
+            return {"uid": u, "ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
+
+    return _buddy_pool(uids, work, concurrency)
 
 
 if __name__ == "__main__":

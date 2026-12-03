@@ -186,6 +186,11 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
   结果直接弹在状态栏。已下线的模型在模型表里标红并注明「（已下线）」
 - `+ 无感登录新号` = 生成官方 OAuth 链接并打开浏览器，登录完自动入库，全程不打断 WorkBuddy
 - `一键领全部积分` = 给所有号领当日积分（凭证过期会先自动 refresh）
+- `一键派喵喵旅游`（0.6.0 起）= 让所有号的喵喵去成长中心旅行，回来带积分礼物。已在家待着的自动派，正在旅行中的跳过并告诉你几点回来
+- `领喵喵礼物`（0.6.0 起）= 把已经回站的旅行礼物一次性领掉。没到站的不会被算成失败，会提示「还没回站，预计 MM-DD HH:MM 回来」
+- `积分到期分布`（0.6.0 起）= 弹窗看积分按到期时间分桶（24 小时内 / 7 天内 / 30 天内 / 更久 / 未知），并按最近到期排序列出每个号的余额与段数
+- 账号表新增两列：`积分最近到期`（越近越红，`credit_expiry_warn_days` 内标红）与 `喵旅行`（在家待着 / 旅行中 X 分钟 / 可领礼物）
+- 顶部统计条新增 `24h内过期` / `7天内过期` / `喵旅行在途·待领` 三格，积分和旅行状态一眼看清
 - `重启 WB(兜底)` = 只有无感切号失败、CDP 不可用时才用，会重启 WorkBuddy
   - 0.5.7 起**只杀占着自己调试端口的实例**：别家端口（例如 WorkDaddy 的 9222）的实例一律不碰，
     没带端口的普通实例才接管
@@ -249,6 +254,12 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
 | `switch_probe` | `true` | 切号前快照体检总开关（0.5.8）：用快照里的 token 打一发只读鉴权接口，401 就拒绝写回；设 `false` 退回「只校验 uid」的老行为 |
 | `switch_probe_timeout` | `10` | 快照体检请求超时秒数（0.5.8）；超时/5xx 按「没结论」处理，照原逻辑放行，不误杀 |
 | `switch_probe_path` | `/v2/plugin/login/account` | 快照体检用的只读鉴权端点（0.5.8）：有效 token 回 200（业务码 12151 属正常），失效回 401 |
+| `credit_segment_body` | `true` | 查余额时带上资源明细查询体（0.6.0）。**关掉就只能拿到总余额，看不到每段积分哪天到期** |
+| `credit_expiry_warn_days` | `7` | 多少天内到期算「快过期」（0.6.0）：面板标红 + 统计条计入 7 天内 |
+| `credit_expiry_first` | `true` | 切号时在同额度档内**优先烧快到期的积分**（0.6.0，WorkDaddy credit-rotation 移植）。`false` 退回只看额度 |
+| `growth_host` | `""` | 成长中心域名（0.6.0）。留空自动按 token issuer + 官方双域名探测，一般不用填 |
+| `buddy_ttl` | `90` | 喵喵旅行状态缓存秒数（0.6.0）。调小 = 状态更新更勤，向上游请求更多 |
+| `buddy_concurrency` | `3` | 批量派喵喵 / 批量领礼物的并发数（0.6.0）。号多调大，怕限流调小 |
 | `audit_requests` | `3` | 请求审计保留最近几条完整请求体，`0` 关闭（落 `logs/req_audit.jsonl`） |
 | `slim_enabled` | `true` | 输入瘦身总开关（0.5.1，见下节） |
 | `slim_keep_recent_tools` | `3` | 最近 N 条工具结果原样保留，更早的按 `slim_old_tool_chars` 压缩 |
@@ -531,6 +542,47 @@ python -c "import workmom_core as WM, json; print(json.dumps(WM.keepalive_all(),
 ```
 
 想改周期或缓存时长的，改 `workmom_core.py` 顶部两个常量：`KEEPALIVE_DAYS = 10`、`CREDIT_LIVE_TTL = 60`。
+
+## 六·七、积分有效期与喵喵旅行（0.6.0 起）
+
+这两块能力是从 WorkDaddy 搬进来的，搬的方式是**抽出它的接口逻辑重写成 workmom 自己的模块**，不依赖 WorkDaddy 的进程、脚本或数据目录——WorkDaddy 卸载了 workmom 照样用。
+
+### 积分不是一笔整数，是一堆会过期的段
+
+上游返回的余额其实是**按到期日分段的资源明细**：`总额 = Σ 每段余额`，每段各带自己的 `expiresAt`。只看总额会踩两个坑：
+
+1. 以为有 3 万分很富裕，其实其中一大半这个月就过期，白扔；
+2. 切号只看额度不看有效期，等于放着快到期的分过期，去烧有效期长的分。
+
+workmom 现在的做法：
+
+- `workmom_core.extract_credit_segments()` 从余额响应里抽出每一段（余额 / 到期时间 / 来源编码 / 是否不限量），`merge_credit_segments()` 合并同到期日的段，`nearest_expiry()` 取最近到期。
+- 拿不到分段时（老接口 / 缓存是旧结构）会补一段 `source="other"`、到期未知的兜底，保证 `总额 = Σ 段` 这个恒等式永远成立，面板不会出现「有余额但没段」的空窗。
+- 缓存命中条件收紧为「新鲜 + 有余额 + **有 segments 字段**」，旧缓存不会再被误当成完整数据。
+- `workmom_guard._credit_expiry_map()` 直接读本地缓存（`data/credit-live-cache.json`），**零上游请求、零 token**，用于切号排序：同额度档内最近到期早的排前面，到期未知/不限量的排最后。日志里会写成 `无缓存 · 0.8天到期` 这种样子，能一眼看出为什么选了它。
+- `credit_expiry_first=false` 可以退回「只看额度」的老行为。
+
+### 喵喵旅行
+
+走成长中心 `/activity/growth/buddy/*` 系列接口：
+
+| 动作 | 端点 | 说明 |
+| --- | --- | --- |
+| 查状态 | `GET /activity/growth/buddy/travel/status` | 在家 / 旅行中 / 可领礼物，含 `arrive_at` 到站时间 |
+| 派出去 | `POST /activity/growth/buddy/travel/depart` | 未领养的号要先在成长中心同意领养协议 |
+| 领礼物 | `POST /activity/growth/buddy/travel/claim` | 回站后才能领，每号每日一次 |
+
+两个坑已经踩过并修掉了：
+
+- **HTTP 403 不等于凭证失效。** 上游对「还没到站」也回 403（`{"code":403,"msg":"not arrived yet"}`）。早期实现把所有 403 一律判成「凭证失效，先去重新登录」，结果 9 个号全报 403。现在会读 body 里的 `msg`，只有 401 或 403 且消息含 token/auth/expired/login/鉴权 等字样才判凭证失效，其他 403 按业务提示处理。
+- **「没到站 / 无可领奖励」不算失败。** `not arrived yet`、`no unclaimed travel` 这类回包统一按跳过处理，提示「还没回站，预计 MM-DD HH:MM 回来」或「暂时没礼物可领」，不污染成功/失败计数。
+
+命令行直接调（面板按钮背后就是这几个）：
+
+```bat
+python -c "import workmom_core as WM, json; print(json.dumps(WM.buddy_snapshot_many(force=True), ensure_ascii=False, indent=2))"
+python -c "import workmom_core as WM, json; uids=[a['uid'] for a in WM.list_accounts()]; print(json.dumps(WM.buddy_run_many(uids, mode='depart'), ensure_ascii=False, indent=2))"
+```
 
 ## 七、排障
 

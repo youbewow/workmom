@@ -316,6 +316,42 @@ python tests/test_e2e_slim.py      # 打真实上游，看 200 与 slim 头
 瘦身是**确定性**的（同输入必同输出），不会破坏前缀缓存；只有「某条消息第一次被截断」那一次会
 miss 一次，之后稳定。反过来说：**别让 slim 参数频繁抖动**，改一次就要重付一次 cache miss。
 
+## 十·七、积分有效期与喵喵旅行（0.6.0）
+
+### 积分是分段的，不是一笔整数
+
+上游余额接口返回的是**按到期日分段的资源明细**，`credits` 只是各段之和。只看总额会做出两个错误决策：把下个月就过期的分当成长期资产；切号时放着快到期的分不用、去烧有效期长的分。
+
+数据流：
+
+```
+fetch_credits(uid)            # CREDIT_LIVE_FILE = data/credit-live-cache.json
+  └─ _credit_bodies()         # 查询体：不加"资源明细"就只回总额，看不到 expiresAt
+  └─ extract_credit_segments()  # 每段 → {balance, expiresAt, sourceCode, unlimited}
+  └─ merge_credit_segments()  # 同到期日合并，减少面板噪音
+  └─ nearest_expiry()         # 最近到期毫秒时间戳（面板红黄分级用）
+  └─ summarize_credit_days()  # 分桶：h24 / d7 / d30 / later / unknown
+```
+
+**恒等式约束**：面板要求 `credits == Σ segments.balance`。接口没给分段（或缓存是旧结构）时，补一段 `source="other"`、`expiresAt=None` 的兜底段，宁可显示"有效期未知"也不能让余额凭空少一块。
+
+**缓存命中条件**：`at` 新鲜、`credits is not None`、**且 `"segments" in ent`**。第三条是 0.6.0 加的——旧缓存只有总额，命中后就永远拿不到分段，表现是"面板有余额但到期列是空的"。
+
+### 切号为什么能按到期挑
+
+`workmom_guard._credit_expiry_map()` 直接读上面那个缓存文件，**不发任何上游请求**（guard 的设计原则是不烧 token）。`_queue_quota_rank()` 的排序键从 `(额度, 序号)` 变成 `(额度, 最近到期, 序号)`，到期未知/不限量按 `FAR=2100-01-01` 排最后。额度仍然是第一优先级——先保证不撞墙，再在同一档内把快过期的分烧掉。
+
+### 喵喵旅行（成长中心）
+
+端点都在 `{growth_host}/activity/growth/buddy/*`：`status`（含 `arrive_at`）、`info`、`list`、`switch`、`travel/config`、`travel/depart`、`travel/claim`。域名优先用配置，否则按 token 的 issuer 和官方双域名探测，探测结果进程内缓存。
+
+**403 语义**：这个接口用 403 同时表达"凭证失效"和"业务拒绝"（`msg: not arrived yet`）。所以判定必须读 body：
+- `401` → 凭证失效；
+- `403` 且 `msg` 命中 token/auth/expired/login/unauthor/forbidden/permission/鉴权/登录/过期 → 凭证失效；
+- 其他 `403` → 业务提示，继续试下一个 host / 直接返回给上层。
+
+`buddy_claim()` 对 `not arrived yet` / `no unclaimed travel` 返回 `skip=True` 而不是 `ok=False`，批量统计才不会被这些正常态刷成一片失败。
+
 ## 十一、踩过的坑（改代码前务必看）
 
 | 坑 | 现象 | 根因 / 处理 |

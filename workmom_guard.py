@@ -92,6 +92,10 @@ DEF = {
     # 0 = 关闭（退回老逻辑：只有真限流了才换）
     "quota_switch_percent": 92,
     "quota_switch_min_secs": 900,   # 两次「额度换号」最小间隔，防抖
+    # 0.6.0 移植 WorkDaddy 的 credit-rotation：切号时优先烧快到期的积分。
+    # 同一额度档内，最近到期早的号排前面；到期未知/不限量的排最后。
+    # false 则退回「只看额度、按队列顺序」的老行为。
+    "credit_expiry_first": True,
 }
 
 LOG_FILE = os.path.join(LOGDIR, "workmom_guard.log")
@@ -988,6 +992,48 @@ def sweep_quotas(cfg, rs=None):
     return n
 
 
+def _credit_expiry_map():
+    """读本地积分缓存（data/credit-live-cache.json），拿每个号的「最近到期时间」。
+
+    0.6.0：这是 WorkDaddy credit-rotation 的移植点。积分是**会过期**的资源，
+    挑号只看额度不看到期，等于把快到期的分放着烂掉、去烧有效期长的分。
+    这里只读面板已经刷好的本地缓存，零上游请求、零 token。
+
+    返回 {uid: 最近到期毫秒时间戳}；0 / 缺失表示到期未知或不限量。
+    """
+    try:
+        with open(os.path.join(BASE, "data", "credit-live-cache.json"), encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for uid, ent in raw.items():
+        if not isinstance(ent, dict):
+            continue
+        ne = 0
+        try:
+            ne = int(ent.get("nearestExpiry") or 0)
+        except Exception:
+            ne = 0
+        if not ne and isinstance(ent.get("segments"), list):
+            vals = []
+            for s in ent["segments"]:
+                if not isinstance(s, dict):
+                    continue
+                try:
+                    v = int(s.get("expiresAt") or 0)
+                except Exception:
+                    v = 0
+                if v > 0:
+                    vals.append(v)
+            if vals:
+                ne = min(vals)
+        out[uid] = ne
+    return out
+
+
 def _queue_quota_rank(cfg, model, cur=""):
     """把队列里的候选号按「额度从低到高」排好：已知干净的排前面、额度未知的居中、满额的最后。
 
@@ -999,6 +1045,16 @@ def _queue_quota_rank(cfg, model, cur=""):
     now = int(time.time())
     tm = model or ""
     known, unknown, full = [], [], []
+    # 0.6.0：到期优先（WorkDaddy credit-rotation 移植）。额度档内先烧快到期的分。
+    exp = _credit_expiry_map() if cfg.get("credit_expiry_first", True) else {}
+    FAR = 4102416000000          # 2100-01-01：到期未知 / 不限量一律当最远，排最后
+
+    def _exp_key(uid):
+        try:
+            v = int(exp.get(uid) or 0)
+        except Exception:
+            v = 0
+        return v if v > 0 else FAR
     for idx, uid in enumerate(q):
         if not uid or uid == cur:
             continue
@@ -1016,10 +1072,18 @@ def _queue_quota_rank(cfg, model, cur=""):
             full.append(item)
         else:
             known.append(item)
-    known.sort(key=lambda x: (x[2], x[0]))
-    full.sort(key=lambda x: (x[2], x[0]))
+    known.sort(key=lambda x: (x[2], _exp_key(x[1]), x[0]))
+    full.sort(key=lambda x: (x[2], _exp_key(x[1]), x[0]))
+    unknown.sort(key=lambda x: (_exp_key(x[1]), x[0]))
     ordered = known + unknown + full
-    return [(uid, pct, "缓存" if pct is not None else "无缓存") for _i, uid, pct in ordered]
+    out = []
+    for _i, uid, pct in ordered:
+        note = "缓存" if pct is not None else "无缓存"
+        v = _exp_key(uid)
+        if exp and v < FAR:
+            note += " · %.1f天到期" % ((v / 1000.0 - time.time()) / 86400.0)
+        out.append((uid, pct, note))
+    return out
 
 
 def _all_quota_low(cfg, rs, th, st):

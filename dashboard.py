@@ -10,9 +10,14 @@ workmom —— WorkBuddy 账号 / 模型 总控面板
         —— 模型状态存 data/model_state.json，切账号不动它
         —— 账号状态是 WB 登录文件，切模型不动它
         结果：选完模型，切哪个号都是这个模型；选完账号，换哪个模型都还在这个号
+  · 积分有效期（0.6.0）：余额按到期日分段解析，面板显示每号「积分最近到期」并按近远分级；
+        顶部统计 24h / 7d 内到期积分；「积分到期分布」弹窗看分桶与明细
+  · 喵喵旅行（0.6.0）：「一键派喵喵旅游」把各号的喵喵派去成长中心，
+        「领喵喵礼物」领回站礼物；账号表「喵旅行」列显示在家 / 旅行中 X 分钟 / 可领
 
-数据源：WorkDaddy 的 account-credit-cache.json / credit-usage.db（只读复用）+
-        rate_limit_ledger.json + workmom 反代 /relay_state + 自己的 data/*.json
+数据源：workmom 自己的 data/credit-live-cache.json（积分分段与到期）、
+        data/credit-usage.db + rate_limit_ledger.json + 反代 /relay_state + data/*.json。
+        0.6.0 起积分由 workmom 直接向上游查询，不再只读复用 WorkDaddy 的缓存
 """
 import json
 import os
@@ -64,17 +69,19 @@ def sync_accounts():
     return len(ACCOUNTS)
 
 
-BG = "#181825"
-PANEL = "#1e1e2e"
-HEAD = "#313244"
-FG = "#cdd6f4"
-MUTED = "#7f849c"
-GREEN = "#a6e3a1"
-RED = "#f38ba8"
-YELLOW = "#f9e2af"
-BLUE = "#89b4fa"
-ACCENT = "#cba6f7"
-CYAN = "#94e2d5"
+# 0.6.0：整套配色对标 WorkDaddy 面板（暗色 + 紫色主色），避免两套工具观感割裂
+BG = "#0a0a0c"
+PANEL = "#131316"
+HEAD = "#1b1b20"
+FG = "#e6e6e9"
+MUTED = "#9a9aa2"
+GREEN = "#22c55e"
+RED = "#e64c4c"
+YELLOW = "#f0a347"
+BLUE = "#62a8ff"
+ACCENT = "#7f77dd"
+CYAN = "#3ff3e3"
+LINE = "#2c2c33"
 
 
 def read_json(path, default=None):
@@ -86,9 +93,18 @@ def read_json(path, default=None):
 
 
 CREDIT_STALE = set(); CREDIT_ASOF = {}
+CREDIT_INFO = {}     # uid -> {credits, segments, nearestExpiry, days, unlimited, at, stale}
+BUDDY_INFO = {}      # uid -> buddy_probe 结果（0.6.0：喵喵旅行状态）
+BUDDY_AT = {"at": 0}
+
+
 def load_credits():
-    """实时余额优先（官方 get-user-resource），取不到才回落 WorkDaddy 旧缓存。"""
-    out = {}; stale = set(); asof = {}
+    """实时余额优先（官方 get-user-resource），取不到才回落 WorkDaddy 旧缓存。
+
+    0.6.0 起同时把每个账号的积分段（余量 + 到期时间）带出来，写进 CREDIT_INFO，
+    面板据此展示「最近到期」列与到期分布，口径对齐 WorkDaddy credit-segments.js。
+    """
+    out = {}; stale = set(); asof = {}; info = {}
     try:
         many = WM.fetch_credits_many([u for u, _n in ACCOUNTS])
     except Exception:
@@ -98,6 +114,14 @@ def load_credits():
         c = r.get("credits")
         if isinstance(c, (int, float)):
             out[uid] = float(c); asof[uid] = int(r.get("at") or 0)
+            segs = r.get("segments") or []
+            ne = r.get("nearestExpiry")
+            if ne is None and segs:
+                ne = WM.nearest_expiry(segs)
+            info[uid] = {"credits": float(c), "segments": segs, "nearestExpiry": ne,
+                         "days": WM.credit_expiry_days(ne) if ne else None,
+                         "unlimited": bool(r.get("unlimited")), "at": asof[uid],
+                         "stale": False, "from": r.get("from") or ""}
         else:
             stale.add(uid)
     old = read_json(CREDIT_CACHE, {})
@@ -105,9 +129,55 @@ def load_credits():
         v = old.get(u); c = (v.get("credits") if isinstance(v, dict) else None)
         if isinstance(c, (int, float)):
             out[u] = float(c)
+        segs0 = (v.get("creditSegments") if isinstance(v, dict) else None) or []
+        segs = []
+        for s in segs0:
+            if not isinstance(s, dict):
+                continue
+            try:
+                rem = float(s.get("remaining") or 0)
+            except Exception:
+                continue
+            if rem <= 0:
+                continue
+            segs.append({"remaining": round(rem, 2),
+                         "total": s.get("total"),
+                         "expiresAt": WM.parse_timestamp(s.get("expiresAt")),
+                         "source": s.get("source") or "cache",
+                         "packageCode": s.get("packageCode") or ""})
+        segs = WM.merge_credit_segments(segs) if segs else []
+        ne = WM.nearest_expiry(segs)
+        info[u] = {"credits": (float(c) if isinstance(c, (int, float)) else None),
+                   "segments": segs, "nearestExpiry": ne,
+                   "days": WM.credit_expiry_days(ne) if ne else None,
+                   "unlimited": bool(v.get("creditUnlimited")) if isinstance(v, dict) else False,
+                   "at": int((v or {}).get("at") or 0) if isinstance(v, dict) else 0,
+                   "stale": True, "from": "wd-cache"}
     CREDIT_STALE.clear(); CREDIT_STALE.update(stale)
     CREDIT_ASOF.clear(); CREDIT_ASOF.update(asof)
+    CREDIT_INFO.clear(); CREDIT_INFO.update(info)
     return out
+
+
+def load_buddy(force=False):
+    """批量拉喵喵旅行状态（TTL 由 cfg.buddy_ttl 控制），写 BUDDY_INFO。
+
+    失败不抛错：面板宁可显示"未知"，也不能因为一个号接口抽风把整个刷新卡死。
+    """
+    now = time.time()
+    if (not force) and BUDDY_INFO and (now - BUDDY_AT["at"]) < int(WM.cfg().get("buddy_ttl") or 90):
+        return BUDDY_INFO
+    uids = [u for u, _n in ACCOUNTS]
+    if not uids:
+        return BUDDY_INFO
+    try:
+        snap = WM.buddy_snapshot_many(uids)
+    except Exception:
+        snap = {}
+    if snap:
+        BUDDY_INFO.clear(); BUDDY_INFO.update(snap)
+        BUDDY_AT["at"] = now
+    return BUDDY_INFO
 
 
 def load_usage():
@@ -292,6 +362,97 @@ def fmt_exp(exp_ms):
     return time.strftime("%m-%d %H:%M", time.localtime(n))
 
 
+def fmt_cr_exp(exp_ms):
+    """积分最近一次蒸发的时刻 → "12-17 00:52"（对齐 WorkDaddy 的到期显示）。"""
+    if not exp_ms:
+        return "—"
+    try:
+        n = float(exp_ms) / 1000.0
+    except Exception:
+        return "—"
+    return time.strftime("%m-%d %H:%M", time.localtime(n))
+
+
+def fmt_cr_days(days, exp_ms=None):
+    """距最近一次到期还有多久：已过期 / 5.2时 / 3.1天。"""
+    if days is None:
+        return "无限期" if not exp_ms else "—"
+    if days <= 0:
+        return "已过期"
+    if days < 1:
+        return "%.1f时" % (days * 24)
+    if days < 30:
+        return "%.1f天" % days
+    return "%d天" % int(days)
+
+
+def cr_exp_tag(ent):
+    """到期紧迫度 → Treeview 行 tag：24 小时内红、7 天内黄、30 天内青、更久绿。"""
+    if not isinstance(ent, dict):
+        return ""
+    days = ent.get("days")
+    if days is None:
+        return ""
+    if days <= 1:
+        return "exp1"
+    if days <= 7:
+        return "exp7"
+    if days <= 30:
+        return "exp30"
+    return "exp99"
+
+
+BUDDY_TEXT = {
+    "idle": "在家待着", "traveling": "旅行中", "arrived": "到站待领",
+    "needs_selection": "待选喵", "locked": "未解锁", "unknown": "未知",
+}
+
+
+def fmt_buddy(rec):
+    """喵喵旅行状态 → 一行短文本（对齐 WorkDaddy 旅行状态文案）。"""
+    if not isinstance(rec, dict) or not rec:
+        return "—"
+    if rec.get("err"):
+        return "查询失败"
+    st = rec.get("state") or "unknown"
+    if st == "unknown" and rec.get("hasBuddy") is False:
+        return "未领喵喵"
+    txt = BUDDY_TEXT.get(st, st)
+    if st == "arrived":
+        try:
+            cr = float(((rec.get("reward") or {}).get("credits")) or 0)
+        except Exception:
+            cr = 0.0
+        return "到站待领%s" % ((" +%g" % cr) if cr else "")
+    if st == "traveling" and rec.get("arriveAt"):
+        try:
+            left = float(rec["arriveAt"]) / 1000.0 - time.time()
+        except Exception:
+            left = 0
+        if left > 0:
+            return "旅行中 %.0f分" % (left / 60)
+        return "旅行中"
+    if st == "idle" and rec.get("dailyLimitReached"):
+        return "今日已派完"
+    return txt
+
+
+def cr_exp_cell(ent):
+    """积分最近到期单元格：12-17 13.1天 / 无限期 / —。"""
+    if not isinstance(ent, dict) or not ent:
+        return "—"
+    if ent.get("unlimited"):
+        return "无限期"
+    ne = ent.get("nearestExpiry")
+    if not ne:
+        return "—"
+    try:
+        d = time.strftime("%m-%d", time.localtime(float(ne) / 1000.0))
+    except Exception:
+        return "—"
+    return "%s %s" % (d, fmt_cr_days(ent.get("days"), ne))
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -306,9 +467,9 @@ class App:
         self.mmodel = {}                  # 模型表 iid -> model
 
         root.title("%s · WorkBuddy 账号与模型总控" % WM.APP_NAME)
-        root.geometry("1240x780")
+        root.geometry("1420x820")
         root.configure(bg=BG)
-        root.minsize(1020, 640)
+        root.minsize(1180, 680)
 
         style = ttk.Style()
         try:
@@ -319,8 +480,8 @@ class App:
                         foreground=FG, rowheight=27, borderwidth=0, font=("Microsoft YaHei UI", 9))
         style.configure("Treeview.Heading", background=HEAD, foreground=FG,
                         relief="flat", font=("Microsoft YaHei UI", 9, "bold"))
-        style.map("Treeview.Heading", background=[("active", "#45475a")])
-        style.map("Treeview", background=[("selected", "#45475a")], foreground=[("selected", FG)])
+        style.map("Treeview.Heading", background=[("active", LINE)])
+        style.map("Treeview", background=[("selected", LINE)], foreground=[("selected", FG)])
 
         # ---------- 顶部 ----------
         top = tk.Frame(root, bg=BG)
@@ -340,7 +501,7 @@ class App:
 
         def mkbtn(parent, text, cmd, color=FG, pad=12):
             b = tk.Button(parent, text=text, command=cmd, bg=HEAD, fg=color,
-                          activebackground="#45475a", activeforeground=color, relief="flat",
+                          activebackground=LINE, activeforeground=color, relief="flat",
                           font=("Microsoft YaHei UI", 9), padx=pad, pady=3, cursor="hand2")
             return b
 
@@ -370,10 +531,17 @@ class App:
         # 手动体检：探一次所有候选模型活没活，已下线的自动回退（也写 model_health.json）
         self.btn_mcheck = mkbtn(top2, "模型体检", self.check_models_manual, CYAN, 12)
         self.btn_mcheck.pack(side="left", padx=(8, 0))
+        # 0.6.0 移植 WorkDaddy：派喵喵去旅游 / 领旅行奖励 / 积分到期分布
+        self.btn_cat = mkbtn(top2, "一键派喵喵旅游", self.cat_travel_all, ACCENT, 12)
+        self.btn_cat.pack(side="left", padx=(8, 0))
+        self.btn_cat_claim = mkbtn(top2, "领喵喵礼物", self.cat_claim_all, YELLOW, 12)
+        self.btn_cat_claim.pack(side="left", padx=(8, 0))
+        self.btn_cr_pop = mkbtn(top2, "积分到期分布", self.show_credit_popup, BLUE, 12)
+        self.btn_cr_pop.pack(side="left", padx=(8, 0))
         tk.Checkbutton(top2, text="启动时自动领今日积分", variable=self.auto_claim, bg=BG, fg=MUTED,
                        selectcolor=PANEL, activebackground=BG, activeforeground=FG,
                        font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(12, 0))
-        self.lbl_hint = tk.Label(top2, text="双击账号行=无感切号　双击模型行=切模型（两者互不影响）",
+        self.lbl_hint = tk.Label(top2, text="双击账号行=无感切号　双击模型行=切模型（互不影响）\n切号优先烧快到期的积分（credit_expiry_first）",
                                  bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9))
         self.lbl_hint.pack(side="right")
 
@@ -381,12 +549,13 @@ class App:
         stat = tk.Frame(root, bg=PANEL)
         stat.pack(fill="x", padx=16, pady=(0, 10))
         self.stat_labels = {}
-        for key, text in [("total", "总余额"), ("ok", "可用账号"), ("limited", "限流中"),
+        for key, text in [("total", "总余额"), ("exp1", "24h内过期"), ("exp7", "7天内过期"),
+                          ("ok", "可用账号"), ("limited", "限流中"),
                           ("exhausted", "额度耗尽"), ("quota", "当前号额度"),
                           ("usage", "累计消耗 credits"), ("req", "总请求数"),
-                          ("claim", "今日签到"), ("relay", "反代")]:
+                          ("claim", "今日签到"), ("cat", "喵喵旅行"), ("relay", "反代")]:
             box = tk.Frame(stat, bg=PANEL)
-            box.pack(side="left", padx=(16, 18), pady=10)
+            box.pack(side="left", padx=(14, 14), pady=10)
             tk.Label(box, text=text, bg=PANEL, fg=MUTED,
                      font=("Microsoft YaHei UI", 8)).pack(anchor="w")
             lb = tk.Label(box, text="—", bg=PANEL, fg=FG,
@@ -395,18 +564,18 @@ class App:
             self.stat_labels[key] = lb
 
         # ---------- 账号表 ----------
-        tk.Label(root, text="账号额度与限流状态　（双击某一行 = 无感切到那个号，不重启 WorkBuddy）",
+        tk.Label(root, text="账号额度 · 积分到期 · 喵喵旅行　（双击某一行 = 无感切到那个号，不重启 WorkBuddy）",
                  bg=BG, fg=FG, font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=16, pady=(2, 4))
 
         wrap1 = tk.Frame(root, bg=BG)
         wrap1.pack(fill="both", expand=True, padx=16)
-        cols1 = ("name", "credits", "used", "req", "models", "flow", "state", "quota",
-                 "left", "checkin", "expire", "checked")
-        heads1 = ("账号", "余额 credits", "累计消耗", "请求数", "用过模型", "占比", "pro 状态",
-                  "额度已用", "限流倒计时", "今日签到", "凭证到期", "上次检测")
-        widths1 = (128, 108, 92, 66, 74, 60, 84, 92, 100, 78, 92, 78)
-        anchors1 = ("w", "e", "e", "e", "center", "e", "center", "center", "center",
-                    "center", "center", "center")
+        cols1 = ("name", "credits", "cr_exp", "used", "req", "models", "flow", "state", "quota",
+                 "left", "checkin", "cat", "expire", "checked")
+        heads1 = ("账号", "余额 credits", "积分最近到期", "累计消耗", "请求数", "用过模型", "占比",
+                  "pro 状态", "额度已用", "限流倒计时", "今日签到", "喵喵旅行", "凭证到期", "上次检测")
+        widths1 = (122, 100, 118, 86, 62, 72, 56, 78, 86, 96, 74, 106, 86, 74)
+        anchors1 = ("w", "e", "center", "e", "e", "center", "e", "center", "center",
+                    "center", "center", "center", "center", "center")
         self.t1 = ttk.Treeview(wrap1, columns=cols1, show="headings", height=8)
         for c, h, w, a in zip(cols1, heads1, widths1, anchors1):
             self.t1.heading(c, text=h)
@@ -417,7 +586,12 @@ class App:
         sb1.pack(side="right", fill="y")
         self.t1.tag_configure("ok", foreground=GREEN)
         self.t1.tag_configure("limited", foreground=RED)
-        self.t1.tag_configure("now", background="#313244")
+        self.t1.tag_configure("now", background=HEAD)
+        # 到期紧迫度配色：越接近蒸发越刺眼（对应 WorkDaddy 积分条按剩余天数变暗）
+        self.t1.tag_configure("exp1", foreground=RED)
+        self.t1.tag_configure("exp7", foreground=YELLOW)
+        self.t1.tag_configure("exp30", foreground=CYAN)
+        self.t1.tag_configure("exp99", foreground=GREEN)
 
         # ---------- 模型表 ----------
         tk.Label(root, text="模型使用情况　（双击某一行 = 把全部请求切到这个模型，跟换账号完全无关）",
@@ -439,7 +613,7 @@ class App:
         sb2.pack(side="right", fill="y")
         self.t2.tag_configure("pro", foreground=BLUE)
         self.t2.tag_configure("dead", foreground=RED)
-        self.t2.tag_configure("cur", background="#313244", foreground=CYAN)
+        self.t2.tag_configure("cur", background=HEAD, foreground=CYAN)
 
         # ---------- 状态条 ----------
         self.switch_bar = tk.Label(
@@ -552,6 +726,7 @@ class App:
         t0 = time.time()
         sync_accounts()
         credits = load_credits()
+        buddy = load_buddy()
         usage = load_usage()
         ledger = read_json(LEDGER, {})
         relay = load_relay(max_age=1.0)
@@ -574,6 +749,8 @@ class App:
         rows = []
         for uid, name in ACCOUNTS:
             cr = credits.get(uid)
+            ci = CREDIT_INFO.get(uid) or {}
+            bst = buddy.get(uid) or {}
             u = usage.get(uid, {"total": 0.0, "count": 0, "models": {}})
             led = ledger.get(uid, {})
             status = led.get("status", "unknown")
@@ -622,7 +799,7 @@ class App:
             elif st_txt == "额度耗尽":
                 n_exh += 1
             rows.append((u["total"], uid, name, cr, u, st_txt, clear_at,
-                         checked_txt, status, ck, q_txt, qtip))
+                         checked_txt, status, ck, q_txt, qtip, ci, bst))
 
         rows.sort(key=lambda x: -x[0])
         try:
@@ -630,12 +807,16 @@ class App:
         except Exception:
             _meta = {}
         for (total, uid, name, cr, u, st_txt, clear_at, checked_txt, status, ck,
-             q_txt, qtip) in rows:
+             q_txt, qtip, ci, bst) in rows:
             share = ""
             if cr and cr > 0:
                 share = "%.0f%%" % (total / (total + cr) * 100) if (total + cr) else ""
             tag = "limited" if st_txt in ("限流中", "额度耗尽") else ("ok" if st_txt == "可用" else "")
             tags = [tag]
+            # 0.6.0：积分最近到期的临近度上色（24h 内红 / 7 天内黄 / 30 天内青）
+            et = cr_exp_tag(ci)
+            if et and tag != "limited":
+                tags.insert(0, et)
             # 0.5.8：快照被判死（写回前体检 401）的号打醒目标记，别再去双击切它
             if (_meta.get(uid) or {}).get("stale"):
                 name = "⚠ " + name
@@ -644,12 +825,14 @@ class App:
                 tags.append("now")
                 name = "▶ " + name
             iid = self.t1.insert("", "end", values=(
-                name, fmt_credits(cr) + ("*" if uid in CREDIT_STALE else ""), fmt_credits(total) if total else "0.00",
+                name, fmt_credits(cr) + ("*" if uid in CREDIT_STALE else ""), cr_exp_cell(ci),
+                fmt_credits(total) if total else "0.00",
                 u["count"] if u["count"] else "未用过",
                 ("%d 个" % len(u["models"])) if u["models"] else "未用过", share, st_txt,
                 q_txt,
                 fmt_left(clear_at) if st_txt == "限流中" else "—",
                 ck.get("text") or "-",
+                fmt_buddy(bst),
                 fmt_exp(WM.account_summary(uid).get("expiresAt")),
                 checked_txt), tags=tuple(tags))
             self.rowmap[iid] = uid
@@ -693,6 +876,22 @@ class App:
             self.mmodel[iid] = m
 
         # 统计条
+        try:
+            bk = WM.summarize_credit_days(CREDIT_INFO)
+        except Exception:
+            bk = {}
+        h24 = float(bk.get("h24") or 0)
+        d7 = float(bk.get("d7") or 0)
+        self.stat_labels["exp1"].config(text=fmt_credits(h24) if h24 else "0.00",
+                                        fg=RED if h24 else MUTED)
+        self.stat_labels["exp7"].config(text=fmt_credits(d7) if d7 else "0.00",
+                                        fg=YELLOW if d7 else MUTED)
+        n_trav = sum(1 for r in (buddy or {}).values()
+                     if isinstance(r, dict) and r.get("state") == "traveling")
+        n_arr = sum(1 for r in (buddy or {}).values()
+                    if isinstance(r, dict) and r.get("state") == "arrived")
+        self.stat_labels["cat"].config(text="在途%d 待领%d" % (n_trav, n_arr),
+                                       fg=YELLOW if n_arr else (GREEN if n_trav else MUTED))
         self.stat_labels["total"].config(text=fmt_credits(total_credits) + ((" 旧缓存%d个" % len(CREDIT_STALE)) if CREDIT_STALE else ""))
         self.stat_labels["ok"].config(text="%d / %d" % (n_ok, len(ACCOUNTS)), fg=GREEN)
         self.stat_labels["limited"].config(text="%d 个" % n_lim, fg=RED if n_lim else MUTED)
@@ -724,7 +923,8 @@ class App:
         self.lbl_model.config(text="当前模型：%s" % cur_model, fg=BLUE)
 
         self.cache = {"ledger": ledger, "relay": relay, "usage": usage,
-                      "credits": credits, "model": cur_model}
+                      "credits": credits, "model": cur_model,
+                      "credit_info": CREDIT_INFO, "buddy": buddy}
         self.foot.config(
             text="反代 127.0.0.1:%d · 账号库 %s（%d 个）· 模型状态 %s · 更新于 %s"
                  % (PORT, WM.ACCOUNTS_DIR, len(ACCOUNTS), WM.MODEL_FILE,
@@ -987,6 +1187,139 @@ class App:
         self._claim_busy = True
         threading.Thread(target=self._claim_worker, args=(todo, True), daemon=True).start()
 
+    # ---------------------------------------------------------------- 喵喵旅行
+    def _start_cat(self, mode):
+        """mode=depart 批量派喵喵出门；mode=claim 只回收到了站的礼物。"""
+        if getattr(self, "_cat_busy", False):
+            self.set_bar("喵喵任务还在跑，等这批回来再点。", YELLOW)
+            return
+        self._cat_busy = True
+        for b in (getattr(self, "btn_cat", None), getattr(self, "btn_cat_claim", None)):
+            try:
+                b.config(state="disabled")
+            except Exception:
+                pass
+        tip = ("→ 开始给全部账号派喵喵去旅游（没领养喵喵的会跳过）……" if mode != "claim"
+               else "→ 开始回收已经到站的喵喵礼物……")
+        self.set_bar(tip, YELLOW)
+        threading.Thread(target=self._cat_worker, args=(list(NAME.keys()), mode), daemon=True).start()
+
+    def cat_travel_all(self):
+        self._start_cat("depart")
+
+    def cat_claim_all(self):
+        self._start_cat("claim")
+
+    def _cat_worker(self, uids, mode):
+        try:
+            res = WM.buddy_run_many(uids, mode=mode)
+            ok_n = sum(1 for r in res if r.get("ok"))
+            skip = [r for r in res if r.get("skip")]
+            bad = [r for r in res if not r.get("ok") and not r.get("skip")]
+            head = "派喵喵" if mode != "claim" else "喵喵领奖"
+            txt = "✔ %s完成：%d 个成功" % (head, ok_n)
+            if skip:
+                txt += "，%d 个跳过（%s）" % (len(skip), str(skip[0].get("msg") or "")[:40])
+            if bad:
+                txt += "，%d 个失败（例：%s）" % (len(bad), str(bad[0].get("msg") or "")[:60])
+            self.msgq.put(("cat", txt, GREEN if ok_n else YELLOW))
+        except Exception as e:
+            self.msgq.put(("cat", "喵喵任务失败: %s: %s" % (type(e).__name__, e), RED))
+
+    # ---------------------------------------------------------------- 到期分布
+    def show_credit_popup(self):
+        """积分到期分布弹窗（对标 WorkDaddy 的「积分到期分布」）。"""
+        try:
+            bk = WM.summarize_credit_days(CREDIT_INFO)
+        except Exception:
+            bk = {}
+        win = tk.Toplevel(self.root)
+        win.title("积分到期分布 · %s" % WM.APP_NAME)
+        win.configure(bg=PANEL)
+        win.geometry("640x560")
+        try:
+            win.attributes("-topmost", bool(self.on_top.get()))
+        except Exception:
+            pass
+        fm = ("Microsoft YaHei UI", 9)
+        tk.Label(win, text="积分到期分布", bg=PANEL, fg=FG,
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=14, pady=(12, 0))
+        tk.Label(win, text="按剩余天数统计全部账号的可用积分；越靠上的越先蒸发，先花它。",
+                 bg=PANEL, fg=MUTED, font=fm).pack(anchor="w", padx=14, pady=(2, 8))
+
+        order = [("h24", "24小时内", RED), ("d7", "7天内", YELLOW),
+                 ("d30", "30天内", CYAN), ("later", "更久", GREEN),
+                 ("unknown", "有效期未知", MUTED), ("expired", "已过期", MUTED)]
+        tot = 0.0
+        for k, _l, _c in order:
+            try:
+                tot += float(bk.get(k) or 0)
+            except Exception:
+                pass
+        for key, label, color in order:
+            try:
+                v = float(bk.get(key) or 0)
+            except Exception:
+                v = 0.0
+            pct = (v / tot * 100.0) if tot else 0.0
+            row = tk.Frame(win, bg=PANEL)
+            row.pack(fill="x", padx=14, pady=2)
+            tk.Label(row, text=label, width=9, anchor="w", bg=PANEL, fg=color, font=fm).pack(side="left")
+            barw = max(2, int(300 * pct / 100.0))
+            bar = tk.Frame(row, bg=color, width=barw, height=13)
+            bar.pack_propagate(False)
+            bar.pack(side="left", padx=8)
+            tk.Label(row, text="%s（%.0f%%）" % (fmt_credits(v), pct),
+                     bg=PANEL, fg=FG, font=fm).pack(side="left")
+
+        tk.Frame(win, bg=HEAD, height=1).pack(fill="x", padx=14, pady=8)
+        tk.Label(win, text="按最近到期排序（前面几个先过期，切号时优先上）",
+                 bg=PANEL, fg=FG, font=fm).pack(anchor="w", padx=14)
+
+        wrap = tk.Frame(win, bg=PANEL)
+        wrap.pack(fill="both", expand=True, padx=14, pady=(4, 8))
+        cols = ("name", "exp", "days", "bal", "segs", "src")
+        heads = ("账号", "最近到期", "剩余", "余额 credits", "积分段数", "来源")
+        t = ttk.Treeview(wrap, columns=cols, show="headings", height=10)
+        for c, h, w, a in zip(cols, heads, (120, 104, 78, 96, 78, 76),
+                              ("w", "center", "center", "e", "center", "center")):
+            t.heading(c, text=h)
+            t.column(c, width=w, anchor=a)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        t.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+
+        rows = []
+        for uid, ent in CREDIT_INFO.items():
+            if not isinstance(ent, dict):
+                continue
+            ne = ent.get("nearestExpiry")
+            rows.append((ne or 9e18, uid, ent))
+        rows.sort(key=lambda x: x[0])
+        n_uni = n_unknown = n_none = 0
+        for _ne, uid, ent in rows:
+            if ent.get("unlimited"):
+                n_uni += 1
+            if not ent.get("nearestExpiry"):
+                n_unknown += 1
+            if ent.get("credits") is None:
+                n_none += 1
+            t.insert("", "end", values=(
+                NAME.get(uid, uid[:8]),
+                fmt_cr_exp(ent.get("nearestExpiry")),
+                fmt_cr_days(ent.get("days"), ent.get("nearestExpiry")),
+                fmt_credits(ent.get("credits")),
+                len(ent.get("segments") or []),
+                ent.get("from") or "—"))
+
+        tk.Label(win, text="账号 %d 个 · 未取到余额 %d 个 · 不限量 %d 个 · 有效期未知 %d 个 · 合计 %s"
+                          % (len(rows), n_none, n_uni, n_unknown, fmt_credits(tot)),
+                 bg=PANEL, fg=MUTED, font=fm).pack(anchor="w", padx=14)
+        tk.Button(win, text="关闭", command=win.destroy, bg=ACCENT, fg="#ffffff",
+                  relief="flat", padx=18, pady=4,
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(pady=10)
+
     # ---------------------------------------------------------------- 兜底重启
     def restart_wb_manual(self):
         if self.busy:
@@ -1043,9 +1376,18 @@ class App:
                 except Exception:
                     pass
                 done = True
+            elif kind == "cat":
+                self.set_bar(text, color or FG)
+                self._cat_busy = False
+                for b in (getattr(self, "btn_cat", None), getattr(self, "btn_cat_claim", None)):
+                    try:
+                        b.config(state="normal")
+                    except Exception:
+                        pass
+                done = True
         if done:
             try:
-                self.lbl_hint.config(text="双击账号行=无感切号　双击模型行=切模型（两者互不影响）")
+                self.lbl_hint.config(text="双击账号行=无感切号　双击模型行=切模型（互不影响）\n切号优先烧快到期的积分（credit_expiry_first）")
             except Exception:
                 pass
             self.safe_refresh()
