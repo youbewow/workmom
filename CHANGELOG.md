@@ -1,5 +1,45 @@
 ﻿# 更新记录
 
+## 0.7.0 — 2026-12-04
+**把 WorkDaddy 里还有用的五块搬进来（成长中心 / 每日积分消耗 / Token 用量 / 逐号保活），并补一个「刷新可用模型」**
+
+新增模块 `workmom_extras.py`（只用标准库，不依赖 WorkDaddy 进程与数据），面板第二行加 5 个按钮。
+
+**一、成长中心一键（抽奖 / 成长任务 / 盲盒 / 首喵）**
+- 接口：`GET /v2/activity/growth/lottery/chances`、`POST /v2/activity/growth/lottery/draw`、`GET /v2/activity/growth/tasks`、`POST /activity/growth/tasks/accept`、`POST /v2/activity/growth/buddy/open`、`POST /activity/growth/buddy/first`。
+- 函数：`growth_probe()` / `growth_draw()` / `growth_tasks()` / `growth_accept()` / `growth_blindbox()` / `growth_first_buddy()` / `growth_run_many(workers=3)`，结果逐号落 `data/growth_state.json`。
+- 一次全跑：抽奖 → 接成长任务 → 开盲盒 → 领首喵，面板弹窗逐号列结果，失败原因翻中文（`please accept buddy adoption agreement first` → 「需先在客户端同意领养协议」）。
+
+**二、每日积分消耗历史**
+- 官方 `/v2/plugin/usage` 按天切片分页拉取（跨天不复用 today anchor），只保存「验证过的每日总额」，今天允许短暂过期重抓，跨日后未完成的日只补抓一次再冻结为不可变历史，落 `data/credit_daily.json`。
+- 面板「每日积分消耗」弹窗：近 N 天逐号明细 + 当日合计，保留天数由 `credit_daily_keep_days` 控制。
+
+**三、Token 用量统计**
+- 扫本地 WorkBuddy 会话 jsonl（`walkJsonl` → `parseRecords` → `sessionAccount` → `aggregateRecords`），按账号 / 按天 / 按模型聚合，区分 input / output / cache-read / cache-write；按 mtime 排序 + 缓存，1800+ 文件约 3 秒。
+- 面板「Token 用量」弹窗给总表与分日表；会话目录可用 `token_stats_dir` 覆盖。
+
+**四、逐号会话保活**
+- 切号 → 新建会话发固定提示词（默认 `1+1=`）→ `session.wait` 等回执 → 恢复原号；实测 9 个号全发约 5.6 秒，单号返回 `1+1=2`。
+- 默认**关闭**（`keepchat.enabled=false`），因为会在 WorkBuddy 里真实建会话。`interval_days` 控制同一号多少天内不重发。
+- 踩坑：官方 `/v2/chat/completions` 对 `stream=false` 直接回 `400 code 11101 Non-stream chat request is currently not supported`，改成 SSE 流式（`stream=true, max_tokens=16`）逐行取 delta。
+
+**五、刷新可用模型（本次用户直接提的需求）**
+- 背景：WorkBuddy 客户端 `product.json` 已经有新模型（58 个定义），但面板只显示旧白名单，看不到。
+- `discover_models()` 读客户端模型目录 → `probe_models()` 逐个经本地反代发 1-token ping（带 `X-WM-Model`，并校验响应里的 model 等于请求 model，防静默降级）→ `refresh_models(apply=True, probe=True)` 把结果写回 `config.json` 的 `known_models`，面板右上角常驻显示 `当前模型｜可用 N｜未验 M｜目录 K 个`。
+- 顺带修掉真因：`server.py` 的 `_model_whitelist()` 只认旧的固定名单，新模型即使客户端有也会被反代拦成降级；现在把 `product.json` 的 chat 模型并入白名单（带缓存），实测 `deepseek-v4-flash / glm-5.2 / minimax-m3-pay / kimi-k2.7` 均能原样透传。
+- 本轮实测：`known_models` 从 14 扩到 27，完整探活 `alive 21 / dead 19 / 未验 6`，新增 `deepseek-v4-flash / minimax-m2.7 / minimax-m3-pay / glm-5.3-flashx / glm-5.2 / kimi-k2.8-preview / kimi-k2.7 / kimi-k2.6 / kimi-k2.5 / hunyuan-chat` 等。
+- 保护：探活链路本身不通（没登录号 / 反代没起）时**不回写** `known_models`，只做目录发现并沿用上次体检结论，避免把 27 个已验证模型冲成「可用 0｜未验 46」。启动时也改为 `catalog_only_scan()`，只刷客户端目录、不动白名单。
+- **反代不可用时自动降级：备份账号直连官方探活**。WorkBuddy 处于登出 / `workbuddy-desktop.info` 被置成 `logged-out` 时，反代拿不到 `current_uid`，探活会整体 502。此时 `refresh_models()` 会 `_pick_direct_uid()` 从 `accounts/` 备份里挑一个能刷新的号，用它的 token 直连官方 `/v2/chat/completions`（SSE、`max_tokens=4`）并发探活（`probe_models_direct(workers=6)`），台账里用 `probe_via="direct:<uid前8位>"` 标记通道。实测登出状态下 11.6 秒拿全 46 个结论。
+- **直连模式不虚胖白名单**：直连报「模型不存在 / 不给用」只记 `direct_dead`（软死），不当成真死、也不把目录里 25 个没验证的模型塞进 `known_models`；直连模式下 `known_models` 只保留「当前模型 + 直连确认可用 + 历史上反代确认过可用」的部分。实测 `known 21 / alive 21 / dropped 25`。
+- **新增「模型清单」按钮 + 右上角标签可点**：弹窗按状态分组列全部模型（模型 / 状态 / 回包码 / 耗时 / 备注），当前模型带 ★，表头写清探活通道（本机反代 / 备份账号直连）、目录数、白名单数、可用数。刷新成功后自动弹这个清单，不用再自己翻 `config.json`。
+- **状态口径统一**：右上角标签直连模式下显示 `可用 21｜不可用 25`（`dead ∪ direct_dead`），反代模式仍是 `可用 N｜未验 M`；`catalog_only_scan()` 现在继承 `probe_via / direct_dead / probe_error` 和上次探活结论，开机那次只在刷目录，不会再把它算成「未验 0」或「不可用 0」。
+
+**配置新增**：`keepchat{enabled,prompt,model,interval_days,max_accounts}`、`credit_daily_keep_days`、`token_stats_dir`；`config.example.json`、README「五·五 配置项速查」「六·八 T0 移植」同步。
+
+**验证**：`py_compile` 全过；无头实例化面板逐个调用 5 个新入口 + 真实刷新模型，ERRORS=0；真跑成长中心 9 号耗时 7.7 秒；Token 扫描 1884 文件 3.16 秒；逐号保活 9/9 成功。
+
+**模型清单实测（2026-12-04 21:18，WorkBuddy 当前登出）**：反代探活不可用 → 备份账号 `669399fb` 直连 → `refresh_models` 用时约 11.6 秒，`known_models` 21 个（新增 0 / 移除 0），标签 `当前 kimi-k3.1-pro｜可用 21｜不可用 25｜目录 42 个`；点「模型清单」弹窗 46 行（21 可用 + 25 不可用），可用清单含 `kimi-k3.1-pro / kimi-k3-2 / kimi-k3-1 / deepseek-v4.1-flash / deepseek-v4-pro / deepseek-v4-flash / deepseek-v3-2-volc / glm-5.3 / glm-5.3-flash / glm-5.3-flashx / glm-5.2 / step-5-preview / hy4-preview / wb-lite / minimax-m2.7 / minimax-m3-pay / kimi-k2.8-preview / kimi-k2.7 / kimi-k2.6 / kimi-k2.5 / hunyuan-chat`。
+
 ## 0.6.0 — 2026-12-04
 **把 WorkDaddy 的「积分有效过期时间」和「派喵喵去旅游」搬进来，面板配色对标 WorkDaddy**
 

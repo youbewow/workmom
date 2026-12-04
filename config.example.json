@@ -54,5 +54,17 @@
   "fallback_models": [
     "kimi-k3.1-pro",
     "deepseek-v4-pro"
-  ]
+  ],
+  "_comment_keepchat": "0.7.0 逐号会话保活（会真实创建 WorkBuddy 会话，默认关闭）：enabled 总开关 / prompt 固定提示词 / model 用哪个模型发 / interval_days 同一号多少天内不重复发 / max_accounts 单轮最多几个号，0=不限",
+  "keepchat": {
+    "enabled": false,
+    "prompt": "1+1=",
+    "model": "deepseek-v4.1-flash",
+    "interval_days": 3,
+    "max_accounts": 0
+  },
+  "_comment_credit_daily": "0.7.0 每日积分消耗日账：日账文件保留天数",
+  "credit_daily_keep_days": 400,
+  "_comment_token_stats": "0.7.0 Token 用量统计：留空=自动定位 WorkBuddy 会话目录",
+  "token_stats_dir": ""
 }

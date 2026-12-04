@@ -272,6 +272,10 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
 
 改完不需要重装，重启反代生效：`stop_all.bat` 后双击桌面 `workmom`。
 
+| `keepchat` | `{enabled:false, prompt:"1+1=", model:"deepseek-v4.1-flash", interval_days:3, max_accounts:0}` | 0.7.0 逐号会话保活；会真实建 WorkBuddy 会话，默认关 |
+| `credit_daily_keep_days` | `400` | 0.7.0 每日积分消耗日账保留天数 |
+| `token_stats_dir` | `""` | 0.7.0 Token 统计扫的会话目录，留空自动定位 |
+
 ## 六、反代接口
 
 - `GET /health` —— 存活 + 当前模型 + 当前 uid + 模型清单；另带自检字段 `cdp` / `hint` / `cdp_port` /
@@ -583,6 +587,36 @@ workmom 现在的做法：
 python -c "import workmom_core as WM, json; print(json.dumps(WM.buddy_snapshot_many(force=True), ensure_ascii=False, indent=2))"
 python -c "import workmom_core as WM, json; uids=[a['uid'] for a in WM.list_accounts()]; print(json.dumps(WM.buddy_run_many(uids, mode='depart'), ensure_ascii=False, indent=2))"
 ```
+
+## 六·八、T0 移植：成长中心 / 积分日账 / Token / 逐号保活 / 刷新模型（0.7.0 起）
+
+以上五块都在 `workmom_extras.py`（标准库实现，WorkDaddy 卸了照跑），面板第二行直接点。
+
+### 刷新可用模型（最常用）
+面板右上角常驻 `当前模型｜可用 N｜未验 M｜目录 K 个`（直连通道时显示 `可用 N｜不可用 M`）；点「刷新可用模型」= 重新读客户端 `product.json` + 逐模型探活，把活的写进 `config.json` 的 `known_models`。想知道「现在到底有哪些能用」，点旁边的「模型清单」按钮（或直接点右上角那行标签），弹窗按可用 / 不可用分组列全部模型，带当前模型 ★、回包码、耗时、失败原因。
+
+- 模型**必须过反代探活**才算可用（只出现在目录里但 ping 不通的记「未验」，不当成可用）。
+- 探活会校验响应 `model` 是否等于请求 `model`，防止上游静默降级成别的模型还被记成可用。
+- **探活链路不通时（没登 WorkBuddy / 反代没起）不会回写白名单**，只刷目录并沿用上次体检结论，状态栏红色提示原因。
+- **反代不通会自动降级**：WorkBuddy 登出（`workbuddy-desktop.info` 变 `logged-out`）时反代拿不到 `current_uid`，此时改用 `accounts/` 里一个备份账号的 token 直连官方 `/v2/chat/completions` 探活，台账记 `probe_via=direct:<uid>`。直连说「模型不存在」只记软死（`direct_dead`），不踢白名单，也不把目录里没验证的模型塞进 `known_models`。
+- 直连探活报 `11102 / 11150 / 11158` 的模型，在客户端 / 反代里未必真死（参数与用户类型不同），想准就等 WorkBuddy 登录后再点一次「刷新可用模型」，走反代口径复核。
+- 命令行等价物：`python workmom_extras.py models`（发现+探活）、`python workmom_extras.py all`（全部自测）。
+
+### 成长中心一键
+抽奖（`lottery/chances` + `lottery/draw`）→ 接成长任务（`growth/tasks` + `tasks/accept`）→ 开盲盒（`buddy/open`）→ 领首喵（`/activity/growth/buddy/first`），后台线程跑、按钮防重入，结束弹窗逐号给结果。失败原因翻中文，例如 `please accept buddy adoption agreement first` → 「需先在客户端同意领养协议」。
+
+### 每日积分消耗
+`/v2/plugin/usage` 按天分页拉，落 `data/credit_daily.json` 当不可变日账：今天允许过期重抓，跨日后只补抓一次就冻结。面板「每日积分消耗」看近 N 天逐号明细与合计，保留天数 `credit_daily_keep_days`。
+
+### Token 用量
+扫本地会话 jsonl 按账号 / 天 / 模型聚合，区分 input / output / cache-read / cache-write，按 mtime 增量扫描（1800+ 文件约 3 秒）。面板「Token 用量」给总表与分日表；目录不自动找到时用 `token_stats_dir` 指定。
+
+### 逐号保活发消息
+切号 → 新建会话发固定提示词 → `session.wait` 等回执 → 恢复原号。9 个号实测约 5.6 秒。
+
+- **默认关闭**（`keepchat.enabled=false`）：会在 WorkBuddy 里真实建会话。
+- 官方 `/v2/chat/completions` 不支持 `stream=false`（会回 `400 11101`），所以这里走 SSE。
+- `interval_days`：同一个号多少天内不重复发；`max_accounts`：单轮最多几个号，0=不限。
 
 ## 七、排障
 

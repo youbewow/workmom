@@ -465,12 +465,90 @@ def call_upstream(body):
 # 模型选择 / 上游请求构造（三种协议共用）
 # ----------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 客户端模型目录（product.json）——反代「认识新产品」的唯一本地权威来源
+# 旧逻辑白名单只认 config.json 的 known_models：WorkBuddy 一发新模型，客户端带
+# 模型名过来 _pick_name() 认不出 → 直接回落成「面板当前模型」→ 客户端永远看不到
+# 新模型。这里把客户端内置的 chat 模型也并进白名单，模型名才能真正透传给上游。
+# ---------------------------------------------------------------------------
+_CAT_CACHE = {"at": 0.0, "sig": None, "ids": []}
+_WL_CACHE = {"at": 0.0, "ids": []}
+# 非对话类（补全/画图/视频/向量等）不进白名单，免得客户端乱试打爆上游
+_CAT_SKIP_SUB = ("codewise", "completion", "image", "video", "kling", "sora",
+                 "tts", "embed", "rerank", "default-", "vision-alpha")
+
+
+def _product_json_paths():
+    paths, seen = [], set()
+    dirs = []
+    exe = str(_cfgval("wb_exe") or "")
+    if exe:
+        d = os.path.dirname(exe)
+        dirs += [d, os.path.dirname(d)]
+    dirs += [r"D:\Nworkbuddy", r"C:\Program Files\WorkBuddy",
+             r"C:\Program Files (x86)\WorkBuddy"]
+    rel = [r"resources\app.asar.unpacked\cli\product.json",
+           r"resources\app.asar.unpacked\@genie\agent-harness\cli\product.json",
+           r"resources\app.asar.unpacked\renderer\product.json",
+           r"resources\product.json",
+           r"product.json"]
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        for r in rel:
+            p = os.path.join(d, r)
+            if p.lower() in seen:
+                continue
+            seen.add(p.lower())
+            if os.path.isfile(p):
+                paths.append(p)
+    return paths
+
+
+def _catalog_chat_ids(max_age=60):
+    """product.json 里的 chat 模型 id；文件没变就吃缓存（60s 或 mtime 变化才重读）。"""
+    ps = _product_json_paths()
+    sig = []
+    for p in ps:
+        try:
+            sig.append((p.lower(), int(os.path.getmtime(p)), int(os.path.getsize(p))))
+        except Exception:
+            sig.append((p.lower(), 0, 0))
+    sig = tuple(sig)
+    now = time.time()
+    if _CAT_CACHE["ids"] and _CAT_CACHE["sig"] == sig and now - _CAT_CACHE["at"] < max_age:
+        return list(_CAT_CACHE["ids"])
+    ids = []
+    for p in ps:
+        try:
+            with open(p, encoding="utf-8-sig") as f:
+                d = json.load(f)
+        except Exception:
+            continue
+        for m in (d.get("models") or []) if isinstance(d, dict) else []:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip()
+            if not mid or mid in ("default", "auto") or mid in ids:
+                continue
+            low = mid.lower()
+            if any(s in low for s in _CAT_SKIP_SUB):
+                continue
+            ids.append(mid)
+    _CAT_CACHE.update({"at": now, "sig": sig, "ids": ids})
+    return list(ids)
+
+
 def _model_whitelist():
-    """认得的模型名：known_models ∪ fallback_models ∪ default_model ∪ 内置两个。
+    """认得的模型名：known_models ∪ fallback ∪ default ∪ 客户端产品目录 ∪ 内置两个。
 
     以前只认 known_models（本机是空的，实际靠兜底的两个），于是 fallback_models 里
     写 deepseek-v4-pro 会被当成陌生名字直接丢掉 —— 降级链永远是空转。
+    0.7.0 起并入 product.json 的 chat 模型，WorkBuddy 上新模型反代即时认得。
     """
+    now = time.time()
+    if _WL_CACHE["ids"] and now - _WL_CACHE["at"] < 5:
+        return list(_WL_CACHE["ids"])
     out = []
 
     def _push(m):
@@ -485,7 +563,13 @@ def _model_whitelist():
     _push(_cfgval("default_model"))
     _push("kimi-k3.1-pro")
     _push("kimi-k3-2")
-    return out
+    try:
+        for m in _catalog_chat_ids():
+            _push(m)
+    except Exception:
+        pass
+    _WL_CACHE.update({"at": now, "ids": out})
+    return list(out)
 
 
 def _pick_name(name):

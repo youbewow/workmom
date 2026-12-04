@@ -38,6 +38,45 @@ if BASE not in sys.path:
 
 import workmom_core as WM          # 账号 / 密钥 / 切号 / 签到 / 登录 / 模型状态
 
+# 0.7.0 T0 移植：成长中心 / 积分日账 / Token 统计 / 逐号保活 / 刷新模型目录
+try:
+    import workmom_extras as X
+except Exception as _e:            # 缺这个模块面板照常开，只是新按钮会提示不可用
+    X = None
+    X_ERR = "%s: %s" % (type(_e).__name__, _e)
+else:
+    X_ERR = ""
+
+_FB_TIPS = (
+    ("adoption agreement", "需先在客户端同意领养协议"),
+    ("energy", "能量不够"),
+    ("already", "已有 Buddy"),
+    ("not arrived", "旅行还没回来"),
+)
+
+
+def _short_brief(txt):
+    """把 models_brief 压缩成一行短标签：模型：可用 21｜未验 6｜目录 42 个"""
+    s = str(txt or "")
+    keep = []
+    for part in s.split("｜"):
+        part = part.strip()
+        if part.startswith("目录"):
+            part = part.split("（")[0].strip()
+        if part.startswith(("可用", "未验", "不可用", "直连不支持", "目录")):
+            keep.append(part)
+    return ("模型：" + "｜".join(keep)) if keep else s
+
+
+def _fb_tip(err):
+    """成长中心/首喵的英文业务报错翻成人话，避免弹窗里一列英文。"""
+    e = str(err or "")
+    low = e.lower()
+    for k, v in _FB_TIPS:
+        if k in low:
+            return v
+    return e[:16]
+
 WD = WM.cfg().get("wd_dir") or ""     # WorkDaddy 目录（可选），留空则该部分数据不展示
 CREDIT_CACHE = os.path.join(WD, "data", "account-credit-cache.json") if WD else ""
 USAGE_DB = os.path.join(WD, "data", "credit-usage.db") if WD else ""
@@ -544,6 +583,28 @@ class App:
         self.lbl_hint = tk.Label(top2, text="双击账号行=无感切号　双击模型行=切模型（互不影响）\n切号优先烧快到期的积分（credit_expiry_first）",
                                  bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9))
         self.lbl_hint.pack(side="right")
+
+        # ---------- 第三行：0.7.0 T0 移植（WorkDaddy 成长中心 / 日账 / Token / 保活）----------
+        top3 = tk.Frame(root, bg=BG)
+        top3.pack(fill="x", padx=16, pady=(0, 8))
+        self.btn_models = mkbtn(top3, "刷新可用模型", self.refresh_models_manual, CYAN, 12)
+        self.btn_models.pack(side="left")
+        self.btn_model_list = mkbtn(top3, "模型清单", self.show_models_list, BLUE, 12)
+        self.btn_model_list.pack(side="left", padx=(8, 0))
+        self.btn_growth = mkbtn(top3, "成长中心一键", self.growth_all, ACCENT, 12)
+        self.btn_growth.pack(side="left", padx=(8, 0))
+        self.btn_cr_daily = mkbtn(top3, "每日积分消耗", self.show_credit_daily, BLUE, 12)
+        self.btn_cr_daily.pack(side="left", padx=(8, 0))
+        self.btn_token = mkbtn(top3, "Token 用量", self.show_token_stats, GREEN, 12)
+        self.btn_token.pack(side="left", padx=(8, 0))
+        self.btn_keep = mkbtn(top3, "逐号保活发消息", self.keepchat_all, YELLOW, 12)
+        self.btn_keep.pack(side="left", padx=(8, 0))
+        self.lbl_models = tk.Label(top3, text="模型目录：读取中…", bg=BG, fg=MUTED,
+                                   font=("Microsoft YaHei UI", 9), cursor="hand2")
+        self.lbl_models.pack(side="right")
+        self.lbl_models.bind("<Button-1>", lambda e: self.show_models_list())
+        # 开机先做一次纯目录发现（不探活，秒级），保证面板一打开就是最新模型清单
+        threading.Thread(target=self._boot_models_scan, daemon=True).start()
 
         # ---------- 统计条 ----------
         stat = tk.Frame(root, bg=PANEL)
@@ -1101,6 +1162,359 @@ class App:
                 pass
 
     # ---------------------------------------------------------------- 无感登录
+    # ================================================== 0.7.0 T0 移植（对标 WorkDaddy）
+    def _boot_models_scan(self):
+        """开机只刷客户端模型目录（不探活、不改 known_models），几百毫秒出结果。"""
+        if X is None:
+            return
+        try:
+            X.catalog_only_scan()
+            self.msgq.put(("models", _short_brief(X.models_brief()), CYAN))
+        except Exception:
+            pass
+
+    def _need_extras(self):
+        """extras 模块没加载上时给一句明确失败原因，不让按钮点了没反应。"""
+        if X is None:
+            self.set_bar("workmom_extras 加载失败，该功能不可用：" + X_ERR, RED)
+            return False
+        return True
+
+    def _fmt_tok(self, n):
+        try:
+            n = float(n)
+        except Exception:
+            return "0"
+        if n >= 1e9:
+            return "%.2fB" % (n / 1e9)
+        if n >= 1e6:
+            return "%.2fM" % (n / 1e6)
+        if n >= 1e3:
+            return "%.1fK" % (n / 1e3)
+        return "%d" % n
+
+    def _popup_table(self, title, note, cols, heads, rows, widths=None):
+        """通用弹窗表格：0.7.0 新增的几个统计入口共用同一套观感。"""
+        win = tk.Toplevel(self.root)
+        win.title("%s · %s" % (title, WM.APP_NAME))
+        win.configure(bg=PANEL)
+        win.geometry("900x560")
+        try:
+            win.attributes("-topmost", bool(self.on_top.get()))
+        except Exception:
+            pass
+        fm = ("Microsoft YaHei UI", 9)
+        tk.Label(win, text=title, bg=PANEL, fg=FG,
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=14, pady=(12, 0))
+        tk.Label(win, text=note, bg=PANEL, fg=MUTED, font=fm,
+                 justify="left").pack(anchor="w", padx=14, pady=(2, 8))
+        wrap = tk.Frame(win, bg=PANEL)
+        wrap.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        t = ttk.Treeview(wrap, columns=cols, show="headings", height=16)
+        for i, (c, h) in enumerate(zip(cols, heads)):
+            t.heading(c, text=h)
+            t.column(c, width=(widths[i] if widths and i < len(widths) else 110),
+                     anchor="w" if i == 0 else "center")
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        t.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        for r in rows:
+            t.insert("", "end", values=tuple(r))
+        return win
+
+    # ------------------------------------------------ 模型清单（随时看有哪些可用）
+    def show_models_list(self):
+        """直接摊开上次的探活台账，不重新探活，秒开。"""
+        if not self._need_extras():
+            return
+        self._models_popup()
+
+    def _models_popup(self, rep=None):
+        try:
+            if rep:
+                cat = {"alive": rep.get("alive") or [], "unknown": rep.get("unknown") or [],
+                       "dead": rep.get("dead") or [], "current": rep.get("current") or "",
+                       "health": rep.get("health") or {}, "n_catalog": rep.get("n_catalog") or 0,
+                       "probe_via": rep.get("probe_via") or "",
+                       "direct_dead": rep.get("direct_dead") or [],
+                       "at": rep.get("at") or int(time.time()), "probe_used": rep.get("probe_used")}
+            else:
+                cat = X.model_catalog() or {}
+        except Exception as e:
+            self.set_bar("读模型台账失败: %s: %s" % (type(e).__name__, e), RED)
+            return
+        if not cat:
+            self.set_bar("还没刷新过模型，先点『刷新可用模型』", YELLOW)
+            return
+        health = cat.get("health") or {}
+        alive = list(cat.get("alive") or [])
+        unknown = list(cat.get("unknown") or [])
+        dead = list(cat.get("dead") or [])
+        ddead = set(cat.get("direct_dead") or [])
+        cur = cat.get("current") or ""
+        via = str(cat.get("probe_via") or "")
+
+        def _row(m, state):
+            h = health.get(m) or {}
+            ms = h.get("ms")
+            return (("%s ★当前" % m) if m == cur else m, state,
+                    str(h.get("code") or h.get("http") or "-"),
+                    ("%d" % ms) if isinstance(ms, int) else "-",
+                    (h.get("msg") or "")[:60])
+
+        rows = []
+        for m in alive:
+            rows.append(_row(m, "可用"))
+        for m in unknown:
+            rows.append(_row(m, "直连不支持" if m in ddead else "未验"))
+        for m in dead:
+            rows.append(_row(m, "不可用"))
+        if via == "relay":
+            channel = "本机反代（WorkBuddy 当前登录态）"
+        elif via.startswith("direct"):
+            channel = "备份账号直连官方（%s）" % via.split(":")[-1]
+        else:
+            channel = "未探活"
+        try:
+            known_n = len(WM.cfg().get("known_models") or [])
+        except Exception:
+            known_n = -1
+        note = ("清单时间 %s　探活通道：%s　当前模型：%s\n"
+                "客户端目录 %d 个 · 反代白名单 %d 个 · 本次确认可用 %d 个\n"
+                "★当前 = 反代正在用的模型；『可用』= 真实发过 ping 并拿到回包；"
+                "『直连不支持』= 这条链路不支持，反代可能还能用" % (
+                    time.strftime("%m-%d %H:%M", time.localtime(int(cat.get("at") or 0))), channel,
+                    cur or "-", int(cat.get("n_catalog") or 0), known_n, len(alive)))
+        self._popup_table("可用模型清单（%d 个可用）" % len(alive), note,
+                          ("m", "st", "c", "ms", "k"),
+                          ("模型", "状态", "回包", "耗时ms", "备注"),
+                          rows, widths=(240, 96, 70, 78, 380))
+
+    # ------------------------------------------------ 刷新可用模型（随时看有哪些模型）
+    def refresh_models_manual(self):
+        """重新读 WorkBuddy 客户端模型目录 + 逐个探活，回写 known_models，面板随即可见。"""
+        if not self._need_extras():
+            return
+        if getattr(self, "_mrefresh_busy", False):
+            self.set_bar("刷新模型还在跑，等它出结果……", YELLOW)
+            return
+        self._mrefresh_busy = True
+        try:
+            self.btn_models.config(state="disabled")
+        except Exception:
+            pass
+        self.set_bar("→ 正在读 WorkBuddy 模型目录 + 逐个探活（约 20~30 秒）……", YELLOW)
+        threading.Thread(target=self._mrefresh_worker, daemon=True).start()
+
+    def _mrefresh_worker(self):
+        try:
+            r = X.refresh_models(apply=True, probe=True)
+            alive = r.get("alive") or []
+            added = r.get("added") or []
+            dropped = r.get("dropped") or []
+            msg = "刷新模型完成：可用 %d 个 / 客户端目录 %d 个" % (len(alive), int(r.get("n_catalog") or 0))
+            if added:
+                msg += "；新增 %s%s" % ("、".join(added[:5]), "…" if len(added) > 5 else "")
+            if dropped:
+                msg += "；下线移除 %s%s" % ("、".join(dropped[:5]), "…" if len(dropped) > 5 else "")
+            via = str(r.get("probe_via") or "")
+            if via == "relay":
+                msg += "（探活通道：本机反代）"
+            elif via.startswith("direct"):
+                msg += "（反代没登录态，已用备份账号 %s 直连官方探活）" % via.split(":")[-1]
+            if r.get("error"):
+                self.msgq.put(("bar", "刷新模型未完成：%s" % r.get("error"), RED))
+            else:
+                if not r.get("probe_used"):
+                    msg += "（反代和直连都没探通，只做了目录发现）"
+                self.msgq.put(("bar", msg, GREEN))
+                if r.get("probe_used"):
+                    self.msgq.put(("popup", lambda rr=r: self._models_popup(rr), MUTED))
+            try:
+                self.msgq.put(("models", _short_brief(X.models_brief()), CYAN))
+            except Exception:
+                pass
+        except Exception as e:
+            self.msgq.put(("bar", "刷新模型失败: %s: %s" % (type(e).__name__, e), RED))
+        finally:
+            self._mrefresh_busy = False
+            try:
+                self.btn_models.config(state="normal")
+            except Exception:
+                pass
+
+    # ------------------------------------------------ 成长中心一键（抽奖/任务/首喵/盲盒）
+    def growth_all(self):
+        if not self._need_extras():
+            return
+        if getattr(self, "_growth_busy", False):
+            self.set_bar("成长中心还在跑，等它出结果……", YELLOW)
+            return
+        self._growth_busy = True
+        try:
+            self.btn_growth.config(state="disabled")
+        except Exception:
+            pass
+        self.set_bar("→ 逐号跑成长中心：抽奖 + 接成长任务 + 首喵 + 开盲盒……", YELLOW)
+        threading.Thread(target=self._growth_worker, daemon=True).start()
+
+    def _growth_worker(self):
+        try:
+            r = X.growth_run_many(workers=3)
+            rows = r.get("rows") or []
+            self.msgq.put(("bar", r.get("summary") or "成长中心跑完了", GREEN))
+            self.msgq.put(("popup", lambda: self._growth_popup(rows), MUTED))
+        except Exception as e:
+            self.msgq.put(("bar", "成长中心失败: %s: %s" % (type(e).__name__, e), RED))
+        finally:
+            self._growth_busy = False
+            try:
+                self.btn_growth.config(state="normal")
+            except Exception:
+                pass
+
+    def _growth_popup(self, rows):
+        out = []
+        for r in rows:
+            uid = r.get("uid") or ""
+            nm = NAME.get(uid) or display_name({"uid": uid})
+            lo = r.get("lottery") or {}
+            tk_ = r.get("tasks") or {}
+            bx = r.get("box") or {}
+            fb = r.get("first_buddy") or {}
+            try:
+                cr = float(lo.get("credit") or 0)
+            except Exception:
+                cr = 0.0
+            out.append((
+                nm,
+                ("抽 %d 次 %s" % (lo.get("drawn") or 0, ("+%g" % cr) if cr else "")) if lo.get("drawn") else "无抽奖机会",
+                len(tk_.get("accepted") or []),
+                len(bx.get("opened") or []),
+                (fb.get("name") or "已领") if fb.get("ok") else _fb_tip(fb.get("err") or "—"),
+                (r.get("err") or "")[:22] if not r.get("ok", True) else "",
+            ))
+        self._popup_table(
+            "成长中心一键执行结果",
+            "抽奖用官方 lottery 次数、任务是接取（进度需自己去客户端做）、首喵只对没有 Buddy 的号有效、盲盒要能量够 10 点。",
+            ("acc", "lot", "task", "box", "first", "err"),
+            ("账号", "抽奖", "接任务数", "开盲盒", "首喵", "备注"),
+            out, (150, 190, 92, 78, 150, 190))
+
+    # ------------------------------------------------ 每日积分消耗（官方 usage 账单）
+    def show_credit_daily(self):
+        if not self._need_extras():
+            return
+        try:
+            d = X.daily_summary(7)
+        except Exception as e:
+            self.set_bar("读每日积分账本失败: %s: %s" % (type(e).__name__, e), RED)
+            return
+        tb = d.get("table") or []
+        rows = [(str(r.get("day") or ""), fmt_credits(r.get("credit")),
+                 int(r.get("requests") or 0), int(r.get("accounts") or 0)) for r in tb]
+        bm = (d.get("by_model") or [])[:6]
+        today = d.get("today") or {}
+        note = ("近 %s 天合计 %s 积分｜日均 %s｜今日 %s（%s 次请求）\n按模型 TOP：%s\n"
+                "数据源：/billing/meter/get-user-request-usage 按天分页拉取，过去的天只写一次不再改（不可变日账）。"
+                % (d.get("days"), fmt_credits(d.get("total")), fmt_credits(d.get("avg")),
+                   fmt_credits(today.get("credit")), today.get("requests") or 0,
+                   "、".join("%s %s" % (m.get("model"), fmt_credits(m.get("credit"))) for m in bm) or "—"))
+        self._popup_table("每日积分消耗（官方 usage 账单）", note,
+                          ("day", "credit", "req", "acc"),
+                          ("日期", "消耗 credits", "请求数", "账号数"),
+                          rows, (150, 160, 110, 100))
+
+    # ------------------------------------------------ Token 用量（本地会话 jsonl 聚合）
+    def show_token_stats(self):
+        if not self._need_extras():
+            return
+        try:
+            t = X.token_report(30)
+        except Exception as e:
+            self.set_bar("Token 统计失败: %s: %s" % (type(e).__name__, e), RED)
+            return
+        tb = t.get("table") or []
+        rows = []
+        for r in tb:
+            rows.append((str(r.get("day") or ""), self._fmt_tok(r.get("in")), self._fmt_tok(r.get("out")),
+                         self._fmt_tok(r.get("cache_read")), self._fmt_tok(r.get("cache_write")),
+                         "%.1f%%" % float(r.get("cache_hit") or 0), int(r.get("requests") or 0)))
+        tt = t.get("total") or {}
+        note = ("近 %s 天：输入 %s｜输出 %s｜缓存命中读取 %s｜缓存写入 %s｜请求 %s 次\n"
+                "扫描本地会话 %s 个文件（%.1fs），按账号/模型/天聚合，缓存命中越高越省钱。"
+                % (t.get("days"), self._fmt_tok(tt.get("in")), self._fmt_tok(tt.get("out")),
+                   self._fmt_tok(tt.get("cread")), self._fmt_tok(tt.get("cwrite")),
+                   tt.get("requests") or 0, t.get("files") or 0, float(t.get("cost_sec") or 0)))
+        self._popup_table("Token 用量（本地 WorkBuddy/CodeBuddy 会话）", note,
+                          ("day", "in", "out", "cread", "cwrite", "hit", "req"),
+                          ("日期", "输入", "输出", "缓存读", "缓存写", "命中率", "请求"),
+                          rows, (120, 96, 96, 96, 86, 78, 70))
+
+    # ------------------------------------------------ 逐号保活发固定提示词
+    def keepchat_all(self):
+        if not self._need_extras():
+            return
+        if getattr(self, "_keep_busy", False):
+            self.set_bar("保活消息还在发，等它出结果……", YELLOW)
+            return
+        c = X.keepchat_config()
+        now = time.time()
+        if now - float(getattr(self, "_keep_confirm", 0) or 0) > 8:
+            self._keep_confirm = now
+            self.set_bar("⚠ 逐号保活会给每个账号各发一条「%s」（真实会话，会耗一点额度、并刷新该号 token）。"
+                         "确认就 8 秒内再点一次这个按钮。" % (c.get("prompt") or "1+1="), YELLOW)
+            return
+        self._keep_confirm = 0
+        self._keep_busy = True
+        try:
+            self.btn_keep.config(state="disabled")
+        except Exception:
+            pass
+        self.set_bar("→ 逐号发保活消息「%s」（模型 %s）……" % (c.get("prompt") or "1+1=", c.get("model") or "默认"), YELLOW)
+        threading.Thread(target=self._keep_worker, daemon=True).start()
+
+    def _keep_worker(self):
+        try:
+            import concurrent.futures as cf
+            uids = [a["uid"] for a in WM.list_accounts()]
+            c = X.keepchat_config()
+            with cf.ThreadPoolExecutor(max_workers=3) as ex:
+                res = list(ex.map(lambda u: X.keepchat_send(u), uids))
+            rows = []
+            for u, r in zip(uids, res):
+                rows.append({"uid": u, "ok": bool(r.get("ok")), "ms": r.get("ms"),
+                             "answer": r.get("answer") or "", "err": r.get("err") or "",
+                             "model": r.get("model") or c.get("model") or ""})
+            ok = sum(1 for x in rows if x["ok"])
+            self.msgq.put(("bar", "逐号保活完成：成功 %d / 共 %d 个号" % (ok, len(rows)),
+                           GREEN if ok == len(rows) else YELLOW))
+            self.msgq.put(("popup", lambda: self._keep_popup(rows), MUTED))
+        except Exception as e:
+            self.msgq.put(("bar", "逐号保活失败: %s: %s" % (type(e).__name__, e), RED))
+        finally:
+            self._keep_busy = False
+            try:
+                self.btn_keep.config(state="normal")
+            except Exception:
+                pass
+
+    def _keep_popup(self, rows):
+        out = []
+        for r in rows:
+            uid = r.get("uid") or ""
+            out.append((NAME.get(uid) or display_name({"uid": uid}),
+                        "成功" if r.get("ok") else "失败",
+                        (str(r.get("ms")) + " ms") if r.get("ms") else "—",
+                        (r.get("answer") or "")[:20],
+                        (r.get("err") or "")[:40]))
+        self._popup_table("逐号保活发消息结果",
+                          "每个账号各发一条固定提示词，只刷新 token 与活跃度，不切换当前账号。",
+                          ("acc", "st", "ms", "ans", "err"),
+                          ("账号", "结果", "耗时", "模型回复", "错误"),
+                          out, (140, 80, 100, 180, 300))
+
     def start_oauth(self):
         if getattr(self, "_oauth_busy", False):
             self.set_bar("授权流程还在跑，先等它出结果……", YELLOW)
@@ -1354,6 +1768,18 @@ class App:
             kind, text, color = item[0], item[1], (item[2] if len(item) > 2 else FG)
             if kind == "bar":
                 self.set_bar(text, color or YELLOW)
+            elif kind == "models":
+                try:
+                    if hasattr(self, "lbl_models"):
+                        self.lbl_models.config(text=str(text), fg=color or MUTED)
+                except Exception:
+                    pass
+            elif kind == "popup":
+                if callable(text):
+                    try:
+                        text()
+                    except Exception as e:
+                        self.set_bar("弹窗渲染失败: %s: %s" % (type(e).__name__, e), RED)
             elif kind in ("done", "model", "refresh"):
                 if text:
                     self.set_bar(text, color or FG)
