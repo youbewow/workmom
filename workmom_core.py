@@ -2104,6 +2104,62 @@ def probe_model(model, timeout=None):
     return out
 
 
+def _mh_probe_gap_sec():
+    """两发模型探活之间的最小间隔（秒），配置项 probe_gap_ms，默认 400ms。"""
+    try:
+        v = cfg().get("probe_gap_ms")
+        return max(0.0, (400.0 if v is None else float(v)) / 1000.0)
+    except Exception:
+        return 0.4
+
+
+def _mh_probe_reuse_sec():
+    """同模型上一次探活结论的复用窗口（秒），配置项 probe_reuse_sec，默认 90s。"""
+    try:
+        v = cfg().get("probe_reuse_sec")
+        return max(0.0, 90.0 if v is None else float(v))
+    except Exception:
+        return 90.0
+
+
+def _probe_series(cands, must=None):
+    """串行探活：复用近期结论 + 逐发节流。
+
+    为什么改：原来是 `[probe_model(m) for m in cands]` 连珠炮，几十发在秒级砸向同一个
+    登录账号，网关/风控顺手就把会话判掉（2026-12-04 那次掉登录就是这么来的）。现在：
+      1) probe_reuse_sec 内已经探过的模型直接复用台账结论，重复第二发不再发出；
+      2) must 里的模型（当前模型 / 已判死的）永远真探，不吃复用；
+      3) 每发之间隔 probe_gap_ms（默认 400ms），匀速放行。
+    """
+    gap = _mh_probe_gap_sec()
+    reuse = _mh_probe_reuse_sec()
+    mustset = {_norm_model(m) for m in (must or ())}
+    try:
+        book = (model_health() or {}).get("models") or {}
+    except Exception:
+        book = {}
+    now = int(time.time())
+    out = []
+    total = len(cands)
+    for i, m in enumerate(cands):
+        key = _norm_model(m)
+        prev = book.get(key) if isinstance(book, dict) else None
+        if reuse > 0 and key not in mustset and isinstance(prev, dict) and prev.get("source") == "probe":
+            try:
+                if now - int(prev.get("at") or 0) <= reuse:
+                    out.append({"model": m, "alive": prev.get("alive"),
+                                "code": prev.get("code") or "", "http": prev.get("http"),
+                                "msg": prev.get("msg") or "", "ms": 0,
+                                "at": int(prev.get("at") or now), "reused": True})
+                    continue
+            except Exception:
+                pass
+        out.append(probe_model(m))
+        if gap > 0 and i < total - 1:
+            time.sleep(gap)
+    return out
+
+
 def refresh_model_health(models=None, allow_switch=True, reason="manual", limit=0):
     """探测并刷新模型体检台账；当前模型已下线时不声不响地回退到还能用的那个。
 
@@ -2158,7 +2214,7 @@ def refresh_model_health(models=None, allow_switch=True, reason="manual", limit=
         rest = [m for m in cands if _norm_model(m) not in must]
         cands = (keep + rest)[:max(int(limit), len(keep))]
 
-    results = [probe_model(m) for m in cands]
+    results = _probe_series(cands, must)
     now = int(time.time())
     def _apply(d):
         for r in results:

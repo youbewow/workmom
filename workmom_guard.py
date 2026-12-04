@@ -794,7 +794,7 @@ def _qreset_ts(txt):
     return None
 
 
-def _qcache_live(hit, now=None):
+def _qcache_live(hit, now=None, ttl=PROBE_TTL):
     """缓存里的额度还能不能代表当下：既没过 PROBE_TTL，也没跨过它自己声明的重置时刻。
 
     撞墙那一刻写进去的 100% 会一直躺在缓存里，一旦它声明的 reset 时间过了，额度其实
@@ -804,7 +804,7 @@ def _qcache_live(hit, now=None):
         return False
     now = now or time.time()
     try:
-        if now - int(hit.get("at") or 0) > PROBE_TTL:
+        if now - int(hit.get("at") or 0) > ttl:
             return False
     except Exception:
         return False
@@ -966,20 +966,41 @@ def sweep_quotas(cfg, rs=None):
 
     面板靠它显示「哪个号额度已经耗尽」——只靠反代实测的话，没被请求过的号永远是空白。
     只探缓存过期（> PROBE_TTL）的号，且每个号就 1 个 token 的请求，烧不了多少。
+
+    0.7.1 防再犯：默认不拿当前登录账号当探针（quota_skip_current=true）。当前账号正在
+    跑业务，额外往它身上打额度探针最容易把会话打成风控；它排到最后，且缓存有效期放宽到
+    quota_current_probe_ttl（默认 3600s）。备份号全探完再考虑它。
     """
     rs = rs if rs is not None else relay_state(cfg)
     model = (rs or {}).get("model") or _active_model(cfg.get("default_model") or "")
     if not model:
         return 0
-    q = cfg.get("queue") or _load_queue(cfg)
+    q = list(cfg.get("queue") or _load_queue(cfg))
+    try:
+        cur = WM.current_uid()
+    except Exception:
+        cur = ""
+    skip_cur = cfg.get("quota_skip_current", True) is not False
+    cur_ttl = int(cfg.get("quota_current_probe_ttl") or 3600)
+    try:
+        gap = max(0.0, float(cfg.get("probe_gap_ms") if cfg.get("probe_gap_ms") is not None else 400) / 1000.0)
+    except Exception:
+        gap = 0.4
+    if cur and skip_cur:
+        q = [u for u in q if u != cur] + [u for u in q if u == cur]
     cache = _qprobe_load()
     now = int(time.time())
     n = 0
+    first = True
     for uid in q:
         key = "%s|%s" % (uid, model)
         hit = cache.get(key)
-        if _qcache_live(hit, now):
+        ttl = cur_ttl if (cur and uid == cur) else PROBE_TTL
+        if _qcache_live(hit, now, ttl):
             continue
+        if gap > 0 and not first:
+            time.sleep(gap)
+        first = False
         pct, rst, note = probe_quota(cfg, uid, model)
         n += 1
         if pct is not None and pct >= 99.5:

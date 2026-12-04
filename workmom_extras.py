@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import workmom_core as WM
 
-EXTRAS_VERSION = "0.7.0"
+EXTRAS_VERSION = "0.7.1"
 
 DATA = WM.DATA
 GROWTH_STATE_FILE = os.path.join(DATA, "growth_state.json")
@@ -1103,34 +1103,126 @@ def discover_models():
     return {"chat": chat, "all": allm, "sources": sources}
 
 
-def probe_models(models, workers=8, timeout=12):
-    """并发探活：走 core 的 probe_model（本地反代 → 上游）。"""
+# ------------------------------------------------ 探活节流 / 去重（0.7.1 防再犯）
+# 2026-12-04 掉登录复盘：模型体检是 8 路并发连珠炮，一两秒内几十发全砸在同一个登录账号上，
+# 网关/风控直接把会话判掉。这里加两道闸：同一模型短时间内只发一次（重复第二发消失），
+# 以及全局限速匀速放行。
+_PROBE_LOCK = threading.Lock()
+_PROBE_NEXT_AT = [0.0]
+_PROBE_RECENT = {}
+
+
+def _probe_gap_sec():
+    """两发探活之间的最小间隔（秒），配置项 probe_gap_ms，默认 400ms。"""
+    try:
+        v = WM.cfg().get("probe_gap_ms")
+        return max(0.0, (400.0 if v is None else float(v)) / 1000.0)
+    except Exception:
+        return 0.4
+
+
+def _probe_dedup_sec():
+    """同一模型结论复用窗口（秒），配置项 probe_dedup_sec，默认 120s。"""
+    try:
+        v = WM.cfg().get("probe_dedup_sec")
+        return max(0.0, 120.0 if v is None else float(v))
+    except Exception:
+        return 120.0
+
+
+def _probe_throttle():
+    """全局限速：两发探活之间至少隔 probe_gap_ms，多线程也共用同一条时间轴。"""
+    gap = _probe_gap_sec()
+    if gap <= 0:
+        return
+    while True:
+        with _PROBE_LOCK:
+            now = time.time()
+            if now >= _PROBE_NEXT_AT[0]:
+                _PROBE_NEXT_AT[0] = now + gap
+                return
+            wait = _PROBE_NEXT_AT[0] - now
+        time.sleep(min(max(wait, 0.01), 0.5))
+
+
+def _probe_recent_get(key):
+    win = _probe_dedup_sec()
+    if win <= 0:
+        return None
+    with _PROBE_LOCK:
+        hit = _PROBE_RECENT.get(key)
+    if not hit:
+        return None
+    if time.time() - float(hit.get("at") or 0) > win:
+        return None
+    return dict(hit.get("res") or {})
+
+
+def _probe_recent_put(key, res):
+    with _PROBE_LOCK:
+        _PROBE_RECENT[key] = {"at": time.time(), "res": dict(res or {})}
+        if len(_PROBE_RECENT) > 400:
+            for k in list(_PROBE_RECENT)[:200]:
+                _PROBE_RECENT.pop(k, None)
+
+
+def probe_models(models, workers=2, timeout=12):
+    """并发探活：走 core 的 probe_model（本地反代 → 上游）。
+
+    0.7.1 两道闸：① 同一模型 probe_dedup_sec（默认 120s）内只发一次，说不清（None）
+    的结论不缓存；② 全局限速 probe_gap_ms（默认 400ms），并发上限压到 2。
+    """
     out = {}
 
     def _one(m):
+        key = "relay|" + str(m)
+        hit = _probe_recent_get(key)
+        if hit:
+            hit["cached"] = True
+            return m, hit
+        _probe_throttle()
         try:
             r = WM.probe_model(m, timeout=timeout)
-            return m, r
         except Exception as e:
-            return m, {"model": m, "alive": None, "code": "", "http": 0,
-                       "msg": "%s: %s" % (type(e).__name__, str(e)[:60]), "ms": 0,
-                       "at": _now()}
+            r = {"model": m, "alive": None, "code": "", "http": 0,
+                 "msg": "%s: %s" % (type(e).__name__, str(e)[:60]), "ms": 0,
+                 "at": _now()}
+        res = {"alive": r.get("alive"), "code": r.get("code"), "http": r.get("http"),
+               "msg": (r.get("msg") or "")[:160], "ms": r.get("ms"), "at": r.get("at")}
+        if res.get("alive") is not None:
+            _probe_recent_put(key, res)
+        return m, res
 
-    with ThreadPoolExecutor(max_workers=max(1, min(16, int(workers or 8)))) as ex:
+    with ThreadPoolExecutor(max_workers=max(1, min(2, int(workers or 2)))) as ex:
         for m, r in ex.map(_one, models):
             out[m] = {"alive": r.get("alive"), "code": r.get("code"), "http": r.get("http"),
                       "msg": (r.get("msg") or "")[:160], "ms": r.get("ms"), "at": r.get("at")}
+            if r.get("cached"):
+                out[m]["cached"] = True
     return out
 
 
-def _pick_direct_uid(max_try=5):
-    """挑一个能用备份凭证换到 token 的账号（不依赖 WorkBuddy 当前是否登录）。"""
+def _pick_direct_uid(max_try=5, skip_current=None):
+    """挑一个能用备份凭证换到 token 的账号（不依赖 WorkBuddy 当前是否登录）。
+
+    0.7.1：默认跳过当前登录账号 —— 探活不该拿正在跑业务的号去打，只有备份号全废了
+    才退一步用当前号，避免把主登录会话打成风控。
+    """
     try:
         accs = WM.list_accounts() or []
     except Exception as e:
         return "", "", "%s: %s" % (type(e).__name__, str(e)[:60])
+    if skip_current is None:
+        try:
+            skip_current = WM.cfg().get("probe_avoid_current", True) is not False
+        except Exception:
+            skip_current = True
+    pool = [a for a in accs if str((a or {}).get("uid") or "")]
+    if skip_current:
+        backups = [a for a in pool if not (a or {}).get("is_current")]
+        pool = backups or pool
     err = ""
-    for a in accs[:max(1, int(max_try))]:
+    for a in pool[:max(1, int(max_try))]:
         uid = str((a or {}).get("uid") or "")
         if not uid:
             continue
@@ -1230,21 +1322,37 @@ def _probe_one_direct(tok, uid, model, timeout=20):
     return {"alive": None, "http": code, "code": "", "msg": "200 但没拿到片段", "ms": ms}
 
 
-def probe_models_direct(models, uid, tok, workers=6, timeout=20):
-    """并发直连探活（备份账号凭证），返回与 probe_models 同结构。"""
+def probe_models_direct(models, uid, tok, workers=2, timeout=20):
+    """并发直连探活（备份账号凭证），返回与 probe_models 同结构。
+
+    0.7.1 同样上闸：同模型 probe_dedup_sec 内只发一次 + 全局限速，并发上限 2。
+    """
     out = {}
 
     def _one(m):
+        key = "direct|%s|%s" % (uid, m)
+        hit = _probe_recent_get(key)
+        if hit:
+            hit["cached"] = True
+            return m, hit
+        _probe_throttle()
         try:
-            return m, _probe_one_direct(tok, uid, m, timeout=timeout)
+            r = _probe_one_direct(tok, uid, m, timeout=timeout)
         except Exception as e:
-            return m, {"alive": None, "http": 0, "code": "",
-                       "msg": "%s: %s" % (type(e).__name__, str(e)[:60]), "ms": 0}
+            r = {"alive": None, "http": 0, "code": "",
+                 "msg": "%s: %s" % (type(e).__name__, str(e)[:60]), "ms": 0}
+        res = {"alive": r.get("alive"), "code": r.get("code"), "http": r.get("http"),
+               "msg": (r.get("msg") or "")[:160], "ms": r.get("ms"), "at": _now()}
+        if res.get("alive") is not None:
+            _probe_recent_put(key, res)
+        return m, res
 
-    with ThreadPoolExecutor(max_workers=max(1, min(12, int(workers or 6)))) as ex:
+    with ThreadPoolExecutor(max_workers=max(1, min(2, int(workers or 2)))) as ex:
         for m, r in ex.map(_one, models):
             out[m] = {"alive": r.get("alive"), "code": r.get("code"), "http": r.get("http"),
-                      "msg": (r.get("msg") or "")[:160], "ms": r.get("ms"), "at": _now()}
+                      "msg": (r.get("msg") or "")[:160], "ms": r.get("ms"), "at": r.get("at") or _now()}
+            if r.get("cached"):
+                out[m]["cached"] = True
     return out
 
 
@@ -1252,7 +1360,7 @@ def model_catalog():
     return _read_json(MODEL_CATALOG_FILE, {})
 
 
-def refresh_models(apply=True, probe=True, keep_unknown=True, timeout=12, workers=8):
+def refresh_models(apply=True, probe=True, keep_unknown=True, timeout=12, workers=2):
     """刷新可用模型：目录发现 → 探活 → 回写 config.json 的 known_models。
 
     返回报告：{"known":[...],"alive":[...],"dead":[...],"unknown":[...],
@@ -1277,9 +1385,31 @@ def refresh_models(apply=True, probe=True, keep_unknown=True, timeout=12, worker
     probe_via = ""
     soft_dead = set()
     if probe and cands:
-        # 先探一个已知活模型，判断反代链路通不通；不通就别傻等 40 个超时
-        first = probe_models([cur or cands[0]], workers=1, timeout=timeout)
-        seed = first.get(cur or cands[0], {})
+        # 0.7.1 防再犯：默认不再拿当前登录账号先发一发嗅探。探活一律优先用备份号直连官方，
+        # 当前登录账号只服务真实业务请求（2026-12-04 掉登录就是被探活打掉的）。
+        # 想退回旧行为：config.json 里 probe_avoid_current=false。
+        seed = {}
+        first = {}
+        if c.get("probe_avoid_current", True) is not False:
+            seed = {"alive": None, "msg": "probe_avoid_current：本次不拿当前登录账号探活"}
+        else:
+            # 先探一个已知活模型，判断反代链路通不通；不通就别傻等 40 个超时
+            first = probe_models([cur or cands[0]], workers=1, timeout=timeout)
+            seed = first.get(cur or cands[0], {})
+        def _relay_try(tag=""):
+            """最后手段：用本机反代（= 当前登录账号）探活。只有备份号全废时才走这里。"""
+            f1 = probe_models([cur or cands[0]], workers=1, timeout=timeout)
+            s1 = f1.get(cur or cands[0], {})
+            if s1.get("alive") is None:
+                _log("刷新模型：备份号不可用，退回反代也探不通（%s），本轮只做客户端目录发现"
+                     % ((s1.get("msg") or "")[:40]))
+                return False, "", f1
+            rest = [m for m in cands if m not in f1]
+            if rest:
+                f1.update(probe_models(rest, workers=workers, timeout=timeout))
+            _log("刷新模型：%s，退回用当前反代探活（最后手段）" % (tag or "备份号不可用"))
+            return True, "relay", f1
+
         if seed.get("alive") is None:
             # 反代探活不通（多半是 WorkBuddy 当前没登录）：改用备份账号凭证直连官方
             duid, dtok, derr = _pick_direct_uid()
@@ -1295,17 +1425,11 @@ def refresh_models(apply=True, probe=True, keep_unknown=True, timeout=12, worker
                     _log("刷新模型：反代探活不可用（%s），已改用备份账号 %s 直连官方探活，%d 个有结论"
                          % ((seed.get("msg") or "")[:40], duid[:8], len(got)))
                 else:
-                    probe_used = False
-                    health = first
-                    probe_via = ""
-                    _log("刷新模型：反代与直连都探不通（%s / %s），本轮只做客户端目录发现"
-                         % ((seed.get("msg") or "")[:40], derr or "直连无结论"))
+                    ok, via, h1 = _relay_try("直连没拿到结论（%s）" % (derr or "直连无结论"))
+                    probe_used, probe_via, health = ok, via, h1
             else:
-                probe_used = False
-                health = first
-                probe_via = ""
-                _log("刷新模型：反代探活不可用（%s），备份账号也拿不到凭证（%s），本轮只做客户端目录发现"
-                     % ((seed.get("msg") or "")[:40], derr or ""))
+                ok, via, h1 = _relay_try("备份账号拿不到凭证（%s）" % (derr or ""))
+                probe_used, probe_via, health = ok, via, h1
         else:
             probe_used = True
             probe_via = "relay"

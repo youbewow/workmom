@@ -66,5 +66,11 @@
   "_comment_credit_daily": "0.7.0 每日积分消耗日账：日账文件保留天数",
   "credit_daily_keep_days": 400,
   "_comment_token_stats": "0.7.0 Token 用量统计：留空=自动定位 WorkBuddy 会话目录",
-  "token_stats_dir": ""
+  "token_stats_dir": "",
+  "_comment_probe_guard": "0.7.1 防再犯（2026-12-04 掉登录复盘）：probe_avoid_current=true 时探活/巡检不拿当前登录账号当探针，优先用备份号直连，只有备份号全废才退用当前号；probe_gap_ms 是两发探活之间的最小间隔（全局限速，默认 400ms）；probe_reuse_sec 是同模型结论复用窗口（默认 90s，当前模型与已判死模型不吃复用）；quota_skip_current=true 时额度巡检把当前账号排到最后并把它的缓存有效期放宽到 quota_current_probe_ttl 秒（默认 3600）",
+  "probe_avoid_current": true,
+  "probe_gap_ms": 400,
+  "probe_reuse_sec": 90,
+  "quota_skip_current": true,
+  "quota_current_probe_ttl": 3600
 }

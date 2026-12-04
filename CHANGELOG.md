@@ -1,5 +1,37 @@
 ﻿# 更新记录
 
+## 0.7.1 — 2026-12-04
+**修「登录又掉了」：探活不再拿当前登录账号当探针、不再连发、不再重复探**
+
+2026-12-04 20:44 现场复盘：20:34–20:40 面板连续四次刷新模型，known 27→46→27，日志里每个模型两行「已确认不可用（11102 当前模型不可用）」，逐模型 400+ 发探活全打在**当前登录账号**上；20:44 客户端进入 `interactive-logout`、删 `account-snapshot`、`auth:logout` 完成，`workbuddy-desktop.info` 被改名成 `.logged-out`。20:45 守护拿同一个号探额度直接吃 **HTTP 401 HTML**（网关/WAF 层拦截）。结论：不是本地文件坏，是被自己人打成了风控登出。
+
+**一、探活不再用当前登录账号（`probe_avoid_current=true`）**
+- `refresh_models()` 默认跳过「先用当前登录账号走反代探一个种子模型」这一发，直接走备份号直连官方。
+- `_pick_direct_uid()` 过滤掉 `is_current` 的账号，只用备份号取凭证；只有备份号全废才退一步用当前号。
+- 直连也拿不到结论时，才 `_relay_try()` 退回本机反代探活（最后手段，日志会写明是退回）。
+
+**二、探活节流（`probe_gap_ms=400`）**
+- 新增全文共享时间轴 `_PROBE_LOCK/_PROBE_NEXT_AT`，反代探活与直连探活都排队，任意两发之间至少 400ms，多线程也不打连发。
+- 并发上限：`probe_models` / `probe_models_direct` / `refresh_models` 的默认 workers 从 8 / 6 / 8 压到 **2**。
+
+**三、同模型结论复用（`probe_reuse_sec=90` + 去重 120s）**
+- `workmom_core._probe_series(cands, must)`：台账里 90 秒内 `source="probe"` 的结论直接复用（标 `reused`），不发请求；`must`（当前模型、已判死模型）永远真探；两次真探之间按 `probe_gap_ms` sleep。
+- `refresh_model_health()` 的 `results = [probe_model(m) for m in cands]` 改为 `_probe_series(cands, must)`——这同时干掉了「同一模型发两发」的重复（面板自检 + 模型刷新叠加时尤其明显）。
+- 反代/直连探活各加近期结论缓存（`relay|<model>` / `direct|<uid>|<model>`，默认 120 秒，None 不缓存），面板连点「刷新模型」不会再全量重打。
+
+**四、额度巡检（guard）也不再优先打主号（`quota_skip_current=true`）**
+- `sweep_quotas()` 把当前登录账号排到队列最后；它的缓存有效期放宽到 `quota_current_probe_ttl`（默认 3600s），备份号仍用 `PROBE_TTL`（1800s）。
+- 号与号之间也按 `probe_gap_ms` 间隔。
+
+**自测（本地，不触网）**
+- `py_compile`：`workmom_core/extras/guard/dashboard/server.py` 全 0。
+- 3 发探活间隔实测 `[0.400, 0.401]s`；同批立刻重探新增真探 **0 次**（全 cached）。
+- `_probe_series(["m1","m2"], must={"m2"})` → m1 复用、m2 真探，新增真探 1 次。
+- `_pick_direct_uid()` 在 `[cur, bak]` 场景下尝试顺序 = `['bak']`。
+- `sweep_quotas` 探针顺序 `['A','B','CUR']`（主号最后）。
+
+**回退开关**：`probe_avoid_current=false` + `quota_skip_current=false` 即回到 0.7.0 行为；`probe_gap_ms=0` 关闭节流。
+
 ## 0.7.0 — 2026-12-04
 **把 WorkDaddy 里还有用的五块搬进来（成长中心 / 每日积分消耗 / Token 用量 / 逐号保活），并补一个「刷新可用模型」**
 

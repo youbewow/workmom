@@ -275,6 +275,11 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
 | `keepchat` | `{enabled:false, prompt:"1+1=", model:"deepseek-v4.1-flash", interval_days:3, max_accounts:0}` | 0.7.0 逐号会话保活；会真实建 WorkBuddy 会话，默认关 |
 | `credit_daily_keep_days` | `400` | 0.7.0 每日积分消耗日账保留天数 |
 | `token_stats_dir` | `""` | 0.7.0 Token 统计扫的会话目录，留空自动定位 |
+| `probe_avoid_current` | `true` | 0.7.1 探活/巡检不拿当前登录账号当探针：优先用备份号直连官方，备份号全废才退回本机反代；`false` 恢复旧行为 |
+| `probe_gap_ms` | `400` | 0.7.1 两发探活之间最小间隔（全文共享一条时间轴，多线程也排队） |
+| `probe_reuse_sec` | `90` | 0.7.1 模型自检结论复用窗口；当前模型与已判死模型不吃复用，必须真探 |
+| `quota_skip_current` | `true` | 0.7.1 额度巡检把当前登录账号排到最后，优先探备份号；`false` 恢复旧顺序 |
+| `quota_current_probe_ttl` | `3600` | 0.7.1 当前登录账号的额度缓存有效期（比备份号默认 1800 秒更宽松，少打它） |
 
 ## 六、反代接口
 
