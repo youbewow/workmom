@@ -70,18 +70,18 @@ def sync_accounts():
 
 
 # 0.6.0：整套配色对标 WorkDaddy 面板（暗色 + 紫色主色），避免两套工具观感割裂
-BG = "#0a0a0c"
-PANEL = "#131316"
-HEAD = "#1b1b20"
-FG = "#e6e6e9"
-MUTED = "#9a9aa2"
-GREEN = "#22c55e"
-RED = "#e64c4c"
-YELLOW = "#f0a347"
-BLUE = "#62a8ff"
-ACCENT = "#7f77dd"
-CYAN = "#3ff3e3"
-LINE = "#2c2c33"
+BG = "#f4f5f7"        # 窗口底色：浅灰白
+PANEL = "#ffffff"     # 表格 / 卡片底：纯白
+HEAD = "#e8ebf0"      # 表头 / 按钮底：浅灰
+FG = "#1d2129"        # 主文字：近黑
+MUTED = "#6b7280"     # 次要文字：中灰
+GREEN = "#15803d"     # 正常 / 可用
+RED = "#d13438"       # 限流 / 异常
+YELLOW = "#b26a00"    # 临近到期
+BLUE = "#1a56db"      # 模型 / 链接
+ACCENT = "#6455d6"    # 品牌紫
+CYAN = "#0e7490"      # 30天内到期
+LINE = "#d0d5dd"      # 分隔线 / 选中底
 
 
 def read_json(path, default=None):
@@ -1435,7 +1435,23 @@ class App:
                 self.safe_refresh(silent=True)
 
 
+def _ensure_stdio():
+    """pythonw.exe 启动时 sys.stdout / sys.stderr 为 None，
+    任何 print / 异常回溯都会抛 AttributeError 把窗口带崩，这里统一兜底到日志文件。"""
+    try:
+        logdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        os.makedirs(logdir, exist_ok=True)
+        f = open(os.path.join(logdir, "dashboard.log"), "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = f
+        if sys.stderr is None:
+            sys.stderr = f
+    except Exception:
+        pass
+
+
 def main():
+    _ensure_stdio()
     root = tk.Tk()
     App(root)
     root.mainloop()
