@@ -929,6 +929,10 @@ def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
 
 _SWEEPING = False
 _MCHECKING = False
+# 0.7.2：额度巡检改为「启动跑一次 + 手动开关」。
+# _SWEEP_DONE 只在本进程内记一次：启动首轮判断完立刻置 True，
+# 之后是否再自动巡检完全由 config.json 的 quota_sweep_auto 决定。
+_SWEEP_DONE = False
 
 
 def model_check_once(cfg, allow_switch=True, reason="guard"):
@@ -961,7 +965,7 @@ def model_check_once(cfg, allow_switch=True, reason="guard"):
     return out
 
 
-def sweep_quotas(cfg, rs=None):
+def sweep_quotas(cfg, rs=None, force=False):
     """把队列里每个号在当前模型上的额度都探一遍，落进 data/quota_probe_cache.json。
 
     面板靠它显示「哪个号额度已经耗尽」——只靠反代实测的话，没被请求过的号永远是空白。
@@ -970,6 +974,9 @@ def sweep_quotas(cfg, rs=None):
     0.7.1 防再犯：默认不拿当前登录账号当探针（quota_skip_current=true）。当前账号正在
     跑业务，额外往它身上打额度探针最容易把会话打成风控；它排到最后，且缓存有效期放宽到
     quota_current_probe_ttl（默认 3600s）。备份号全探完再考虑它。
+
+    0.7.2：force=True 时无视缓存 TTL（面板「立即巡检额度」/ CLI --sweep 用），
+    但仅限用户手动触发——自动路径一律走缓存，别把 TTL 逻辑废掉。
     """
     rs = rs if rs is not None else relay_state(cfg)
     model = (rs or {}).get("model") or _active_model(cfg.get("default_model") or "")
@@ -996,7 +1003,7 @@ def sweep_quotas(cfg, rs=None):
         key = "%s|%s" % (uid, model)
         hit = cache.get(key)
         ttl = cur_ttl if (cur and uid == cur) else PROBE_TTL
-        if _qcache_live(hit, now, ttl):
+        if not force and _qcache_live(hit, now, ttl):
             continue
         if gap > 0 and not first:
             time.sleep(gap)
@@ -1303,6 +1310,18 @@ def main():
                                          int(x.get("ms") or 0)))
         return 0 if r.get("current_alive") is not False else 2
 
+    # 手动额度巡检：python workmom_guard.py --sweep [--no-force]
+    # 面板「立即巡检额度」按钮走这里。默认 force（无视缓存 TTL，真探一遍），
+    # 加 --no-force 则只补缓存过期的号。守护进程在跑也能单独执行（不抢锁）。
+    if "--sweep" in args:
+        force = "--no-force" not in args
+        log("手动额度巡检（%s）" % ("强制全探" if force else "只补过期"))
+        n = sweep_quotas(cfg, None, force=force)
+        st["last_sweep_at"] = time.time()
+        save_state(st)
+        print("本轮探了 %d 个号" % n)
+        return 0
+
     if already_running():
         log("已有守护进程在跑（%s），退出" % LOCK_FILE)
         return 0
@@ -1446,15 +1465,32 @@ def main():
                             break
 
             # 5) 额度巡检 —— 把所有号的额度都探一遍写进缓存，面板才能说出「哪个号耗尽」。
-            #    放后台线程，别让 8 个号的串行探测拖慢 6004 的响应速度。
+            #    0.7.2 起默认不再周期性自动巡检：每次巡检都会真实触碰上游 8 个号，
+            #    旧快照 token 被上游 401 后反复探，等于自己把号探掉登录。
+            #    现在是「启动首轮跑一次（quota_sweep_on_start）+ 面板手动开关
+            #    （quota_sweep_auto，开了才按 quota_sweep_secs 周期跑）」。
             if not dry:
                 try:
                     sweep_gap = float(cfg.get("quota_sweep_secs") or 600)
                 except Exception:
                     sweep_gap = 600.0
-                global _SWEEPING
-                if (time.time() - (st.get("last_sweep_at") or 0) >= sweep_gap
-                        and not _SWEEPING):
+                # 面板开关要即时生效：guard 只在启动时 load_cfg 一次，
+                # 这里单独重读一次配置，只取两个巡检开关（读文件，零上游成本）
+                try:
+                    live_cfg = load_cfg()
+                except Exception:
+                    live_cfg = cfg
+                global _SWEEPING, _SWEEP_DONE
+                need_sweep = False
+                if not _SWEEP_DONE:
+                    # 启动首轮：只在进程启动后判一次，跑不跑都记下，避免每轮循环反复判
+                    _SWEEP_DONE = True
+                    if live_cfg.get("quota_sweep_on_start", True) is not False:
+                        need_sweep = True
+                        log("额度巡检：本次启动执行一次（之后不自动，除非面板打开「额度自动巡检」）")
+                elif live_cfg.get("quota_sweep_auto", False) is True:
+                    need_sweep = (time.time() - (st.get("last_sweep_at") or 0)) >= sweep_gap
+                if need_sweep and not _SWEEPING:
                     _SWEEPING = True
                     st["last_sweep_at"] = time.time()
                     save_state(st)

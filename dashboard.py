@@ -497,6 +497,9 @@ class App:
         self.root = root
         self.auto = tk.BooleanVar(value=True)
         self.auto_claim = tk.BooleanVar(value=True)
+        # 0.7.2 额度巡检开关：默认关（只在 guard 启动时跑一次），
+        # 勾上才恢复「每 quota_sweep_secs 自动巡检全账号额度」的老行为
+        self.auto_sweep = tk.BooleanVar(value=self._cfg_get("quota_sweep_auto", False) is True)
         # 双击切号相关
         self.busy = False                 # 正在切号，禁止并发
         self.busy_model = False           # 正在切模型
@@ -580,6 +583,13 @@ class App:
         tk.Checkbutton(top2, text="启动时自动领今日积分", variable=self.auto_claim, bg=BG, fg=MUTED,
                        selectcolor=PANEL, activebackground=BG, activeforeground=FG,
                        font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(12, 0))
+        # 0.7.2 额度巡检：默认只在 guard 启动时跑一次，之后要么手动点，要么勾上面这个
+        self.btn_sweep = mkbtn(top2, "立即巡检额度", self.sweep_quota_manual, BLUE, 12)
+        self.btn_sweep.pack(side="left", padx=(12, 0))
+        tk.Checkbutton(top2, text="额度自动巡检(每10分)", variable=self.auto_sweep,
+                       command=self._toggle_auto_sweep, bg=BG, fg=MUTED, selectcolor=PANEL,
+                       activebackground=BG, activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(8, 0))
         self.lbl_hint = tk.Label(top2, text="双击账号行=无感切号　双击模型行=切模型（互不影响）\n切号优先烧快到期的积分（credit_expiry_first）",
                                  bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9))
         self.lbl_hint.pack(side="right")
@@ -1601,6 +1611,85 @@ class App:
         self._claim_busy = True
         threading.Thread(target=self._claim_worker, args=(todo, True), daemon=True).start()
 
+    # ---------------------------------------------------------------- 额度巡检开关（0.7.2）
+    def _cfg_get(self, key, default=None):
+        """读 config.json 的单个键——面板的巡检开关要和 guard 共用同一份配置"""
+        try:
+            with open(WM.CONFIG_FILE, encoding="utf-8-sig") as f:
+                return (json.load(f) or {}).get(key, default)
+        except Exception:
+            return default
+
+    def _cfg_set(self, key, val):
+        """写 config.json 的单个键，保留其它键。
+
+        guard 主循环每轮都会重读这两个开关，所以这里写完即时生效，不用重启守护进程。
+        """
+        path = WM.CONFIG_FILE
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                c = json.load(f) or {}
+        except Exception:
+            c = {}
+        c[key] = val
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(c, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+
+    def _toggle_auto_sweep(self):
+        on = bool(self.auto_sweep.get())
+        try:
+            self._cfg_set("quota_sweep_auto", on)
+        except Exception as e:
+            self.set_bar("额度自动巡检开关写入失败: %s: %s" % (type(e).__name__, e), RED)
+            return
+        if on:
+            try:
+                mins = int((self._cfg_get("quota_sweep_secs", 600) or 600) / 60)
+            except Exception:
+                mins = 10
+            self.set_bar("已开启额度自动巡检：每 %d 分钟探一次全账号（会真实触碰上游）" % mins, YELLOW)
+        else:
+            self.set_bar("已关闭额度自动巡检：只在 guard 启动时跑一次，需要时点「立即巡检额度」", GREEN)
+
+    def sweep_quota_manual(self):
+        """手动跑一轮额度巡检，等价 `workmom_guard.py --sweep`（force 探，不看缓存 TTL）"""
+        if getattr(self, "_sweep_busy", False):
+            self.set_bar("额度巡检还在跑，等这轮回来再点。", YELLOW)
+            return
+        self._sweep_busy = True
+        try:
+            self.btn_sweep.config(state="disabled")
+        except Exception:
+            pass
+        self.set_bar("→ 开始手动巡检全账号额度（每号一个 token 请求，逐号慢慢来）……", YELLOW)
+        threading.Thread(target=self._sweep_worker, daemon=True).start()
+
+    def _sweep_worker(self):
+        try:
+            guard = os.path.join(BASE, "workmom_guard.py")
+            py = sys.executable or "python"
+            # 面板是 pythonw 起的，子进程用 python.exe 才能正常拿到输出
+            if py.lower().endswith("pythonw.exe"):
+                alt = os.path.join(os.path.dirname(py), "python.exe")
+                if os.path.exists(alt):
+                    py = alt
+            kw = {}
+            if os.name == "nt":
+                kw["creationflags"] = 0x08000000          # CREATE_NO_WINDOW，别弹黑框
+            p = subprocess.run([py, guard, "--sweep"], cwd=BASE, capture_output=True,
+                               text=True, timeout=900, **kw)
+            out = (p.stdout or "").strip().splitlines()
+            tail = out[-1] if out else "（无输出）"
+            err = (p.stderr or "").strip()
+            if p.returncode == 0:
+                self.msgq.put(("sweep", "✔ 额度巡检完成：%s" % tail, GREEN))
+            else:
+                self.msgq.put(("sweep", "额度巡检失败(rc=%s)：%s" % (p.returncode, (err or tail)[-160:]), RED))
+        except Exception as e:
+            self.msgq.put(("sweep", "额度巡检异常: %s: %s" % (type(e).__name__, e), RED))
+
     # ---------------------------------------------------------------- 喵喵旅行
     def _start_cat(self, mode):
         """mode=depart 批量派喵喵出门；mode=claim 只回收到了站的礼物。"""
@@ -1810,6 +1899,14 @@ class App:
                         b.config(state="normal")
                     except Exception:
                         pass
+                done = True
+            elif kind == "sweep":
+                self.set_bar(text, color or FG)
+                self._sweep_busy = False
+                try:
+                    self.btn_sweep.config(state="normal")
+                except Exception:
+                    pass
                 done = True
         if done:
             try:
