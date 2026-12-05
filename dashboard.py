@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.request
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -121,6 +122,13 @@ BLUE = "#1a56db"      # 模型 / 链接
 ACCENT = "#6455d6"    # 品牌紫
 CYAN = "#0e7490"      # 30天内到期
 LINE = "#d0d5dd"      # 分隔线 / 选中底
+
+# 0.7.5 圆角按钮的软形态 / 禁用态配色（直角换成圆弧后需要一套中性色把层次拉开）
+SOFT = "#f1f3f7"      # 软按钮底色（标题栏小按钮 / 菜单按钮）
+SOFT_HOVER = "#e5e8ef"  # 软按钮悬停
+DIS_BG = "#f2f4f7"    # 禁用底
+DIS_EDGE = "#e6e9ef"  # 禁用描边
+DIS_FG = "#aeb4bf"    # 禁用文字
 
 
 def read_json(path, default=None):
@@ -492,6 +500,229 @@ def cr_exp_cell(ent):
     return "%s %s" % (d, fmt_cr_days(ent.get("days"), ne))
 
 
+# ---------------------------------------------------------------- 圆角控件（0.7.4）
+def _parent_bg(w, default=None):
+    """取父容器底色，用来填充圆角外的四个死角，保证圆角边缘不露白。"""
+    try:
+        return str(w.cget("bg"))
+    except Exception:
+        return default or "#f4f5f7"
+
+
+def _shade(color, k=0.88):
+    """把颜色按比例调暗（k<1）/调亮（k>1）——给实心按钮算悬停色和描边色用。"""
+    try:
+        c = str(color).lstrip("#")
+        if len(c) != 6:
+            return color
+        r, g, b = (int(c[i:i + 2], 16) for i in (0, 2, 4))
+        r, g, b = [max(0, min(255, int(v * k))) for v in (r, g, b)]
+        return "#%02x%02x%02x" % (r, g, b)
+    except Exception:
+        return color
+
+
+class RoundBtn(tk.Canvas):
+    """圆角按钮。
+
+    tk.Button 就算 relief="flat" 也是四个直角，用户要的是圆弧。Tk 原生没有圆角控件，
+    这里用 Canvas 自绘：1px 描边 + 圆角实心 + 居中文字 + 悬停变色 + 禁用变灰。
+    为了不动面板里上百处 `self.btn_x.config(state="disabled")`，把 tk.Button 那套常用
+    接口（config/configure 的 state/text/command/bg/fg、cget、invoke、flash）全部代理出来，
+    老代码一行都不用改。
+    """
+
+    def __init__(self, master, text="", command=None, bg=None, fg=FG, hover=None,
+                 edge=LINE, font=("Microsoft YaHei UI", 9), padx=13, pady=5,
+                 radius=11, cursor="hand2", **kw):
+        self._pbg = _parent_bg(master, BG)
+        tk.Canvas.__init__(self, master, highlightthickness=0, bd=0, bg=self._pbg,
+                           cursor=cursor, takefocus=0, **kw)
+        if bg is None:
+            # 父容器是浅灰就白底按钮，父容器是白条就浅灰底按钮 —— 保证有对比不糊成一片
+            bg = PANEL if self._pbg.upper() == BG.upper() else "#f2f4f7"
+        self._text = str(text)
+        self._command = command
+        self._bg = bg
+        self._fg = fg
+        self._edge = edge or LINE
+        self._hover = hover or HEAD
+        self._font = font
+        self._padx = padx
+        self._pady = pady
+        self._radius = radius
+        self._state = "normal"
+        self._inside = False
+        self._cw = self._ch = 0
+        self._bbox = None
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self._resize()
+
+    # ---------------- 尺寸 / 绘制 ----------------
+    def _resize(self):
+        try:
+            f = tkfont.Font(font=self._font)
+            w = max(28, f.measure(self._text or " ") + 2 * self._padx)
+            h = max(22, f.metrics("linespace") + 2 * self._pady)
+        except Exception:
+            w, h = 80, 26
+        # 注意：千万别用 self._w/_h —— tkinter 把 widget 的 Tcl 路径名存在 self._w 上，
+        # 覆盖它会报 `invalid command name "72"`。这里用 _cw/_ch 单独记尺寸。
+        self._cw, self._ch = int(w), int(h)
+        tk.Canvas.config(self, width=self._cw, height=self._ch)
+        self._paint()
+
+    def _fill(self):
+        if self._state == "disabled":
+            # 0.7.5：禁用态统一成浅灰实心，别在实心主色按钮上留出一块透明洞
+            return DIS_BG
+        return self._hover if self._inside else self._bg
+
+    def _rr(self, x1, y1, x2, y2, r, fill):
+        """实心圆角矩形：四角扇形 + 两条矩形拼出来（Tk 无原生圆角）。"""
+        r = max(1, min(int(r), int((x2 - x1) / 2), int((y2 - y1) / 2)))
+        d = 2 * r
+        arc = self.create_arc
+        arc(x1, y1, x1 + d, y1 + d, start=90, extent=90, style="pieslice",
+            fill=fill, outline=fill)
+        arc(x2 - d, y1, x2, y1 + d, start=0, extent=90, style="pieslice",
+            fill=fill, outline=fill)
+        arc(x2 - d, y2 - d, x2, y2, start=270, extent=90, style="pieslice",
+            fill=fill, outline=fill)
+        arc(x1, y2 - d, x1 + d, y2, start=180, extent=90, style="pieslice",
+            fill=fill, outline=fill)
+        self.create_rectangle(x1 + r, y1, x2 - r, y2, fill=fill, outline=fill)
+        self.create_rectangle(x1, y1 + r, x2, y2 - r, fill=fill, outline=fill)
+
+    def _paint(self):
+        try:
+            self.delete("all")
+            w, h = self._cw - 1, self._ch - 1
+            if w <= 2 or h <= 2:
+                return
+            dis = self._state == "disabled"
+            edge = DIS_EDGE if dis else self._edge
+            self._rr(0, 0, w, h, self._radius, edge)
+            self._rr(1, 1, w - 1, h - 1, self._radius - 1, self._fill())
+            fg = DIS_FG if dis else self._fg
+            self.create_text(w / 2.0, h / 2.0, text=self._text, fill=fg,
+                             font=self._font)
+        except Exception:
+            pass
+
+    # ---------------- 事件 ----------------
+    def _on_enter(self, _e=None):
+        self._inside = True
+        self._paint()
+
+    def _on_leave(self, _e=None):
+        self._inside = False
+        self._paint()
+
+    def _on_press(self, _e=None):
+        self._paint()
+
+    def _on_click(self, _e=None):
+        self.invoke()
+
+    def invoke(self):
+        if self._state == "disabled":
+            return None
+        cb = self._command
+        if callable(cb):
+            return cb()
+        return None
+
+    def flash(self):
+        self._inside = True
+        self._paint()
+        try:
+            self.after(120, self._on_leave)
+        except Exception:
+            pass
+
+    # ---------------- tk.Button 接口代理 ----------------
+    def config(self, **kw):
+        redraw = False
+        if "text" in kw:
+            self._text = str(kw.pop("text"))
+            redraw = True
+        if "state" in kw:
+            self._state = str(kw.pop("state"))
+            redraw = True
+        if "command" in kw:
+            self._command = kw.pop("command")
+        for k, attr in (("bg", "_bg"), ("background", "_bg"), ("fg", "_fg"),
+                        ("foreground", "_fg"), ("hover", "_hover"),
+                        ("edge", "_edge"), ("font", "_font")):
+            if k in kw:
+                setattr(self, attr, kw.pop(k))
+                redraw = True
+        if "padx" in kw:
+            self._padx = int(kw.pop("padx"))
+            redraw = True
+        if "pady" in kw:
+            self._pady = int(kw.pop("pady"))
+            redraw = True
+        # tk.Button 那堆形状参数直接吞掉，别让它们掉进 Canvas 报 TclError
+        for k in ("relief", "activebackground", "activeforeground", "overrelief",
+                  "highlightbackground", "highlightcolor", "borderwidth", "bd",
+                  "anchor", "justify", "wraplength"):
+            kw.pop(k, None)
+        if kw:
+            try:
+                tk.Canvas.config(self, **kw)
+            except Exception:
+                pass
+        if redraw:
+            self._resize()
+
+    configure = config
+
+    def cget(self, key):
+        if key == "text":
+            return self._text
+        if key == "state":
+            return self._state
+        if key in ("bg", "background"):
+            return self._bg
+        if key in ("fg", "foreground"):
+            return self._fg
+        return tk.Canvas.cget(self, key)
+
+
+class RoundMenuBtn(RoundBtn):
+    """圆角下拉菜单按钮（tk.Menubutton 同样做不出圆角）。点一下就弹 tk.Menu。"""
+
+    def __init__(self, master, text="", menu=None, **kw):
+        kw.setdefault("fg", ACCENT)
+        RoundBtn.__init__(self, master, text=text, **kw)
+        self._menu = menu
+
+    def config(self, **kw):
+        if "menu" in kw:
+            self._menu = kw.pop("menu")
+        RoundBtn.config(self, **kw)
+
+    configure = config
+
+    def _on_click(self, _e=None):
+        self.popup()
+
+    def popup(self):
+        m = getattr(self, "_menu", None)
+        if m is None:
+            return self.invoke()
+        try:
+            m.tk_popup(self.winfo_rootx(),
+                       self.winfo_rooty() + self.winfo_height() + 2)
+        except Exception:
+            pass
+
+
 class _MenuItem:
     """把下拉菜单里的一项包装成「像按钮一样能禁用」的对象。
 
@@ -557,8 +788,7 @@ class App:
 
         tk.Label(top, text=WM.APP_NAME, bg=BG, fg=ACCENT,
                  font=("Microsoft YaHei UI", 16, "bold")).pack(side="left")
-        tk.Label(top, text="账号 · 模型 · 积分", bg=BG, fg=MUTED,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(8, 0))
+        # 0.7.5 极简：标题后面那行"账号 · 模型 · 积分"副标题删掉，下面的表头已经写清楚了
 
         self.lbl_now = tk.Label(top, text="", bg=BG, fg=GREEN,
                                 font=("Microsoft YaHei UI", 10, "bold"))
@@ -567,10 +797,19 @@ class App:
                                   font=("Microsoft YaHei UI", 10, "bold"))
         self.lbl_model.pack(side="left", padx=(14, 0))
 
+        # 0.7.4 省钱口径一眼可见：巡检 / 保活各自用的便宜模型，点了直接进设置菜单改
+        self.lbl_cheap = tk.Label(top, text=self._cheap_text(), bg=BG, fg=MUTED,
+                                  font=("Microsoft YaHei UI", 9), cursor="hand2")
+        self.lbl_cheap.pack(side="left", padx=(16, 0))
+        self.lbl_cheap.bind("<Button-1>", lambda e: self.set_bar(
+            "省钱口径：额度巡检与逐号保活走便宜模型，当前对话模型不受影响；"
+            "可在「设置 ▾ → 额度巡检用模型 / 逐号保活用模型」里改", MUTED))
+
         def mkbtn(parent, text, cmd, color=FG, pad=12):
-            b = tk.Button(parent, text=text, command=cmd, bg=HEAD, fg=color,
-                          activebackground=LINE, activeforeground=color, relief="flat",
-                          font=("Microsoft YaHei UI", 9), padx=pad, pady=3, cursor="hand2")
+            # 0.7.4：原生 tk.Button 是直角，换成自绘的圆角按钮
+            # 0.7.5：标题栏小按钮走软形态（浅灰底 + 极浅描边 + 语义色文字），不抢主按钮的注意力
+            b = RoundBtn(parent, text=text, command=cmd, fg=color, padx=pad, pady=4,
+                         bg=SOFT, hover=SOFT_HOVER, edge=LINE, radius=10)
             return b
 
         self.btn_refresh = mkbtn(top, "立即刷新", self.safe_refresh)
@@ -594,18 +833,18 @@ class App:
         inner.pack(fill="x", padx=10, pady=7)
 
         def mkbtn2(text, cmd, color=FG):
-            b = tk.Button(inner, text=text, command=cmd, bg=HEAD, fg=color,
-                          activebackground=LINE, activeforeground=color, relief="flat",
-                          font=("Microsoft YaHei UI", 9), padx=11, pady=3, cursor="hand2")
-            b.pack(side="left", padx=(0, 6))
+            # 0.7.5：高频动作按钮做成实心主色 + 白字，跟下面一排软形态菜单按钮拉开主次
+            b = RoundBtn(inner, text=text, command=cmd, bg=color, fg="#ffffff",
+                         hover=_shade(color, 0.86), edge=_shade(color, 0.94),
+                         padx=14, pady=5, radius=11)
+            b.pack(side="left", padx=(0, 8))
             return b
 
         def mkmenu(text, color=ACCENT):
-            mb = tk.Menubutton(inner, text=text, bg=HEAD, fg=color,
-                               activebackground=LINE, activeforeground=color,
-                               relief="flat", font=("Microsoft YaHei UI", 9),
-                               padx=11, pady=3, cursor="hand2")
-            mb.pack(side="left", padx=(0, 6))
+            # 0.7.5：菜单按钮改成白底细描边，比浅灰实心更像"导航"而不是"按钮"
+            mb = RoundMenuBtn(inner, text=text, fg=color, padx=14, pady=5,
+                              bg=PANEL, hover=SOFT, edge=LINE, radius=11)
+            mb.pack(side="left", padx=(0, 8))
             m = tk.Menu(mb, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT,
                         activeforeground="#ffffff", selectcolor=BG, relief="flat", bd=1,
                         font=("Microsoft YaHei UI", 9))
@@ -654,6 +893,22 @@ class App:
                               command=self._toggle_auto_sweep)
         m_set.add_separator()
         m_set.add_command(label="硬探额度（忽略失败节流）", command=self.sweep_quota_hard)
+
+        # 0.7.4 省钱口径：巡检 / 保活各挑一个便宜模型，别跟着当前对话模型（kimi-k3.1-pro）烧钱
+        self._probe_model_var = tk.StringVar(value=str(self._cheap_of("probe")))
+        self._keep_model_var = tk.StringVar(value=str(self._cheap_of("keepchat")))
+
+        def _cheap_menu(kind, var):
+            mm = tk.Menu(m_set, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT,
+                         activeforeground="#ffffff", selectcolor=BG, relief="flat", bd=1,
+                         font=("Microsoft YaHei UI", 9))
+            for mn in self._cheap_choices():
+                mm.add_radiobutton(label=mn, value=mn, variable=var,
+                                   command=lambda k=kind, m=mn: self._set_cheap_model(k, m))
+            return mm
+
+        m_set.add_cascade(label="额度巡检用模型（省钱）", menu=_cheap_menu("probe", self._probe_model_var))
+        m_set.add_cascade(label="逐号保活用模型（省钱）", menu=_cheap_menu("keepchat", self._keep_model_var))
 
         # 开机先做一次纯目录发现（不探活，秒级），保证面板一打开就是最新模型清单
         threading.Thread(target=self._boot_models_scan, daemon=True).start()
@@ -1679,6 +1934,62 @@ class App:
             json.dump(c, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
 
+    # ---------------------------------------------------------------- 省钱模型（0.7.4）
+    def _cheap_of(self, kind):
+        """当前巡检 / 保活用的模型：config 显式值优先，否则由 WM.cheap_model 挑便宜的。"""
+        try:
+            if kind == "keepchat":
+                v = str((self._cfg_get("keepchat") or {}).get("model") or "").strip()
+            else:
+                v = str(self._cfg_get("quota_probe_model") or "").strip()
+            return v or WM.cheap_model(kind)
+        except Exception:
+            return ""
+
+    def _cheap_choices(self):
+        """下拉里可选模型：当前生效的 + 内置便宜链 + 配置里的链，去重（当前生效的排第一）。"""
+        out = []
+        try:
+            base = [self._cheap_of("probe"), self._cheap_of("keepchat")]
+            base += list(getattr(WM, "CHEAP_CHAIN_DEF", []) or [])
+            base += list(self._cfg_get("cheap_model_chain") or [])
+        except Exception:
+            base = []
+        for m in base:
+            m = str(m or "").strip()
+            if m and m not in out:
+                out.append(m)
+        return out or ["deepseek-v4.1-flash"]
+
+    def _cheap_text(self):
+        p, k = self._cheap_of("probe"), self._cheap_of("keepchat")
+        if not p and not k:
+            return ""
+        return "巡检 %s ｜ 保活 %s" % (p or "—", k or "—") if not (p and k and p == k) \
+            else "省钱模型 %s（巡检 / 保活）" % p
+
+    def _set_cheap_model(self, kind, model):
+        """切巡检 / 保活用的模型：写 config.json 即时生效（guard 每轮重读配置，不用重启）。"""
+        model = str(model or "").strip()
+        if not model:
+            return
+        try:
+            if kind == "keepchat":
+                kc = dict(self._cfg_get("keepchat") or {})
+                kc["model"] = model
+                self._cfg_set("keepchat", kc)
+            else:
+                self._cfg_set("quota_probe_model", model)
+        except Exception as e:
+            self.set_bar("省钱模型写入失败: %s: %s" % (type(e).__name__, e), RED)
+            return
+        what = "逐号保活" if kind == "keepchat" else "额度巡检"
+        self.set_bar("→ %s改用 %s（便宜口径；当前对话模型不动）" % (what, model), GREEN)
+        try:
+            self.lbl_cheap.config(text=self._cheap_text())
+        except Exception:
+            pass
+
     def _toggle_auto_sweep(self):
         on = bool(self.auto_sweep.get())
         try:
@@ -1874,9 +2185,9 @@ class App:
         tk.Label(win, text="账号 %d 个 · 未取到余额 %d 个 · 不限量 %d 个 · 有效期未知 %d 个 · 合计 %s"
                           % (len(rows), n_none, n_uni, n_unknown, fmt_credits(tot)),
                  bg=PANEL, fg=MUTED, font=fm).pack(anchor="w", padx=14)
-        tk.Button(win, text="关闭", command=win.destroy, bg=ACCENT, fg="#ffffff",
-                  relief="flat", padx=18, pady=4,
-                  font=("Microsoft YaHei UI", 9, "bold")).pack(pady=10)
+        RoundBtn(win, text="关闭", command=win.destroy, bg=ACCENT, fg="#ffffff",
+                 hover="#7a6ee0", edge=ACCENT, padx=20, pady=5,
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(pady=10)
 
     # ---------------------------------------------------------------- 兜底重启
     def restart_wb_manual(self):

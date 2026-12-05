@@ -904,8 +904,11 @@ def token_report(days=30):
 # ====================================================================
 # 四、逐号会话保活（固定提示词，默认关闭）
 # ====================================================================
-KEEPCHAT_DEF = {"enabled": False, "prompt": "1+1=", "model": "deepseek-v4.1-flash",
+KEEPCHAT_DEF = {"enabled": False, "prompt": "1+1=", "model": "",
                 "interval_days": 3, "max_accounts": 0}
+# 0.7.4：model 留空 = 自动走 WM.cheap_model("keepchat")（deepseek-v4.1-flash 等便宜链路），
+# 不再跟着当前对话模型（kimi-k3.1-pro）烧钱。要固定某个模型就在 config.json 的
+# keepchat.model 里填，填了就以它为准。
 
 
 def keepchat_config():
@@ -923,12 +926,33 @@ def keepchat_set(**kw):
     return ok, err, cur
 
 
-def keepchat_send(uid, prompt=None, model=None, timeout=60, max_chars=60):
+def _keepchat_candidates(model=None):
+    """保活模型的降级链（0.7.5）：显式/配置的模型排第一，后面接便宜链里的活模型。
+
+    用户要求「保活别用 k3.1pro，自动切免费或 deepseek4.1f 这种便宜的」，所以除了首选，
+    还要给上游抽风/限流准备后备，别一条链头挂了就整批保活失败。
+    """
+    c = keepchat_config()
+    first = model or c.get("model") or WM.cheap_model("keepchat") or WM.active_model()
+    out = []
+    for m in [first] + list(getattr(WM, "CHEAP_CHAIN_DEF", []) or []):
+        m = str(m or "").strip()
+        if m and m not in out:
+            out.append(m)
+    alive = []
+    for m in out:
+        try:
+            if WM.model_alive(m) is False:
+                continue
+        except Exception:
+            pass
+        alive.append(m)
+    return alive or ([str(first)] if first else [])
+
+
+def _keepchat_once(uid, prompt, model, timeout=60, max_chars=60):
     """按账号发一条固定提示词（上游只接受流式，这里读 SSE，收到够长片段即断开）。"""
     import requests
-    c = keepchat_config()
-    prompt = prompt or c.get("prompt") or "1+1="
-    model = model or c.get("model") or WM.active_model()
     ok, tok, err = WM.ensure_fresh_token(uid)
     if not ok or not tok:
         return {"ok": False, "err": err or "无可用凭证", "model": model}
@@ -986,6 +1010,29 @@ def keepchat_send(uid, prompt=None, model=None, timeout=60, max_chars=60):
     if not txt:
         return {"ok": False, "err": "空回复（流式未拿到任何片段）", "ms": ms, "model": model}
     return {"ok": True, "err": "", "ms": ms, "answer": txt[:60], "model": model}
+
+
+def keepchat_send(uid, prompt=None, model=None, timeout=60, max_chars=60, tries=3):
+    """发一条保活消息；首选模型失败自动降级到便宜链下一个（0.7.5）。
+
+    返回值多带两个字段：tries（试了几个模型）、fallback_from（从哪个模型降级过来的）。
+    """
+    c = keepchat_config()
+    prompt = prompt or c.get("prompt") or "1+1="
+    cands = _keepchat_candidates(model)[:max(1, int(tries or 1))]
+    last = {}
+    for i, m in enumerate(cands):
+        r = _keepchat_once(uid, prompt, m, timeout=timeout, max_chars=max_chars)
+        r["tries"] = i + 1
+        if r.get("ok"):
+            if i:
+                r["fallback_from"] = cands[0]
+            return r
+        last = r
+        # 凭证问题换模型也救不回来，直接返回，别白烧请求
+        if "凭证" in str(r.get("err") or ""):
+            return r
+    return last or {"ok": False, "err": "无可用模型"}
 
 
 def keepchat_run(uids=None, limit=0, prompt=None, model=None, workers=2):

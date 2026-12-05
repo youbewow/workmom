@@ -1963,6 +1963,63 @@ def model_health():
         return _mh_load()
 
 
+# ---------------------------------------------------------------- 省钱模型（巡检 / 保活专用）
+# 0.7.4：额度巡检、逐号保活都只是「发一句废话换 1 个 token」，用当前对话模型
+# （kimi-k3.1-pro 这类最贵的）纯属烧钱。这两条链路单独走便宜链路：
+# 显式配了 quota_probe_model / keepchat.model 就优先用它，否则按 cheap_model_chain
+# 依次挑第一个没被体检判死的；全死光才退回链路头，让上层自己撞上游错误码。
+CHEAP_CHAIN_DEF = ["deepseek-v4.1-flash", "deepseek-v4-flash", "glm-5.3-flash", "wb-lite"]
+
+
+def cheap_chain(kind="probe", limit=0):
+    """0.7.5：返回巡检 / 保活的候选模型列表（首选在前，体检判死的剔除）。
+
+    给「首选模型被限流/5xx」时的自动降级用，limit>0 时只取前 N 个。
+    """
+    cfg_ = cfg()
+    chain = [str(x).strip() for x in (cfg_.get("cheap_model_chain") or CHEAP_CHAIN_DEF)
+             if str(x).strip()]
+    if not chain:
+        chain = list(CHEAP_CHAIN_DEF)
+    if kind == "keepchat":
+        want = str(((cfg_.get("keepchat") or {}).get("model")) or "").strip()
+    else:
+        want = str(cfg_.get("quota_probe_model") or "").strip()
+    if want:
+        chain = [want] + [m for m in chain if m != want]
+    health = (model_health() or {}).get("models") or {}
+    alive = []
+    for m in chain:
+        rec = health.get(m) or {}
+        if isinstance(rec, dict) and rec.get("alive") is False:
+            continue
+        alive.append(m)
+    alive = alive or chain[:1]
+    return alive[:int(limit)] if limit else alive
+
+
+def cheap_model(kind="probe"):
+    """给巡检 / 保活挑便宜模型：kind=probe（额度巡检）或 keepchat（逐号保活）。"""
+    cfg_ = cfg()
+    chain = [str(x).strip() for x in (cfg_.get("cheap_model_chain") or CHEAP_CHAIN_DEF)
+             if str(x).strip()]
+    if not chain:
+        chain = list(CHEAP_CHAIN_DEF)
+    if kind == "keepchat":
+        want = str(((cfg_.get("keepchat") or {}).get("model")) or "").strip()
+    else:
+        want = str(cfg_.get("quota_probe_model") or "").strip()
+    if want:
+        chain = [want] + [m for m in chain if m != want]
+    health = (model_health() or {}).get("models") or {}
+    for m in chain:
+        rec = health.get(m) or {}
+        if isinstance(rec, dict) and rec.get("alive") is False:
+            continue
+        return m
+    return chain[0]
+
+
 def model_alive(model, max_age=None):
     """查缓存里某模型的状态：True 活 / False 已下线 / None 没记录或记录过期猜不出来。"""
     model = str(model or "").strip()

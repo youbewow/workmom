@@ -1010,6 +1010,21 @@ def model_check_once(cfg, allow_switch=True, reason="guard"):
     return out
 
 
+def _probe_hard_fail(note):
+    """判断探额度失败是不是「模型/上游这条链坏了」，坏了才值得换下一个便宜模型重试。
+
+    探不到 quota（流里没有 usage）属于业务事实，换模型也一样的，别浪费请求；
+    429 / 5xx / 限流 / 模型不可用才是链的问题。
+    """
+    s = str(note or "").lower()
+    if not s:
+        return False
+    keys = ("http 429", "http 5", "http 502", "http 503", "http 504", "rate limit",
+            "too many", "限流", "频率", "model not", "模型不存在", "模型不可用",
+            "invalid model", "overload", "并发")
+    return any(k in s for k in keys)
+
+
 def sweep_quotas(cfg, rs=None, force=False, hard=False):
     """把队列里每个号在当前模型上的额度都探一遍，落进 data/quota_probe_cache.json。
 
@@ -1024,9 +1039,16 @@ def sweep_quotas(cfg, rs=None, force=False, hard=False):
     但仅限用户手动触发——自动路径一律走缓存，别把 TTL 逻辑废掉。
     """
     rs = rs if rs is not None else relay_state(cfg)
-    model = (rs or {}).get("model") or _active_model(cfg.get("default_model") or "")
+    live_model = (rs or {}).get("model") or _active_model(cfg.get("default_model") or "")
+    # 0.7.4 省钱：巡检只为了拿回一个 usage.quota，1 个 token 的请求没必要挂在当前最贵的
+    # 对话模型（kimi-k3.1-pro）上烧钱。这里改走便宜链路 quota_probe_model → cheap_model_chain，
+    # 当前号实际在用的模型（live_model）保持不动。
+    chain = [m for m in (WM.cheap_chain("probe") or []) if m]
+    model = chain[0] if chain else (WM.cheap_model("probe") or live_model)
     if not model:
         return 0
+    if live_model and model != live_model:
+        log("额度巡检模型：%s（省钱口径；当前对话模型 %s 不动）" % (model, live_model))
     q = list(cfg.get("queue") or _load_queue(cfg))
     try:
         cur = WM.current_uid()
@@ -1062,6 +1084,15 @@ def sweep_quotas(cfg, rs=None, force=False, hard=False):
             time.sleep(gap)
         first = False
         pct, rst, note = probe_quota(cfg, uid, model)
+        # 0.7.5：首选便宜模型被限流 / 5xx / 模型下线时，自动换链上下一个再探一次。
+        if pct is None and _probe_hard_fail(note) and len(chain) > 1:
+            for alt in chain[1:]:
+                pct2, rst2, note2 = probe_quota(cfg, uid, alt)
+                if pct2 is not None or not _probe_hard_fail(note2):
+                    log("额度巡检降级：%s → %s（原报错 %s）" % (model, alt, note))
+                    model = alt
+                    pct, rst, note = pct2, rst2, note2
+                    break
         n += 1
         if pct is not None and pct >= 99.5:
             log("额度巡检：号 %s 已耗尽（%.0f%%%s）—— 面板会标红" %
