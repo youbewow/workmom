@@ -753,6 +753,13 @@ def _reset_text(item):
 # 探测方式：拿该号自己的 token 直连发一条 max_tokens=1 的请求，读回 usage.quota。
 # 每个号的结果缓存 PROBE_TTL 秒，避免每次轮询都烧请求。
 PROBE_TTL = 1800
+# 0.7.3 失败节流：探不到 quota 的号（流里没有 quota / 取不到凭证 / 上游报错）以前不写缓存，
+# 于是每次巡检都重新真探一遍，白烧请求。现在失败结果也落盘打时间戳，QUOTA_FAIL_TTL 秒内
+# 不再重探；手动 force 巡检同样受它约束（force 只表示"无视成功缓存 TTL"），
+# 真要硬探得显式 --sweep --hard。可用 config 的 quota_fail_ttl 覆盖。
+QUOTA_FAIL_TTL = 1800
+# 上一轮巡检的统计（面板/CLI 回执用）：探了几个、因失败节流跳过几个
+_LAST_SWEEP_STAT = {"probed": 0, "skipped_fail": 0, "fail_ttl": QUOTA_FAIL_TTL}
 DATADIR = os.path.join(BASE, "data")
 QPROBE_FILE = os.path.join(DATADIR, "quota_probe_cache.json")
 
@@ -814,6 +821,22 @@ def _qcache_live(hit, now=None, ttl=PROBE_TTL):
     return True
 
 
+def _qfail_recent(hit, now=None, fail_ttl=QUOTA_FAIL_TTL):
+    """这条缓存是不是「最近刚探过、但探不到」的失败记录。
+    失败条目 percent=None + failed=True，只受 quota_fail_ttl 管；用来给巡检做节流，
+    别让同一批探不到的号每次都被白探一遍。
+    """
+    if not isinstance(hit, dict) or hit.get("percent") is not None:
+        return False
+    if not (hit.get("failed") or hit.get("note")):
+        return False
+    now = now or time.time()
+    try:
+        return (now - int(hit.get("at") or 0)) <= fail_ttl
+    except Exception:
+        return False
+
+
 def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
     """探测某个账号在某模型上的已用额度百分比。返回 (pct|None, reset_str, note)。
 
@@ -826,10 +849,29 @@ def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
     key = "%s|%s" % (uid, model)
     hit = cache.get(key)
     now = int(time.time())
+    fail_ttl = int(cfg.get("quota_fail_ttl") or QUOTA_FAIL_TTL)
+    # 0.7.3：失败条目单独按 quota_fail_ttl 节流，先于成功缓存 TTL 判断，
+    # 免得"当前号 3600s 成功 TTL"把失败节流口径放大成 1 小时。
+    if isinstance(hit, dict) and _qfail_recent(hit, now, fail_ttl):
+        return None, "", "缓存(上次探不到，%d 秒内不重探)" % fail_ttl
     if isinstance(hit, dict) and now - int(hit.get("at") or 0) <= ttl:
         return hit.get("percent"), hit.get("reset_at") or "", "缓存"
     if dry:
         return None, "", "无缓存(dry)"
+
+    def _fail(note):
+        """0.7.3：失败也落盘打时间戳，fail_ttl 内不再重探这个号。
+        之前失败直接 return，什么也不写，于是每次巡检都把同一批探不到的号重探一遍，白烧请求。
+        成功缓存和满额缓存仍由下方正常分支写入。
+        """
+        prev = hit if isinstance(hit, dict) else {}
+        cache[key] = {"percent": None, "reset_at": "", "at": now, "note": note,
+                      "failed": True,
+                      "last_percent": prev.get("last_percent", prev.get("percent"))}
+        _qprobe_save(cache)
+        log("探测额度 %s @%s 探不到（%s）—— %d 秒内不再重探这个号"
+            % (uid[:12], model, note, fail_ttl))
+        return None, "", note
 
     token = ""
     try:
@@ -842,9 +884,9 @@ def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
         elif isinstance(r, str):
             token = r
     except Exception as e:
-        return None, "", "取凭证失败: %s" % str(e)[:80]
+        return _fail("取凭证失败: %s" % str(e)[:80])
     if not token or len(token) < 100:
-        return None, "", "取不到凭证"
+        return _fail("取不到凭证")
 
     host = (cfg.get("api_host") or "https://www.workbuddy.cn").rstrip("/")
     # 上游只吃流式：非流式会被 400 11101「Non-stream chat request is currently not supported」
@@ -924,6 +966,9 @@ def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
         log("探测额度 %s @%s = %s（%s）" % (uid[:12], model,
                                           "满" if pct == 100.0 else "%s%%" % pct if pct is not None else "?",
                                           note))
+    else:
+        # 流里没有 quota / HTTP 报错等：走失败落盘 + 节流
+        return _fail(note)
     return pct, reset_at, note
 
 
@@ -965,7 +1010,7 @@ def model_check_once(cfg, allow_switch=True, reason="guard"):
     return out
 
 
-def sweep_quotas(cfg, rs=None, force=False):
+def sweep_quotas(cfg, rs=None, force=False, hard=False):
     """把队列里每个号在当前模型上的额度都探一遍，落进 data/quota_probe_cache.json。
 
     面板靠它显示「哪个号额度已经耗尽」——只靠反代实测的话，没被请求过的号永远是空白。
@@ -997,13 +1042,21 @@ def sweep_quotas(cfg, rs=None, force=False):
         q = [u for u in q if u != cur] + [u for u in q if u == cur]
     cache = _qprobe_load()
     now = int(time.time())
+    fail_ttl = int(cfg.get("quota_fail_ttl") or QUOTA_FAIL_TTL)
     n = 0
     first = True
+    skipped_fail = 0
     for uid in q:
         key = "%s|%s" % (uid, model)
         hit = cache.get(key)
         ttl = cur_ttl if (cur and uid == cur) else PROBE_TTL
-        if not force and _qcache_live(hit, now, ttl):
+        # 0.7.3 失败节流：上次真探过但探不到（流里没有 quota / 取不到凭证 / 上游报错）的号，
+        # fail_ttl 内直接跳过，force 也照跳。force 只表示"无视成功缓存 TTL"，
+        # 想硬探用 hard=True（面板「强制重探额度」/ CLI --sweep --hard）。
+        if not hard and _qfail_recent(hit, now, fail_ttl):
+            skipped_fail += 1
+            continue
+        if not force and not hard and _qcache_live(hit, now, ttl):
             continue
         if gap > 0 and not first:
             time.sleep(gap)
@@ -1017,6 +1070,12 @@ def sweep_quotas(cfg, rs=None, force=False):
             log("额度巡检：号 %s 探不到（%s）" % (uid[:12], note))
     if n:
         log("额度巡检完成：本轮探了 %d 个号（模型 %s）" % (n, model))
+    if skipped_fail:
+        log("额度巡检节流：%d 个号上次探不到，%d 秒内不重探（硬探：--sweep --hard）"
+            % (skipped_fail, fail_ttl))
+    _LAST_SWEEP_STAT["probed"] = n
+    _LAST_SWEEP_STAT["skipped_fail"] = skipped_fail
+    _LAST_SWEEP_STAT["fail_ttl"] = fail_ttl
     return n
 
 
@@ -1310,16 +1369,22 @@ def main():
                                          int(x.get("ms") or 0)))
         return 0 if r.get("current_alive") is not False else 2
 
-    # 手动额度巡检：python workmom_guard.py --sweep [--no-force]
-    # 面板「立即巡检额度」按钮走这里。默认 force（无视缓存 TTL，真探一遍），
-    # 加 --no-force 则只补缓存过期的号。守护进程在跑也能单独执行（不抢锁）。
+    # 手动额度巡检：python workmom_guard.py --sweep [--no-force] [--hard]
+    # 面板「立即巡检额度」按钮走这里。默认 force（无视成功缓存 TTL，真探一遍），
+    # 加 --no-force 只补缓存过期的号；加 --hard 连"上次探不到"的失败节流一起无视。
+    # 守护进程在跑也能单独执行（不抢锁）。
     if "--sweep" in args:
         force = "--no-force" not in args
-        log("手动额度巡检（%s）" % ("强制全探" if force else "只补过期"))
-        n = sweep_quotas(cfg, None, force=force)
+        hard = "--hard" in args
+        log("手动额度巡检（%s%s）" % ("强制全探" if force else "只补过期",
+                                    "·无视失败节流" if hard else ""))
+        n = sweep_quotas(cfg, None, force=force, hard=hard)
         st["last_sweep_at"] = time.time()
         save_state(st)
         print("本轮探了 %d 个号" % n)
+        if _LAST_SWEEP_STAT.get("skipped_fail"):
+            print("节流跳过 %d 个号（上次探不到，%d 秒内不重探；要硬探加 --hard）"
+                  % (_LAST_SWEEP_STAT["skipped_fail"], _LAST_SWEEP_STAT.get("fail_ttl") or QUOTA_FAIL_TTL))
         return 0
 
     if already_running():

@@ -1532,6 +1532,17 @@ def catalog_only_scan():
             cat_ids.append(mid)
     old = model_catalog() or {}
     health = dict(old.get("health") or {})
+    # 0.7.3：guard 每轮模型自检的结论只写 data/model_health.json，而面板首屏只读 catalog.health，
+    # 于是只要用户没在面板点过「刷新可用模型（探活）」，开机就显示「可用 0」——看着像模型全挂了。
+    # 这里把 guard 的体检结论合并进来（不覆盖 catalog 里已有的结论，也不动 known_models）。
+    if not health:
+        try:
+            _mh = (WM.model_health() or {}).get("models") or {}
+            for _k, _v in _mh.items():
+                if isinstance(_v, dict) and _v:
+                    health[_k] = _v
+        except Exception:
+            pass
     alive = []
     for m in (old.get("alive") or []):
         if (health.get(m) or {}).get("alive") is not False and m not in alive:

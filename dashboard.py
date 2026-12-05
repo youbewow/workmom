@@ -492,6 +492,32 @@ def cr_exp_cell(ent):
     return "%s %s" % (d, fmt_cr_days(ent.get("days"), ne))
 
 
+class _MenuItem:
+    """把下拉菜单里的一项包装成「像按钮一样能禁用」的对象。
+
+    0.7.3 面板重构：原来平铺在顶部的十几个 tk.Button 收进了菜单，但面板别处的
+    self.btn_xxx.config(state="disabled"/"normal") 还在（防止同一个后台任务被连点两次），
+    所以菜单项要能接住 config()，否则一改布局就会漏掉禁用、任务并发跑两遍。
+    """
+
+    def __init__(self, menu, index):
+        self._m = menu
+        self._i = index
+
+    def config(self, **kw):
+        if self._i is None:
+            return
+        try:
+            if "state" in kw:
+                self._m.entryconfigure(self._i, state=kw.pop("state"))
+            if "text" in kw:
+                self._m.entryconfigure(self._i, label=kw.pop("text"))
+        except Exception:
+            pass
+
+    configure = config
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -525,9 +551,9 @@ class App:
         style.map("Treeview.Heading", background=[("active", LINE)])
         style.map("Treeview", background=[("selected", LINE)], foreground=[("selected", FG)])
 
-        # ---------- 顶部 ----------
+        # ---------- 顶部标题栏（0.7.3 重构：只留标题 + 当前号/模型 + 刷新/重启） ----------
         top = tk.Frame(root, bg=BG)
-        top.pack(fill="x", padx=16, pady=(14, 6))
+        top.pack(fill="x", padx=16, pady=(12, 4))
 
         tk.Label(top, text=WM.APP_NAME, bg=BG, fg=ACCENT,
                  font=("Microsoft YaHei UI", 16, "bold")).pack(side="left")
@@ -549,70 +575,86 @@ class App:
 
         self.btn_refresh = mkbtn(top, "立即刷新", self.safe_refresh)
         self.btn_refresh.pack(side="right")
-        mkbtn(top, "重启 WB(兜底)", self.restart_wb_manual, YELLOW, 10).pack(side="right", padx=(0, 8))
-
-        tk.Checkbutton(top, text="自动刷新(5s)", variable=self.auto, bg=BG, fg=MUTED,
-                       selectcolor=PANEL, activebackground=BG, activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(side="right", padx=(0, 10))
+        mkbtn(top, "重启 WB", self.restart_wb_manual, YELLOW, 10).pack(side="right", padx=(0, 6))
+        # 模型目录原本独占第三行右侧，现在收到标题栏：只显示数量，点一下看清单
+        self.lbl_models = tk.Label(top, text="模型目录：读取中…", bg=BG, fg=MUTED,
+                                   font=("Microsoft YaHei UI", 9), cursor="hand2")
+        self.lbl_models.pack(side="right", padx=(0, 18))
+        self.lbl_models.bind("<Button-1>", lambda e: self.show_models_list())
 
         self.on_top = tk.BooleanVar(value=True)
-        tk.Checkbutton(top, text="窗口置顶", variable=self.on_top, command=self._toggle_top,
-                       bg=BG, fg=MUTED, selectcolor=PANEL, activebackground=BG,
-                       activeforeground=FG, font=("Microsoft YaHei UI", 9)).pack(side="right", padx=(0, 10))
         # 默认置顶：面板被浏览器/资源管理器压住时，点击根本落不到 Tk 窗口上，
         # 用户会以为"点了没反应"。这里不靠用户手动勾，启动即置顶。
         self._toggle_top()
 
-        # 第二行按钮：登录 / 签到
-        top2 = tk.Frame(root, bg=BG)
-        top2.pack(fill="x", padx=16, pady=(0, 8))
-        self.btn_login = mkbtn(top2, "+ 无感登录新号", self.start_oauth, CYAN, 12)
-        self.btn_login.pack(side="left")
-        self.btn_claim = mkbtn(top2, "一键领全部积分", self.claim_all_accounts, GREEN, 12)
-        self.btn_claim.pack(side="left", padx=(8, 0))
-        # 手动体检：探一次所有候选模型活没活，已下线的自动回退（也写 model_health.json）
-        self.btn_mcheck = mkbtn(top2, "模型体检", self.check_models_manual, CYAN, 12)
-        self.btn_mcheck.pack(side="left", padx=(8, 0))
-        # 0.6.0 移植 WorkDaddy：派喵喵去旅游 / 领旅行奖励 / 积分到期分布
-        self.btn_cat = mkbtn(top2, "一键派喵喵旅游", self.cat_travel_all, ACCENT, 12)
-        self.btn_cat.pack(side="left", padx=(8, 0))
-        self.btn_cat_claim = mkbtn(top2, "领喵喵礼物", self.cat_claim_all, YELLOW, 12)
-        self.btn_cat_claim.pack(side="left", padx=(8, 0))
-        self.btn_cr_pop = mkbtn(top2, "积分到期分布", self.show_credit_popup, BLUE, 12)
-        self.btn_cr_pop.pack(side="left", padx=(8, 0))
-        tk.Checkbutton(top2, text="启动时自动领今日积分", variable=self.auto_claim, bg=BG, fg=MUTED,
-                       selectcolor=PANEL, activebackground=BG, activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(12, 0))
-        # 0.7.2 额度巡检：默认只在 guard 启动时跑一次，之后要么手动点，要么勾上面这个
-        self.btn_sweep = mkbtn(top2, "立即巡检额度", self.sweep_quota_manual, BLUE, 12)
-        self.btn_sweep.pack(side="left", padx=(12, 0))
-        tk.Checkbutton(top2, text="额度自动巡检(每10分)", variable=self.auto_sweep,
-                       command=self._toggle_auto_sweep, bg=BG, fg=MUTED, selectcolor=PANEL,
-                       activebackground=BG, activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(8, 0))
-        self.lbl_hint = tk.Label(top2, text="双击账号行=无感切号　双击模型行=切模型（互不影响）\n切号优先烧快到期的积分（credit_expiry_first）",
-                                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9))
-        self.lbl_hint.pack(side="right")
+        # ---------- 动作条（0.7.3 重构：原三行 17 个按钮 → 3 个高频直按钮 + 4 个分组菜单） ----------
+        bar = tk.Frame(root, bg=PANEL)
+        bar.pack(fill="x", padx=16, pady=(6, 10))
+        inner = tk.Frame(bar, bg=PANEL)
+        inner.pack(fill="x", padx=10, pady=7)
 
-        # ---------- 第三行：0.7.0 T0 移植（WorkDaddy 成长中心 / 日账 / Token / 保活）----------
-        top3 = tk.Frame(root, bg=BG)
-        top3.pack(fill="x", padx=16, pady=(0, 8))
-        self.btn_models = mkbtn(top3, "刷新可用模型", self.refresh_models_manual, CYAN, 12)
-        self.btn_models.pack(side="left")
-        self.btn_model_list = mkbtn(top3, "模型清单", self.show_models_list, BLUE, 12)
-        self.btn_model_list.pack(side="left", padx=(8, 0))
-        self.btn_growth = mkbtn(top3, "成长中心一键", self.growth_all, ACCENT, 12)
-        self.btn_growth.pack(side="left", padx=(8, 0))
-        self.btn_cr_daily = mkbtn(top3, "每日积分消耗", self.show_credit_daily, BLUE, 12)
-        self.btn_cr_daily.pack(side="left", padx=(8, 0))
-        self.btn_token = mkbtn(top3, "Token 用量", self.show_token_stats, GREEN, 12)
-        self.btn_token.pack(side="left", padx=(8, 0))
-        self.btn_keep = mkbtn(top3, "逐号保活发消息", self.keepchat_all, YELLOW, 12)
-        self.btn_keep.pack(side="left", padx=(8, 0))
-        self.lbl_models = tk.Label(top3, text="模型目录：读取中…", bg=BG, fg=MUTED,
-                                   font=("Microsoft YaHei UI", 9), cursor="hand2")
-        self.lbl_models.pack(side="right")
-        self.lbl_models.bind("<Button-1>", lambda e: self.show_models_list())
+        def mkbtn2(text, cmd, color=FG):
+            b = tk.Button(inner, text=text, command=cmd, bg=HEAD, fg=color,
+                          activebackground=LINE, activeforeground=color, relief="flat",
+                          font=("Microsoft YaHei UI", 9), padx=11, pady=3, cursor="hand2")
+            b.pack(side="left", padx=(0, 6))
+            return b
+
+        def mkmenu(text, color=ACCENT):
+            mb = tk.Menubutton(inner, text=text, bg=HEAD, fg=color,
+                               activebackground=LINE, activeforeground=color,
+                               relief="flat", font=("Microsoft YaHei UI", 9),
+                               padx=11, pady=3, cursor="hand2")
+            mb.pack(side="left", padx=(0, 6))
+            m = tk.Menu(mb, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT,
+                        activeforeground="#ffffff", selectcolor=BG, relief="flat", bd=1,
+                        font=("Microsoft YaHei UI", 9))
+            mb.config(menu=m)
+            return m
+
+        def add(m, label, cmd):
+            m.add_command(label=label, command=cmd)
+            return _MenuItem(m, m.index("end"))
+
+        # 右侧只留一行短提示，长说明统一放底部状态条，避免顶部被文字撑乱
+        self.lbl_hint = tk.Label(bar, text="双击账号行切号 · 双击模型行切模型", bg=PANEL,
+                                 fg=MUTED, font=("Microsoft YaHei UI", 9), anchor="e",
+                                 width=34)
+        self.lbl_hint.pack(side="right", padx=(6, 12))
+
+        # 高频动作直按钮：手机上点一次就能干完的事
+        self.btn_claim = mkbtn2("一键领全部积分", self.claim_all_accounts, GREEN)
+        self.btn_login = mkbtn2("+ 无感登录新号", self.start_oauth, CYAN)
+        self.btn_sweep = mkbtn2("立即巡检额度", self.sweep_quota_manual, BLUE)
+
+        m_acc = mkmenu("账号 ▾")
+        self.btn_keep = add(m_acc, "逐号保活发消息", self.keepchat_all)
+        m_acc.add_separator()
+        m_acc.add_checkbutton(label="启动时自动领今日积分", variable=self.auto_claim)
+
+        m_model = mkmenu("模型 ▾")
+        self.btn_models = add(m_model, "刷新可用模型（探活）", self.refresh_models_manual)
+        self.btn_model_list = add(m_model, "模型清单", self.show_models_list)
+        self.btn_mcheck = add(m_model, "模型体检 + 自动回退", self.check_models_manual)
+
+        m_cr = mkmenu("积分 ▾")
+        self.btn_cr_pop = add(m_cr, "积分到期分布", self.show_credit_popup)
+        self.btn_cr_daily = add(m_cr, "每日积分消耗", self.show_credit_daily)
+        self.btn_growth = add(m_cr, "成长中心一键", self.growth_all)
+        self.btn_token = add(m_cr, "Token 用量", self.show_token_stats)
+
+        m_cat = mkmenu("喵喵 ▾")
+        self.btn_cat = add(m_cat, "一键派喵喵旅游", self.cat_travel_all)
+        self.btn_cat_claim = add(m_cat, "领喵喵礼物", self.cat_claim_all)
+
+        m_set = mkmenu("设置 ▾", MUTED)
+        m_set.add_checkbutton(label="自动刷新（5 秒）", variable=self.auto)
+        m_set.add_checkbutton(label="窗口置顶", variable=self.on_top, command=self._toggle_top)
+        m_set.add_checkbutton(label="额度自动巡检（每 10 分钟）", variable=self.auto_sweep,
+                              command=self._toggle_auto_sweep)
+        m_set.add_separator()
+        m_set.add_command(label="硬探额度（忽略失败节流）", command=self.sweep_quota_hard)
+
         # 开机先做一次纯目录发现（不探活，秒级），保证面板一打开就是最新模型清单
         threading.Thread(target=self._boot_models_scan, daemon=True).start()
 
@@ -1653,8 +1695,12 @@ class App:
         else:
             self.set_bar("已关闭额度自动巡检：只在 guard 启动时跑一次，需要时点「立即巡检额度」", GREEN)
 
-    def sweep_quota_manual(self):
-        """手动跑一轮额度巡检，等价 `workmom_guard.py --sweep`（force 探，不看缓存 TTL）"""
+    def sweep_quota_manual(self, hard=False):
+        """手动跑一轮额度巡检，等价 `workmom_guard.py --sweep`（force 探，不看成功缓存 TTL）。
+
+        hard=True 连「上次探不到 → fail_ttl 内不重探」的失败节流一起无视，
+        等价 `--sweep --hard`；探不到的号也会真的再发一次请求。
+        """
         if getattr(self, "_sweep_busy", False):
             self.set_bar("额度巡检还在跑，等这轮回来再点。", YELLOW)
             return
@@ -1663,10 +1709,17 @@ class App:
             self.btn_sweep.config(state="disabled")
         except Exception:
             pass
-        self.set_bar("→ 开始手动巡检全账号额度（每号一个 token 请求，逐号慢慢来）……", YELLOW)
-        threading.Thread(target=self._sweep_worker, daemon=True).start()
+        if hard:
+            self.set_bar("→ 开始硬探全账号额度（忽略失败节流，探不到的号也会真发请求）……", YELLOW)
+        else:
+            self.set_bar("→ 开始手动巡检全账号额度（上次探不到的号会被节流跳过）……", YELLOW)
+        threading.Thread(target=self._sweep_worker, args=(hard,), daemon=True).start()
 
-    def _sweep_worker(self):
+    def sweep_quota_hard(self):
+        """设置菜单里的硬探入口：绕过失败节流，强行再探一次。"""
+        self.sweep_quota_manual(hard=True)
+
+    def _sweep_worker(self, hard=False):
         try:
             guard = os.path.join(BASE, "workmom_guard.py")
             py = sys.executable or "python"
@@ -1678,10 +1731,12 @@ class App:
             kw = {}
             if os.name == "nt":
                 kw["creationflags"] = 0x08000000          # CREATE_NO_WINDOW，别弹黑框
-            p = subprocess.run([py, guard, "--sweep"], cwd=BASE, capture_output=True,
+            cmd = [py, guard, "--sweep"] + (["--hard"] if hard else [])
+            p = subprocess.run(cmd, cwd=BASE, capture_output=True,
                                text=True, timeout=900, **kw)
             out = (p.stdout or "").strip().splitlines()
-            tail = out[-1] if out else "（无输出）"
+            # 0.7.3：guard 现在可能多打一行「节流跳过 X 个号」，两行一起回执才看得懂
+            tail = "；".join(out[-2:]) if out else "（无输出）"
             err = (p.stderr or "").strip()
             if p.returncode == 0:
                 self.msgq.put(("sweep", "✔ 额度巡检完成：%s" % tail, GREEN))
