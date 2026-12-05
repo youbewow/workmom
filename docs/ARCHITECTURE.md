@@ -352,6 +352,18 @@ fetch_credits(uid)            # CREDIT_LIVE_FILE = data/credit-live-cache.json
 
 `buddy_claim()` 对 `not arrived yet` / `no unclaimed travel` 返回 `skip=True` 而不是 `ok=False`，批量统计才不会被这些正常态刷成一片失败。
 
+### 面板悬浮明细（0.7.6）
+
+「余额 credits」「积分最近到期」两列支持鼠标悬停看明细。Tk 没有原生 tooltip，`dashboard.CellTip` 用无边框 `Toplevel` 自绘：`<Motion>` 触发、停 320ms 弹出、跟随鼠标、自动避开屏幕右/下边缘；换格子、点击、滚轮立刻收掉，鼠标离开表格由 `_watch()` 每 600ms 轮询兜底收起（不用 `<Leave>`，避免边缘抖动闪烁）。
+
+弹窗内容由 `credit_tip_text(uid, ent, name)` 生成，纯计算、不发请求：账号名 + 总积分 + 段数 → 最近到期时刻与剩余时间 → 按到期先后排的分段明细（最多 12 段，超出提示还剩几段，`packageCode` 归一成 `code_00X`）→ 合计分布（已过期 / 24h / 7天 / 30天 / 更久 / 无到期）→ 数据时间；走旧缓存时补一行「旧缓存，非实时」。
+
+剩余时间用 `fmt_left_precise()`：`<1 天` 显示 `x小时y分`，`≥1 天` 显示 `x天y小时`，负数显示 `已过期`——只有这种粒度才对得上"还有多久到期"的直觉，`1.4天` 没法看。
+
+**默认不置顶（0.7.6）**：`self.on_top` 初值改 `False`。置顶只由「设置 ▾ → 窗口置顶」手动开，且 `ui_geom.json` 只写不读，不会把上次的置顶状态带回来。
+
+**坐标落盘（0.7.6）**：`_dump_geom()` 顺带把账号表首行的 `t1_credits` / `t1_cr_exp` 格子中心屏幕坐标写进 `data/ui_geom.json`。跨进程验证悬浮提示时直接读这两个坐标挪鼠标，不用再靠肉眼估列位置（原来靠估算列宽，偏一格就 hover 不到，白折腾）。
+
 ## 十一、踩过的坑（改代码前务必看）
 
 | 坑 | 现象 | 根因 / 处理 |
@@ -365,6 +377,7 @@ fetch_credits(uid)            # CREDIT_LIVE_FILE = data/credit-live-cache.json
 | 端口复用 | 反代起不来，日志报 `端口 xxxx 已有程序在监听` | `server.py` 启动前会探测，被占就 `exit(2)` 不硬绑。先跑 `stop_all.bat`；若是别的软件占着，改 `config.json` 的 `relay_port` 换端口（**只改这一处**，`run_relay.vbs` / 守护 / 面板 / 快捷方式都跟着走） |
 | 改了 `relay_port` 不生效 | 配置写 18899，实际仍监听 18793 | 0.4.0 及更早版本的坑：`run_relay.vbs` 写死 `server.py 18793` 而 `server.py` 只认命令行参数。已在 0.4.1 修复，端口优先级为 命令行参数 → `config.json.relay_port` → 18793 |
 | 日志膨胀 | 磁盘慢慢被吃 | 守护日志超 2MB 自动留尾部 2000 行 |
+| **Tk 控件坐标跨进程拿不到** | 想用「移鼠标 + 截图」验证 tooltip，只能靠截图猜单元格坐标，容易被别的窗口抢焦点/锁指针搞失败 | `winfo_rootx` / `bbox` 只有本进程能调。正经做法：写探测脚本 `import dashboard`（把会打上游的函数 monkeypatch 成空实现，零副作用），用 `tree.bbox(iid, "积分最近到期")` + `winfo_rootx()` 换算屏幕坐标；或直接 `tree.event_generate("<Motion>", x=, y=)` 在进程内触发，再 `ImageGrab` 截图。另：`ctypes.wintypes` 必须显式 `import ctypes.wintypes`，`ctypes` 里没有这个属性 |
 
 ## 十二、自测清单
 

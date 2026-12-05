@@ -176,7 +176,9 @@ def load_credits():
         v = old.get(u); c = (v.get("credits") if isinstance(v, dict) else None)
         if isinstance(c, (int, float)):
             out[u] = float(c)
-        segs0 = (v.get("creditSegments") if isinstance(v, dict) else None) or []
+        # 0.7.6：workmom 自己的缓存写的是 segments，只有 WorkDaddy 旧缓存用 creditSegments，两个都认
+        segs0 = ((v.get("segments") if isinstance(v, dict) else None)
+                 or (v.get("creditSegments") if isinstance(v, dict) else None) or [])
         segs = []
         for s in segs0:
             if not isinstance(s, dict):
@@ -500,6 +502,255 @@ def cr_exp_cell(ent):
     return "%s %s" % (d, fmt_cr_days(ent.get("days"), ne))
 
 
+def fmt_left_precise(days):
+    """距到期还有多久（比 fmt_cr_days 更细）：2天3小时 / 5小时22分 / 已过期。"""
+    if days is None:
+        return "—"
+    if days <= 0:
+        return "已过期"
+    hours = float(days) * 24.0
+    if hours < 48:
+        h = int(hours)
+        return "%d小时%d分" % (h, int((hours - h) * 60))
+    return "%d天%d小时" % (int(hours // 24), int(hours % 24))
+
+
+def credit_tip_text(uid, ent, name=""):
+    """「积分最近到期」悬浮明细（0.7.6）：这号有多少积分、还有多久到期、逐段到期分布。
+
+    口径对齐 WorkDaddy 的积分段 tooltip：总额 + 每段金额 / 到期时刻 / 剩余时间。
+    """
+    title = name or (uid or "")[:8]
+    if not isinstance(ent, dict) or not ent:
+        return "%s\n余额还没拉到 · 点「立即刷新」重试" % title
+    credits = ent.get("credits")
+    segs = []
+    for s in (ent.get("segments") or []):
+        if not isinstance(s, dict):
+            continue
+        try:
+            if float(s.get("remaining") or 0) <= 0:
+                continue
+        except Exception:
+            continue
+        segs.append(s)
+    if ent.get("unlimited"):
+        head = "不限量"
+    elif isinstance(credits, (int, float)):
+        head = "%s credits" % fmt_credits(credits)
+    else:
+        head = "余额未知"
+    lines = ["%s　%s　%d 段" % (title, head, len(segs))]
+    ne = ent.get("nearestExpiry")
+    if ne:
+        lf = fmt_left_precise(WM.credit_expiry_days(ne))
+        lines.append("最近到期：%s（%s）" % (fmt_cr_exp(ne), lf if lf == "已过期" else lf + "后"))
+    elif ent.get("unlimited") or not segs:
+        lines.append("最近到期：无限期 / 无到期时间")
+    else:
+        lines.append("最近到期：无到期时间（长期有效）")
+    if segs:
+        lines.append("─" * 26)
+        ored = sorted(segs, key=lambda s: (1 if s.get("expiresAt") is None else 0,
+                                           s.get("expiresAt") or 0))
+        for s in ored[:12]:
+            try:
+                amt = fmt_credits(float(s.get("remaining") or 0))
+            except Exception:
+                amt = "?"
+            exp = s.get("expiresAt")
+            if exp:
+                lf = fmt_left_precise(WM.credit_expiry_days(exp))
+                when = "%s　%s" % (fmt_cr_exp(exp), "已过期" if lf == "已过期" else "剩" + lf)
+            else:
+                when = "长期有效"
+            src = str(s.get("packageCode") or s.get("source") or "")
+            if src in ("other", "cache", "wd-cache", "meter"):
+                src = ""
+            elif "code_" in src:
+                src = "code_" + src.split("code_")[-1].split("_")[0]
+            lines.append("· %s　%s%s" % (amt, when, ("　" + src) if src else ""))
+        if len(ored) > 12:
+            lines.append("… 另有 %d 段（按到期先后排，最近的在上面）" % (len(ored) - 12))
+        try:
+            bk = WM.summarize_credit_days([{"segments": segs}])
+            parts = []
+            for key, label in (("expired", "已过期"), ("h24", "24h内"), ("d7", "7天内"),
+                               ("d30", "30天内"), ("later", "更久"), ("unknown", "无到期")):
+                val = float(bk.get(key) or 0)
+                if val > 0:
+                    parts.append("%s %s" % (label, fmt_credits(val)))
+            if parts:
+                lines.append("合计分布：" + " · ".join(parts))
+        except Exception:
+            pass
+    at = ent.get("at")
+    if at:
+        try:
+            at_ms = int(at) * 1000 if int(at) < 100000000000 else int(at)
+            lines.append("数据时间：%s" % fmt_cr_exp(at_ms))
+        except Exception:
+            pass
+    if ent.get("stale"):
+        lines.append("（旧缓存，非实时）")
+    return "\n".join(lines)
+
+
+def _tb():
+    """当前异常栈的可读文本（CellTip 排查用）。"""
+    try:
+        import traceback
+        return "".join(traceback.format_exc())[-1200:]
+    except Exception:
+        return ""
+
+
+def _tip_log(msg):
+    """把悬浮提示的异常 / 空内容写进 logs/panel_tip.log。
+
+    正常情况一行都不会写；只有"该弹却没弹"时才留证据，方便下次排查。
+    """
+    try:
+        fp = os.path.join(BASE, "logs", "panel_tip.log")
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+class CellTip:
+    """表格单元格悬浮提示（0.7.6）：鼠标停在格子上，弹出这块数据的明细。
+
+    Tk 没有原生 tooltip，这里用无边框 Toplevel 自绘：停 320ms 弹出，位置跟鼠标走，
+    自动避开屏幕右/下边缘；换格子、点击、滚轮都收掉，鼠标离开表格后由轮询兜底收掉。
+    """
+
+    def __init__(self, tree, provider, columns=None, delay=320):
+        self.tree = tree
+        self.provider = provider            # func(iid, 列名) -> 文本 / None
+        self.columns = set(columns or [])   # 空集合 = 所有列都可弹
+        self.delay = int(delay)
+        self.tip = None
+        self._after = None
+        self._watch_id = None
+        self._key = None
+        tree.bind("<Motion>", self._on_motion, add="+")
+        tree.bind("<Button-1>", lambda e: self.hide(), add="+")
+        tree.bind("<Button-4>", lambda e: self.hide(), add="+")
+        tree.bind("<Button-5>", lambda e: self.hide(), add="+")
+        tree.bind("<MouseWheel>", lambda e: self.hide(), add="+")
+
+    def _cell(self, event):
+        iid = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        if not iid or not col:
+            return None, None
+        try:
+            idx = int(str(col).replace("#", "")) - 1
+            name = tuple(self.tree["columns"])[idx]
+        except Exception:
+            return None, None
+        if self.columns and name not in self.columns:
+            return None, None
+        return iid, name
+
+    def _on_motion(self, event):
+        iid, name = self._cell(event)
+        if not iid:
+            self.hide()
+            return
+        key = (iid, name)
+        if self.tip is not None and self._key == key:
+            self._place(event.x_root, event.y_root)
+            return
+        if self._key != key:
+            self.hide()
+            self._key = key
+            x, y = event.x_root, event.y_root
+            self._after = self.tree.after(
+                self.delay, lambda: self._show(iid, name, x, y))
+
+    def _place(self, x, y):
+        if self.tip is None:
+            return
+        try:
+            self.tip.update_idletasks()
+            w = self.tip.winfo_reqwidth()
+            h = self.tip.winfo_reqheight()
+            sw = self.tip.winfo_screenwidth()
+            sh = self.tip.winfo_screenheight()
+            px, py = x + 16, y + 20
+            if px + w > sw - 8:
+                px = max(8, sw - w - 8)
+            if py + h > sh - 44:
+                py = max(8, y - h - 18)
+            self.tip.geometry("+%d+%d" % (px, py))
+        except Exception:
+            pass
+
+    def _show(self, iid, name, x, y):
+        self._after = None
+        try:
+            txt = self.provider(iid, name)
+        except Exception:
+            _tip_log("provider 异常 iid=%s col=%s\n%s" % (iid, name, _tb()))
+            txt = None
+        if not txt:
+            _tip_log("无内容可弹 iid=%s col=%s" % (iid, name))
+            return
+        self.hide()
+        self._key = (iid, name)
+        try:
+            tip = tk.Toplevel(self.tree)
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            tip.configure(bg=LINE)
+            box = tk.Frame(tip, bg="#ffffff", bd=0)
+            box.pack(fill="both", expand=True, padx=1, pady=1)
+            tk.Label(box, text=txt, justify="left", anchor="w", bg="#ffffff", fg=FG,
+                     font=("Microsoft YaHei UI", 9), padx=10, pady=7).pack(fill="both")
+            self.tip = tip
+            self._place(x, y)
+            self._watch_id = self.tree.after(700, self._watch)
+        except Exception:
+            self.tip = None
+
+    def _watch(self):
+        """提示框显示期间每 600ms 看一眼鼠标还在不在表格里，出去就收掉（不靠 <Leave> 防闪烁）。"""
+        self._watch_id = None
+        if self.tip is None:
+            return
+        try:
+            px, py = self.tree.winfo_pointerxy()
+            rx, ry = self.tree.winfo_rootx(), self.tree.winfo_rooty()
+            inside = (rx <= px <= rx + self.tree.winfo_width()
+                      and ry <= py <= ry + self.tree.winfo_height())
+        except Exception:
+            inside = False
+        if not inside:
+            self.hide()
+            return
+        self._watch_id = self.tree.after(600, self._watch)
+
+    def hide(self):
+        for attr in ("_after", "_watch_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.tree.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        self._key = None
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+
+
 # ---------------------------------------------------------------- 圆角控件（0.7.4）
 def _parent_bg(w, default=None):
     """取父容器底色，用来填充圆角外的四个死角，保证圆角边缘不露白。"""
@@ -821,9 +1072,8 @@ class App:
         self.lbl_models.pack(side="right", padx=(0, 18))
         self.lbl_models.bind("<Button-1>", lambda e: self.show_models_list())
 
-        self.on_top = tk.BooleanVar(value=True)
-        # 默认置顶：面板被浏览器/资源管理器压住时，点击根本落不到 Tk 窗口上，
-        # 用户会以为"点了没反应"。这里不靠用户手动勾，启动即置顶。
+        # 0.7.6：默认不置顶（老马要求）——面板不再压在别的程序上面，需要时在「设置 ▾ → 窗口置顶」手动勾
+        self.on_top = tk.BooleanVar(value=False)
         self._toggle_top()
 
         # ---------- 动作条（0.7.3 重构：原三行 17 个按钮 → 3 个高频直按钮 + 4 个分组菜单） ----------
@@ -960,6 +1210,11 @@ class App:
         self.t1.tag_configure("exp7", foreground=YELLOW)
         self.t1.tag_configure("exp30", foreground=CYAN)
         self.t1.tag_configure("exp99", foreground=GREEN)
+        # 0.7.6：指到「余额 / 积分最近到期」上，弹出这号的积分明细（总额 + 逐段到期 + 还剩多久）
+        try:
+            self.tip1 = CellTip(self.t1, self._credit_tip_for, columns=("credits", "cr_exp"))
+        except Exception:
+            self.tip1 = None
 
         # ---------- 模型表 ----------
         tk.Label(root, text="模型使用情况　（双击某一行 = 把全部请求切到这个模型，跟换账号完全无关）",
@@ -1022,6 +1277,22 @@ class App:
                 "topmost": bool(self.on_top.get()),
                 "at": time.time(),
             }
+            # 0.7.6：顺手把账号表「余额 / 积分最近到期」首行格子中心也落盘，
+            # 排查悬浮提示时可以直接拿坐标去挪鼠标，不用再靠肉眼估列位置。
+            try:
+                kids = self.t1.get_children()
+                if kids:
+                    iid = kids[0]
+                    trx, try_ = self.t1.winfo_rootx(), self.t1.winfo_rooty()
+                    for col in ("credits", "cr_exp"):
+                        bb = self.t1.bbox(iid, col)
+                        if bb:
+                            geo["t1_%s" % col] = [trx + bb[0] + bb[2] // 2,
+                                                  try_ + bb[1] + bb[3] // 2]
+                    geo["t1_first"] = [trx, try_,
+                                       self.t1.winfo_width(), self.t1.winfo_height()]
+            except Exception:
+                pass
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                    "data", "ui_geom.json"), "w", encoding="utf-8") as f:
                 json.dump(geo, f, ensure_ascii=False)
@@ -2280,6 +2551,14 @@ class App:
             except Exception:
                 pass
             self.safe_refresh()
+
+    def _credit_tip_for(self, iid, col):
+        """给「余额 / 积分最近到期」列供悬浮文本（0.7.6）。"""
+        uid = (getattr(self, "rowmap", {}) or {}).get(iid)
+        if not uid:
+            return None
+        ent = CREDIT_INFO.get(uid) or {}
+        return credit_tip_text(uid, ent, NAME.get(uid) or "")
 
     def _toggle_top(self):
         try:
