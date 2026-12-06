@@ -123,14 +123,16 @@ ACCENT = "#6455d6"    # 品牌紫
 CYAN = "#0e7490"      # 30天内到期
 LINE = "#d0d5dd"      # 分隔线 / 选中底
 
-# 0.8.9 到期紧迫度冷色体系（蓝 → 青 → 青绿 → 绿，越近越冷越重）
-# 与 web/style.css 的 .credit-label.exp* 同一组色值，改一处要同步另一处
-COOL_INDIGO = "#3730a3"    # 已过期
-COOL_BLUE = "#1d4ed8"      # 1 天内
-COOL_CYAN = "#0e7490"      # 3 天内
-COOL_LT_CYAN = "#0891b2"   # 7 天内
-COOL_TEAL = "#0d9488"      # 14 天内
-COOL_LT_GREEN = "#16a34a"  # 30 天以上
+# 0.8.10 到期紧迫度配色：照 WorkDaddy，只保留一个主绿，不分色相
+# 与 web/style.css 的 --credit-theme / --credit-label 同一口径，改一处要同步另一处
+CREDIT_GREEN = "#22c55e"   # WorkDaddy --wbs-primary，积分条与到期文字主色
+CREDIT_TEXT = "#8a8f99"    # WorkDaddy --wb-color-text-secondary，到期文字次要灰
+COOL_INDIGO = CREDIT_TEXT  # 兼容旧引用：已过期以外的常规档位统一中性灰
+COOL_BLUE = CREDIT_TEXT
+COOL_CYAN = CREDIT_TEXT
+COOL_LT_CYAN = CREDIT_TEXT
+COOL_TEAL = CREDIT_TEXT
+COOL_LT_GREEN = CREDIT_GREEN
 
 # 0.7.5 圆角按钮的软形态 / 禁用态配色（直角换成圆弧后需要一套中性色把层次拉开）
 SOFT = "#f1f3f7"      # 软按钮底色（标题栏小按钮 / 菜单按钮）
@@ -1226,15 +1228,15 @@ class App:
         self.t1.tag_configure("ok", foreground=GREEN)
         self.t1.tag_configure("limited", foreground=RED)
         self.t1.tag_configure("now", background=HEAD)
-        # 到期紧迫度配色：0.8.9 冷色体系（蓝 → 青 → 青绿 → 绿，越近越冷越重），
-        # 与 web/style.css 的 .credit-label.exp* 保持同一组色值，改一处要同步另一处
-        self.t1.tag_configure("exp0", foreground=COOL_INDIGO)
-        self.t1.tag_configure("exp1", foreground=COOL_BLUE)
-        self.t1.tag_configure("exp3", foreground=COOL_CYAN)
-        self.t1.tag_configure("exp7", foreground=COOL_LT_CYAN)
-        self.t1.tag_configure("exp14", foreground=COOL_TEAL)
-        self.t1.tag_configure("exp30", foreground=GREEN)
-        self.t1.tag_configure("exp99", foreground=COOL_LT_GREEN)
+        # 到期紧迫度配色：0.8.10 照 WorkDaddy —— 只有一个主绿 + 中性灰，不分色相；
+        # 已过期用警示红加粗，与 web/style.css 的 .credit-label.exp0 保持一致
+        self.t1.tag_configure("exp0", foreground=RED)
+        self.t1.tag_configure("exp1", foreground=CREDIT_TEXT)
+        self.t1.tag_configure("exp3", foreground=CREDIT_TEXT)
+        self.t1.tag_configure("exp7", foreground=CREDIT_TEXT)
+        self.t1.tag_configure("exp14", foreground=CREDIT_TEXT)
+        self.t1.tag_configure("exp30", foreground=CREDIT_TEXT)
+        self.t1.tag_configure("exp99", foreground=CREDIT_TEXT)
         # 0.7.6：指到「余额 / 积分最近到期」上，弹出这号的积分明细（总额 + 逐段到期 + 还剩多久）
         try:
             self.tip1 = CellTip(self.t1, self._credit_tip_for, columns=("credits", "cr_exp"))

@@ -33,7 +33,7 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
-VERSION = "0.8.9"
+VERSION = "0.8.10"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -179,12 +179,11 @@ def nick_of(uid, meta=None):
 
 # ---------------------------------------------------------------------------
 # 积分条：width = 金额占比，颜色 = 到期紧迫度
-#   老公式照抄 WorkDaddy「离到期越近越淡」（3 天 alpha≈0.12、13 天≈0.44），
-#   浅色底上肉眼几乎分不出来（用户实测吐槽「13天怎么跟3天差不多」）。
-#   0.8.7 曾改成红→橙→琥珀→橄榄→青→绿的七段色相，用户嫌橙红难看。
-#   0.8.8 一度回退四色（红 / 黄 / 青 / 绿），用户澄清要的是「之前的冷色调」。
-#   0.8.9 起：积分条整条统一主题绿 #15803d（冷色），条身不再出现红/橙/黄；
-#   紧迫度只靠 alpha 深浅（越近越深 0.30~1.00）；标签文字走蓝→青→青绿→绿的冷色梯度。
+#   0.8.10 起不再自己发明配色，整条 1:1 照抄 WorkDaddy：
+#     · 色：单一主绿 #22c55e（= inject.js 的 --wbs-primary），全条同一色相；
+#     · alpha：creditOpacity(days) = 0.05 + 0.95*clamp(days-1,0,29)/29，
+#       剩余天数少 → 淡，剩余天数多 → 实（近到期 0.05，30 天+ 1.00）；
+#     · 条形背景：color-mix(#e8e8eb 70%, transparent)，同 --wb-bg-tertiary。
 #   weight（分段宽度）= max(0.008, 金额 / 该号总积分)
 # ---------------------------------------------------------------------------
 TIER_DAYS = (("exp0", 0.0), ("exp1", 1.0), ("exp3", 3.0), ("exp7", 7.0),
@@ -218,23 +217,30 @@ def credit_tier(exp_ms, days=None):
 
 
 def credit_alpha(exp_ms):
-    """到期越近 → 颜色越深（0.30..1.00）；无到期时间的按长期有效给 0.42。"""
+    """1:1 照抄 WorkDaddy inject.js 的 creditOpacity(days)：
+
+        return 0.05 + 0.95 * Math.max(0, Math.min(29, Number(days) - 1)) / 29;
+
+    含义：剩余天数越少 → 越淡（1 天内 0.05，几乎贴到槽底色）；剩余天数越多
+    → 越实（30 天及以上 1.00 全实）。无到期时间（长期有效）WorkDaddy 直接
+    返回 1，这里保持一致。不引入任何红 / 橙 / 黄色相，只有同一种绿在深浅。
+    """
     if not exp_ms:
-        return 0.42
+        return 1.0
     try:
         days = WM.credit_expiry_days(exp_ms)
     except Exception:
-        return 0.42
+        return 1.0
     if days is None:
-        return 0.42
+        return 1.0
     try:
         d = float(days)
     except Exception:
-        return 0.42
-    if d <= 0:
         return 1.0
-    v = 0.30 + 0.70 * (1.0 - min(d, 30.0) / 30.0) ** 0.85
-    return round(max(0.30, min(1.0, v)), 3)
+    if d <= 1.0:
+        return 0.05
+    v = 0.05 + 0.95 * min(29.0, d - 1.0) / 29.0
+    return round(max(0.05, min(1.0, v)), 3)
 
 
 def seg_amount(seg):
@@ -272,7 +278,7 @@ def credit_segments(uid, ent):
         elif "code_" in src:
             src = "code_" + src.split("code_")[-1].split("_")[0]
         tier = credit_tier(exp, WM.credit_expiry_days(exp) if exp else None)
-        tip = "%s credits\n%s%s\n紧迫度 %s（颜色 alpha=%s，越近越深）" % (
+        tip = "%s credits\n%s%s\n紧迫度 %s（WorkDaddy 口径 alpha=%s，剩余越多越实）" % (
             D.fmt_credits(amt), when, ("　" + src) if src else "",
             TIER_TEXT.get(tier, "—"), credit_alpha(exp))
         out.append({"w": round(w, 4), "alpha": credit_alpha(exp), "tier": tier, "tip": tip})

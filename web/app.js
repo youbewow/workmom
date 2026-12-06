@@ -249,7 +249,8 @@ function creditCellHtml(r) {
 
   var bars = segs.map(function (g) {
     var st = "--credit-alpha:" + g.alpha + ";flex:" + g.w + " 1 0;";
-    // 0.8.9：条统一冷色绿（主题色），tier 只留 na 灰，紧迫度靠 alpha 深浅（越近越深）
+    // 0.8.10：条 1:1 照 WorkDaddy —— 单色主绿 #22c55e，只有 alpha 深浅，
+    // alpha 由后端 creditOpacity(days) 给出（剩余少=淡，剩余多=实），无分档色相
     var tcls = g.tier ? " t-" + g.tier : "";
     return '<span class="credit-seg' + tcls + '" style="' + st + '" data-tip="' +
            esc(g.tip || "") + '"></span>';
@@ -447,7 +448,7 @@ function showDist() {
     });
   }
   html.push("<h4>口径</h4>");
-  html.push('<div class="kv"><b>颜色</b><span>0.8.9：积分条回到原有冷色调，整条统一用主题绿 #15803d，不再出现红/橙/黄暖色；紧迫度只靠深浅表达，到期越近越深（1 天≈100%、3 天≈94%、13 天≈73%、30 天≈30%），远近视距一眼可分</span></div>');
+  html.push('<div class="kv"><b>颜色</b><span>0.8.10：完全按 WorkDaddy 来 —— 积分条单一主绿 #22c55e（WorkDaddy 的 --wbs-primary），没有任何红/橙/黄/蓝分档色相；深浅直接沿用 WorkDaddy 的 creditOpacity(days) = 0.05 + 0.95×(剩余天数-1)/29，所以剩余天数少的那段淡、剩余多的那段实（1 天内 5%、10 天≈35%、13 天≈44%、20 天≈67%、30 天以上 100%），观感与 WorkDaddy 面板一致</span></div>');
   html.push('<div class="kv"><b>段宽</b><span>按每段金额占该号总积分比例，最小 0.8%</span></div>');
   html.push('<div class="kv"><b>排序</b><span>段按到期时间升序，无到期时间的排最后</span></div>');
   html.push('<div class="kv"><b>数据时间</b><span>' + esc(d.asof || SNAP.asof || "—") + '</span></div>');
