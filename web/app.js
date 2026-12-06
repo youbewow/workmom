@@ -249,7 +249,7 @@ function creditCellHtml(r) {
 
   var bars = segs.map(function (g) {
     var st = "--credit-alpha:" + g.alpha + ";flex:" + g.w + " 1 0;";
-    // 0.8.8：tier 决定色相（红 / 黄 / 青 / 绿四色体系，同色相内靠 alpha 拉深浅）
+    // 0.8.9：条统一冷色绿（主题色），tier 只留 na 灰，紧迫度靠 alpha 深浅（越近越深）
     var tcls = g.tier ? " t-" + g.tier : "";
     return '<span class="credit-seg' + tcls + '" style="' + st + '" data-tip="' +
            esc(g.tip || "") + '"></span>';
@@ -447,7 +447,7 @@ function showDist() {
     });
   }
   html.push("<h4>口径</h4>");
-  html.push('<div class="kv"><b>颜色</b><span>0.8.8：沿用面板原有四色——1 天内红、7 天内黄、30 天内青、更久绿；同一色系里越接近到期颜色越深（3 天≈黄 95%、13 天≈青 78%，不会再糊成一片）</span></div>');
+  html.push('<div class="kv"><b>颜色</b><span>0.8.9：积分条回到原有冷色调，整条统一用主题绿 #15803d，不再出现红/橙/黄暖色；紧迫度只靠深浅表达，到期越近越深（1 天≈100%、3 天≈94%、13 天≈73%、30 天≈30%），远近视距一眼可分</span></div>');
   html.push('<div class="kv"><b>段宽</b><span>按每段金额占该号总积分比例，最小 0.8%</span></div>');
   html.push('<div class="kv"><b>排序</b><span>段按到期时间升序，无到期时间的排最后</span></div>');
   html.push('<div class="kv"><b>数据时间</b><span>' + esc(d.asof || SNAP.asof || "—") + '</span></div>');

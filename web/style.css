@@ -167,26 +167,22 @@ table.grid tbody td.name .warn { color: var(--red); margin-right: 3px; }
 }
 .credit-seg:hover { z-index: 3; filter: brightness(1.12); transform: scaleY(1.35); }
 .credit-seg.unlim { background: color-mix(in srgb, var(--accent) 100%, transparent); }
-/* 0.8.8 到期紧迫度配色：回退到面板原有四色（红 / 黄 / 青 / 绿），
-   不再用橙、琥珀、橄榄那套色相。档位仍是 0/1/3/7/14/30 天，
-   同色相内部靠 alpha（越近越深）拉深淡，3 天(黄) 与 13 天(青) 一眼可分。 */
-.credit-seg.t-exp0  { --credit-theme: var(--red); }
-.credit-seg.t-exp1  { --credit-theme: var(--red); }
-.credit-seg.t-exp3  { --credit-theme: var(--yellow); }
-.credit-seg.t-exp7  { --credit-theme: var(--yellow); }
-.credit-seg.t-exp14 { --credit-theme: var(--cyan); }
-.credit-seg.t-exp30 { --credit-theme: var(--cyan); }
-.credit-seg.t-exp99 { --credit-theme: var(--green); }
+/* 0.8.9 到期紧迫度配色：积分条回到原有冷色调 —— 全条统一用主题绿 #15803d，
+   不再让条本身出现红 / 橙 / 黄等暖色。紧迫度只靠 alpha 深浅表达（越近越深，
+   0.30~1.00），3 天(≈0.94) 与 13 天(≈0.73) 在浅灰槽底上一眼可分。
+   档位仍是 exp0/1/3/7/14/30/99，分档口径与 dashboard.py 保持一致。 */
 .credit-seg.t-na    { --credit-theme: #94a3b8; }
 .credit-label { font-size: 11.5px; color: var(--muted); line-height: 1.1; }
-.credit-label.exp0 { color: var(--red); font-weight: 700; }
-.credit-label.exp1 { color: var(--red); font-weight: 600; }
-.credit-label.exp3 { color: var(--yellow); font-weight: 600; }
-.credit-label.exp7 { color: var(--yellow); }
-.credit-label.exp14 { color: var(--cyan); font-weight: 600; }
-.credit-label.exp30 { color: var(--cyan); }
-.credit-label.exp99 { color: var(--green); }
-.credit-label.exp24 { color: var(--red); font-weight: 600; }
+/* 0.8.9 标签文字：同步换成全冷色系（蓝 → 青 → 青绿 → 绿，越近越冷越重），
+   彻底去掉红 / 橙 / 黄暖色；相邻两档色相拉开，3 天与 13 天一眼可分。 */
+.credit-label.exp0 { color: #3730a3; font-weight: 700; }
+.credit-label.exp1 { color: #1d4ed8; font-weight: 600; }
+.credit-label.exp3 { color: #0e7490; font-weight: 600; }
+.credit-label.exp7 { color: #0891b2; }
+.credit-label.exp14 { color: #0d9488; font-weight: 600; }
+.credit-label.exp30 { color: #15803d; }
+.credit-label.exp99 { color: #16a34a; }
+.credit-label.exp24 { color: #1d4ed8; font-weight: 600; }
 .credit-label.unlim { color: var(--accent); }
 .credit-cell:hover .credit-label { color: var(--fg); }
 

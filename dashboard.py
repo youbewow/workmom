@@ -123,6 +123,15 @@ ACCENT = "#6455d6"    # 品牌紫
 CYAN = "#0e7490"      # 30天内到期
 LINE = "#d0d5dd"      # 分隔线 / 选中底
 
+# 0.8.9 到期紧迫度冷色体系（蓝 → 青 → 青绿 → 绿，越近越冷越重）
+# 与 web/style.css 的 .credit-label.exp* 同一组色值，改一处要同步另一处
+COOL_INDIGO = "#3730a3"    # 已过期
+COOL_BLUE = "#1d4ed8"      # 1 天内
+COOL_CYAN = "#0e7490"      # 3 天内
+COOL_LT_CYAN = "#0891b2"   # 7 天内
+COOL_TEAL = "#0d9488"      # 14 天内
+COOL_LT_GREEN = "#16a34a"  # 30 天以上
+
 # 0.7.5 圆角按钮的软形态 / 禁用态配色（直角换成圆弧后需要一套中性色把层次拉开）
 SOFT = "#f1f3f7"      # 软按钮底色（标题栏小按钮 / 菜单按钮）
 SOFT_HOVER = "#e5e8ef"  # 软按钮悬停
@@ -1217,14 +1226,15 @@ class App:
         self.t1.tag_configure("ok", foreground=GREEN)
         self.t1.tag_configure("limited", foreground=RED)
         self.t1.tag_configure("now", background=HEAD)
-        # 到期紧迫度配色：0.8.8 回退面板原有四色（红 / 黄 / 青 / 绿），不再用橙与橄榄
-        self.t1.tag_configure("exp0", foreground=RED)
-        self.t1.tag_configure("exp1", foreground=RED)
-        self.t1.tag_configure("exp3", foreground=YELLOW)
-        self.t1.tag_configure("exp7", foreground=YELLOW)
-        self.t1.tag_configure("exp14", foreground=CYAN)
-        self.t1.tag_configure("exp30", foreground=CYAN)
-        self.t1.tag_configure("exp99", foreground=GREEN)
+        # 到期紧迫度配色：0.8.9 冷色体系（蓝 → 青 → 青绿 → 绿，越近越冷越重），
+        # 与 web/style.css 的 .credit-label.exp* 保持同一组色值，改一处要同步另一处
+        self.t1.tag_configure("exp0", foreground=COOL_INDIGO)
+        self.t1.tag_configure("exp1", foreground=COOL_BLUE)
+        self.t1.tag_configure("exp3", foreground=COOL_CYAN)
+        self.t1.tag_configure("exp7", foreground=COOL_LT_CYAN)
+        self.t1.tag_configure("exp14", foreground=COOL_TEAL)
+        self.t1.tag_configure("exp30", foreground=GREEN)
+        self.t1.tag_configure("exp99", foreground=COOL_LT_GREEN)
         # 0.7.6：指到「余额 / 积分最近到期」上，弹出这号的积分明细（总额 + 逐段到期 + 还剩多久）
         try:
             self.tip1 = CellTip(self.t1, self._credit_tip_for, columns=("credits", "cr_exp"))
