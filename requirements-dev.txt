@@ -1,0 +1,6 @@
+# 开发自测依赖（运行态不需要，别装到生产环境）
+pytest>=8.0.0
+
+# 说明：
+# - 仓库里的 tests/ 是手动集成脚本，不是 pytest 用例，见 tests/README.md。
+# - 装完 pytest 直接 `pytest` 默认会忽略 tests/（pytest.ini 已配置）。

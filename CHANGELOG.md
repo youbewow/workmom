@@ -24,6 +24,17 @@
   实测：light 冷缓存 2.45s → light 命中缓存 1.06s；手动刷新仍走完整取数。
 - 快照新增 `light` 字段，便于前端/排查时区分这份数据是不是轻量版。
 
+**三、依赖与测试口径补齐**
+- `requirements.txt` 补 `requests>=2.28.0`：`relay_stream` / `relay_protocols` / `wm_transport`
+  共 5 处 import，之前一直靠环境里恰好装着，换机就崩。同时注明 pillow / psutil 均未被
+  任何 `.py` import，不再列为依赖（进程检查走 `wmic`）。
+- 新增 `requirements-dev.txt`（只有 pytest），运行态不必装。
+- 新增 `pytest.ini`：`addopts = --ignore=tests`。原因很实际——`tests/` 下三个脚本在模块
+  顶层就发请求，pytest 一收集就真打模型、真烧额度，必须默认隔离。
+- 新增 `tests/README.md`：逐条写明 `test_relay.py` / `test_e2e_slim.py` /
+  `test_slim_real.py` 各自打什么、烧不烧额度、什么时候才该跑，日常体检请用
+  `tools/health_check.py`（全程只读不花钱）。
+
 **自测与回退**
 - `python -m py_compile panel_html.py` 通过；`build_snapshot(light=True/False)` 实跑正常，
   rows=9 无缺行；`Api.refresh("auto")` 返回 `reason=auto`，`Api.refresh("手动")` 返回 `manual`。
