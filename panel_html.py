@@ -33,7 +33,7 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
-VERSION = "0.8.11"
+VERSION = "0.8.12"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -367,12 +367,25 @@ def build_dist(credit_info):
     return {"buckets": buckets, "top": top, "asof": asof}
 
 
-def build_snapshot():
-    """一次完整取数 + 组装前端要的 JSON。逻辑照抄 dashboard.refresh_all 的数据部分。"""
+def build_snapshot(light=False):
+    """一次完整取数 + 组装前端要的 JSON。逻辑照抄 dashboard.refresh_all 的数据部分。
+
+    light=True 时（自动刷新用）不重拉喵喵旅行状态：缓存 10 分钟内直接复用，
+    省掉每个号一次的网络往返；手动刷新仍走完整取数。
+    """
     t0 = time.time()
     D.sync_accounts()
     credits = D.load_credits()
-    buddy = D.load_buddy()
+    buddy = None
+    if light:
+        try:
+            age = time.time() - float((D.BUDDY_AT or {}).get("at") or 0)
+        except Exception:
+            age = 1e9
+        if D.BUDDY_INFO and age < 600:
+            buddy = dict(D.BUDDY_INFO)
+    if buddy is None:
+        buddy = D.load_buddy()
     usage = D.load_usage()
     ledger = D.read_json(D.LEDGER, {})
     relay = D.load_relay(max_age=1.0)
@@ -684,8 +697,11 @@ def refresh_state():
         return dict(_RF_STATE)
 
 
-def start_refresh(reason="manual"):
-    """后台跑一次完整取数，完事把快照推给前端。已经在跑就直接返回 False。"""
+def start_refresh(reason="manual", light=False):
+    """后台跑一次取数，完事把快照推给前端。已经在跑就直接返回 False。
+
+    light=True 由自动刷新使用，跳过喵喵状态的重复网络拉取。
+    """
     with _RF_LOCK:
         if _RF_STATE["n"] > 0:
             return False
@@ -695,17 +711,22 @@ def start_refresh(reason="manual"):
     def work():
         t0 = time.time()
         try:
-            snap = build_snapshot()
+            snap = build_snapshot(light=light)
+            t_build = time.time() - t0
             snap["from_cache"] = False
+            snap["light"] = bool(light)
             snap["fetched_at"] = time.strftime("%m-%d %H:%M:%S")
             save_snap_cache(snap)
+            t_save = time.time() - t0 - t_build
             push_to_front({"type": "snapshot", "snapshot": snap})
+            t_push = time.time() - t0 - t_build - t_save
             with _RF_LOCK:
                 _RF_STATE["last_ok"] = time.time()
                 _RF_STATE["last_err"] = ""
-            log("[refresh] %s ok %.2fs rows=%d models=%d"
-                % (reason, time.time() - t0, len(snap.get("rows") or []),
-                   len(snap.get("models") or [])))
+            log("[refresh] %s%s ok %.2fs rows=%d models=%d [build %.2f / 落盘 %.2f / 推送 %.2f]"
+                % (reason, "(light)" if light else "", time.time() - t0,
+                   len(snap.get("rows") or []), len(snap.get("models") or []),
+                   t_build, t_save, t_push))
         except Exception as e:
             msg = "%s: %s" % (type(e).__name__, e)
             with _RF_LOCK:
@@ -827,13 +848,18 @@ class Api(object):
             return snap
         return None
 
-    def refresh(self):
-        """不阻塞：立刻返回上次快照，同时后台拉最新，好了推过来。"""
+    def refresh(self, reason="manual"):
+        """不阻塞：立刻返回上次快照，同时后台拉最新，好了推过来。
+
+        reason="auto"（或「自动」）走轻量取数，复用喵喵缓存，给面板自动刷新用；
+        其余按手动处理，走完整取数。
+        """
+        mode = "auto" if str(reason).lower() in ("auto", "自动") else "manual"
         snap = load_snap_cache()
         if isinstance(snap, dict):
             snap["from_cache"] = True
-        started = start_refresh("manual")
-        return {"ok": True, "started": started,
+        started = start_refresh(mode, light=(mode == "auto"))
+        return {"ok": True, "started": started, "reason": mode,
                 "busy": refresh_state().get("n", 0) > 0,
                 "snapshot": snap}
 

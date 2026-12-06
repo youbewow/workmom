@@ -1,5 +1,34 @@
 ﻿# 更新记录
 
+## 0.8.12 — 2026-12-06
+**面板刷新拆解与自动刷新减负：自动走 light 取数，日志拆出 build/落盘/推送三段耗时**
+
+体检时发现 `logs/panel_html.log` 里每 2 分钟一次 `[refresh] manual ok 8.1~9.9s`，
+而同一份 `build_snapshot()` 在裸进程里冷缓存只有 2.2~2.5s、热缓存约 1.1s。
+差额 6 秒左右既不在取数也不在组装，只能靠分段计时定位，所以先把链路拆开，
+同时把「自动刷新」和「手动刷新」彻底分开，别让定时器每次都做完整网络拉取。
+
+**一、刷新链路分段计时（panel_html.py）**
+- `start_refresh()` 记录三段耗时并写日志：
+  `build / 落盘（save_snap_cache）/ 推送（push_to_front→evaluate_js）`。
+- 日志格式从 `[refresh] manual ok 8.64s` 变为
+  `[refresh] manual ok 8.64s rows=9 models=N [build 2.31 / 落盘 0.01 / 推送 6.32]`，
+  下次面板重启后即可判断 8 秒卡在取数还是卡在 GUI 线程推送。
+
+**二、自动/手动分流（panel_html.py + web/app.js）**
+- `Api.refresh(reason="manual")` 接受 reason，`"auto"`/`"自动"` 归一成轻量模式。
+- 前端 `reloadAll()` 按触发来源传 `"auto"` 或 `"manual"`（此前无参，日志里自动刷新
+  也一律显示 `manual`，无法区分）。
+- `build_snapshot(light=True)` 时喵喵旅行状态 10 分钟内直接复用 `D.BUDDY_INFO`，
+  不再每个号重拉一次网络（`buddy_snapshot_many` 走线程池，9 个号约 2.1s）。
+  实测：light 冷缓存 2.45s → light 命中缓存 1.06s；手动刷新仍走完整取数。
+- 快照新增 `light` 字段，便于前端/排查时区分这份数据是不是轻量版。
+
+**自测与回退**
+- `python -m py_compile panel_html.py` 通过；`build_snapshot(light=True/False)` 实跑正常，
+  rows=9 无缺行；`Api.refresh("auto")` 返回 `reason=auto`，`Api.refresh("手动")` 返回 `manual`。
+- 回退：`git revert` 本提交即可，无数据迁移、无配置结构变更。
+
 ## 0.8.11 — 2026-12-06
 **修额度主动轮换静默失效：判据从 `/relay_state.quotas` 兜底到余额缓存；补齐 P0 文档与依赖**
 

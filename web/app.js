@@ -131,7 +131,7 @@ function reloadAll(reason) {
   SNAP_AT = Date.now();
   var why = reason || "手动";
   setStatus("正在拉最新数据…（" + why + "）· 约 10 秒，先把上次的显示出来", "warn");
-  API.refresh().then(function (res) {
+  API.refresh(reason === "自动" ? "auto" : "manual").then(function (res) {
     if (res && res.snapshot) {
       render(res.snapshot);
       setStatus("正在拉最新数据…（" + why + "）· 当前显示 " +
