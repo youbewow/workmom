@@ -35,6 +35,12 @@
   `test_slim_real.py` 各自打什么、烧不烧额度、什么时候才该跑，日常体检请用
   `tools/health_check.py`（全程只读不花钱）。
 
+**四、体检脚本补端口互杀检查（tools/health_check.py）**
+- 新增 `check_ports()`：`netstat -ano` 取 LISTENING 表 + `tasklist` 映射进程名，输出
+  `18793 / 9226 / 9222` 各自由谁在听。判据：继电器端口必须有人听；`9226` 必须是
+  `WorkBuddy*` 进程，被别的进程抢走直接判 FAIL（这就是历史上 9222/9226 互杀的现场）。
+- 实测输出：`18793=pythonw.exe(51252)；9226=WorkBuddy-app.exe(49408)；9222 空闲`。
+
 **自测与回退**
 - `python -m py_compile panel_html.py` 通过；`build_snapshot(light=True/False)` 实跑正常，
   rows=9 无缺行；`Api.refresh("auto")` 返回 `reason=auto`，`Api.refresh("手动")` 返回 `manual`。

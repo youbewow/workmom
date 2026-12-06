@@ -272,8 +272,69 @@ def check_disk():
         add("磁盘", OK, "；".join(parts))
 
 
+def _listen_map():
+    """netstat -ano 里 LISTENING 的端口 -> PID 集合。"""
+    out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
+                         capture_output=True).stdout.decode("gbk", "replace")
+    m = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        if parts[3].upper() != "LISTENING":
+            continue
+        port = parts[1].rsplit(":", 1)[-1]
+        if port.isdigit():
+            m.setdefault(port, set()).add(parts[4])
+    return m
+
+
+def _pid_names(pids):
+    """PID -> 进程名（逐个问 tasklist，多问几次也就几十毫秒）。"""
+    pids = [p for p in pids if p.isdigit()]
+    names = {}
+    for p in pids:
+        o = subprocess.run(["tasklist", "/FI", "PID eq %s" % p, "/FO", "CSV", "/NH"],
+                           capture_output=True).stdout.decode("gbk", "replace")
+        row = o.strip().strip('"').split('","')
+        names[p] = row[0] if row else "?"
+    return names
+
+
+def check_ports():
+    """端口互杀体检：9226 必须归 WorkBuddy，被别的进程抢走就会互杀。"""
+    want = {str(_cfg().get("relay_port", 18793)): "继电器", "9226": "WorkBuddy CDP",
+            "9222": "WorkDaddy CDP"}
+    try:
+        lm = _listen_map()
+    except Exception as exc:  # noqa: BLE001
+        add("端口", WARN, "netstat 取不到：%s" % exc)
+        return
+    names = _pid_names(set().union(*lm.values()) if lm else set())
+    msgs, bad = [], []
+    relay_port = str(_cfg().get("relay_port", 18793))
+    if relay_port not in lm:
+        bad.append("继电器端口 %s 没在监听" % relay_port)
+    for port, label in want.items():
+        pids = lm.get(port)
+        if not pids:
+            msgs.append("%s 空闲" % port if port != relay_port else "%s 未监听" % port)
+            continue
+        who = ",".join("%s(%s)" % (names.get(p, "?"), p) for p in sorted(pids))
+        msgs.append("%s=%s" % (port, who))
+        if port == "9226":
+            low = ",".join(names.get(p, "").lower() for p in pids)
+            if "workbuddy" not in low:
+                bad.append("9226 被非 WorkBuddy 进程占用：%s" % who)
+    detail = "；".join(msgs)
+    if bad:
+        add("端口", FAIL, detail + " —— " + "；".join(bad))
+    else:
+        add("端口", OK, detail)
+
+
 CHECKS = [
-    check_version, check_processes, check_health, check_relay_state,
+    check_version, check_processes, check_ports, check_health, check_relay_state,
     check_credit_cache, check_ledger, check_git, check_disk,
 ]
 
