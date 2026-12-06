@@ -23,6 +23,7 @@
   "heal_interval_sec": 60,
   "quota_switch_percent": 92,
   "quota_switch_min_secs": 900,
+  "quota_credit_fallback_ttl": 600,
   "quota_warn_percent": 80,
   "_comment_quota": "quota_sweep_secs=后台全号额度巡检间隔；switch_6004_min_secs=撞到 6004 后紧急换号的最小间隔（比主动换号宽松，因为已经真撞墙了）",
   "quota_sweep_secs": 600,

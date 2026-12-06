@@ -240,6 +240,36 @@ python workmom_guard.py --quota-check
 0.5.1 起语义升级为「超过就主动换」，键名没改以免老配置失效。**想更早换就把值调小**
 （比如 80 = 用掉 80% 就换），不想动就设 100。
 
+### 额度判据断供与兜底（0.8.11）
+
+0.5.1 那套设计有个隐含前提：上游会在响应流尾部顺手带一个 `usage.quota`，反代据此填
+`/relay_state.quotas`。**2026-12 起上游不再回传这个字段**，整条判据链就断在半路：
+
+- `data/quota_probe_cache.json` 里绝大多数号是 `{"percent": null, "failed": true, "note": "流里没有 quota"}`
+- `/relay_state` 的 `quotas` 与 `quotas_by_uid` 实测长期是 `{}`
+- `current_quota()` 拿不到数就 `return None`，主循环那句 `if th > 0 and pct is not None` 永远不成立
+- 结果：面板上「额度主动轮换」开关看着正常，实际**静默失效**，只能等撞 6004 兜底
+
+0.8.11 的修法不是去补探测（探测照样拿不到 quota，纯烧 token），而是换数据源：
+`current_quota()` 在 `quotas` 缺数时回落到 `data/credit-live-cache.json` —— 那是面板刷余额时
+调官方 `v2/billing/meter/get-user-resource` 存下来的，里面有每个号 `segments[].remaining/total`，
+按积分包加权算出「剩余比例」，再取反成与内部 `quotas.percent` 完全同口径的「已用百分比」
+（0=一点没用，100=全用完）。零上游请求、零 token，面板每轮刷新自动更新。
+
+三道守卫，缺任一条就退回「额度未知 → 不主动换」，宁可不换也不误切：
+
+| 守卫 | 作用 | 配置 |
+| --- | --- | --- |
+| 缓存 `at` 距今超 TTL | 数据太旧不判死刑 | `quota_credit_fallback_ttl`（默认 600 秒） |
+| `at` 早于本轮换号的 `stale_since` | 换了号还没刷过的读数不能用 | 内部状态 |
+| 缓存无当前 uid 或无 `segments` | 算不出来就交回上层 | — |
+
+自查命令不变，输出里「已用额度」从「未知」变成真实百分比即为生效：
+
+```
+python workmom_guard.py --quota-check
+```
+
 ---
 
 ## 十·六、输入瘦身（slim）与请求审计（0.5.1）
@@ -363,6 +393,52 @@ fetch_credits(uid)            # CREDIT_LIVE_FILE = data/credit-live-cache.json
 **默认不置顶（0.7.6）**：`self.on_top` 初值改 `False`。置顶只由「设置 ▾ → 窗口置顶」手动开，且 `ui_geom.json` 只写不读，不会把上次的置顶状态带回来。
 
 **坐标落盘（0.7.6）**：`_dump_geom()` 顺带把账号表首行的 `t1_credits` / `t1_cr_exp` 格子中心屏幕坐标写进 `data/ui_geom.json`。跨进程验证悬浮提示时直接读这两个坐标挪鼠标，不用再靠肉眼估列位置（原来靠估算列宽，偏一格就 hover 不到，白折腾）。
+
+## 十·八、HTML 面板（0.8.0 起）
+
+### 为什么换掉 Tk
+
+旧面板是 `dashboard.py` 的 Tk 窗口。痛点不在功能，在**改不动**：Tk 的样式能力就那样，
+方角、无阴影、hover 要自己画 `Toplevel`，每加一个交互都得写一遍事件绑定。
+0.8.0 直接换成 pywebview + 本地 HTML，样式归 CSS，逻辑归 JS，Python 只当数据源。
+
+关键约束：**零注入**。新面板不碰 WorkBuddy 页面、不走 CDP、不往别人进程里塞东西，
+只是自己起一个 WebView2 窗口读本地数据。这一点是项目底线（见「一、总体链路」）。
+
+| 文件 | 职责 |
+| --- | --- |
+| `panel_html.py` | pywebview 宿主 + `Api` 类（注册为 `js_api`），所有数据都由它取 |
+| `web/index.html` | 结构；三处版本号（`style.css?v=` / `app-ver` / `app.js?v=`）跟着后端 `VERSION` 走 |
+| `web/style.css` | 全部样式，配色变量集中在顶部 |
+| `web/app.js` | 交互；一律通过 `window.pywebview.api.<方法>` 调后端 |
+| `run_panel_html.vbs` | 无黑框启动（pythonw 拉起） |
+
+### 前后端契约
+
+`Api` 对外公开 29 个方法，前端实际调用 24 个，其余 5 个是给脚本/调试用的。
+改面板最容易踩的坑是「前端调了后端没有的方法」——JS 里是静默 `undefined`，
+表现成「点了没反应」，不报错、不打日志。**加方法两边一起加，改名两边一起改。**
+
+数据侧统一走 `build_snapshot()` 拼一个大 dict 给前端，不搞多次往返。
+它内部逐号调 `dashboard.load_credits()` / `load_buddy()` / `load_usage()` / `load_qprobe()`。
+
+### 刷新耗时（已知问题）
+
+`build_snapshot()` 是**串行**取数，9 个号一个接一个，冷启动一次 7.7~10.8 秒；
+命中缓存的手动刷新约 2.4 秒。前端每 120 秒自动刷一次，等于每两分钟后台忙十秒。
+要优化有两条路：自动刷新只读缓存（不实探）、手动刷新才真探；或改并发 + TTL。
+**当前未改**，因为这是在动「数据新鲜度」的权衡，得先定口径再动代码。
+
+### 版本与进程
+
+- `panel_html.py` 的 `VERSION` 是唯一真源，页头 `app-ver` 和两个 `?v=` 资源戳都跟它对齐；
+  改了不带戳，WebView2 会拿旧 JS 跑，改了等于没改。
+- 单实例靠命名互斥体：0.8.6 修的是「两个框体又消失」——旧 Tk 面板也在用同名互斥体，
+  这里反查它是否在跑，避免新旧面板互相顶掉。
+- WebView2 用户数据目录固定在 `data/webview2/`（约 38MB），删了会自动重建，
+  但**面板运行中不能删**（文件被占用）。
+- `dashboard.py` 没有废弃。新面板本身和动作层 `panel_actions.py` 都在 import 它，
+  它是共用底座，删了面板直接崩。
 
 ## 十一、踩过的坑（改代码前务必看）
 

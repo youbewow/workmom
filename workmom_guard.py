@@ -14,12 +14,20 @@ WorkBuddy 账号自动轮换守护进程（配合 wb-k3relay 反代）
   不主动轮询探测（那样会烧 token）。反代新增了 GET /relay_state，
   只在真的失败过之后才记录错误，守护进程 5 秒读一次这个本地接口即可。
 
+入口：
+  run_guard.vbs                  # 推荐：无黑框常驻（pythonw 拉起本文件）
+  python workmom_guard.py        # 前台常驻
+
 用法：
-  python auto_switch.py                # 常驻守护
-  python auto_switch.py --status       # 只看当前状态，不动作
-  python auto_switch.py --next         # 手动立刻切下一个号
-  python auto_switch.py --once         # 常驻循环但只跑一轮检查（调试）
-  python auto_switch.py --dry-run      # 配 --next/--once 用，只打印不执行
+  python workmom_guard.py                # 常驻守护
+  python workmom_guard.py --status       # 只看当前状态，不动作
+  python workmom_guard.py --next         # 手动立刻切下一个号
+  python workmom_guard.py --once         # 常驻循环但只跑一轮检查（调试）
+  python workmom_guard.py --dry-run      # 配 --next/--once 用，只打印不执行
+  python workmom_guard.py --quota-check [--probe]  # 额度阈值换号规则自检
+  python workmom_guard.py --sweep [--hard]         # 手动巡检全队列额度
+
+（历史笔误：早期文档把这行写成 auto_switch.py，项目里从来没有那个文件，本次更正。）
 
 配置：
   同目录 config.json（可选，覆盖默认值）：
@@ -722,13 +730,18 @@ def current_quota(cfg, rs, stale_since=0):
       2) at 早于 stale_since → 本轮换号之后还没收到过新响应，不能拿旧数字判死刑。
     """
     q = (rs or {}).get("quotas") or {}
-    if not isinstance(q, dict) or not q:
-        return None, "", ""
     want = (rs or {}).get("model") or ""
     cur_uid = (rs or {}).get("uid") or ""
-    cands = [v for v in q.values() if isinstance(v, dict) and v.get("percent") is not None]
+    # 0.8.11：上游已不再在响应流尾部回传 usage.quota，sweep 探回来的也全是
+    # 「流里没有 quota」（percent=null/failed），/relay_state.quotas 长期是 {}。
+    # 这里原本遇到空 quotas 直接 return None，于是 quota_switch_percent 的
+    # 「撞墙前主动换号」等于静默失效——面板看着有开关，实际永远不触发。
+    # 现在 quotas 缺数就回落到面板实时余额缓存（_credit_cache_quota），口径不变。
+    cands = []
+    if isinstance(q, dict) and q:
+        cands = [v for v in q.values() if isinstance(v, dict) and v.get("percent") is not None]
     if not cands:
-        return None, "", ""
+        return _credit_cache_quota(cfg, cur_uid, stale_since)
     item = q.get(want) if want else None
     if not isinstance(item, dict) or item.get("percent") is None:
         item = max(cands, key=lambda v: v.get("at") or 0)
@@ -766,6 +779,81 @@ QUOTA_FAIL_TTL = 1800
 _LAST_SWEEP_STAT = {"probed": 0, "skipped_fail": 0, "fail_ttl": QUOTA_FAIL_TTL}
 DATADIR = os.path.join(BASE, "data")
 QPROBE_FILE = os.path.join(DATADIR, "quota_probe_cache.json")
+
+# 0.8.11：额度兜底源。
+# 上游 2026-12 起不再在响应流里回传 usage.quota，于是 sweep 探回来全是「流里没有 quota」，
+# /relay_state.quotas 也是空的 —— 主动轮换的判据彻底断供。
+# 面板刷余额走的是官方 meter/get-user-resource，结果落在 credit-live-cache.json，
+# 里面有每个号 segments 的 remaining/total，用它反算「已用百分比」与内部分 quotas 同口径：
+# 0=一点没用，100=全用完。零上游请求、零 token，而且面板每轮刷新都会更新它。
+CREDIT_CACHE_FILE = os.path.join(DATADIR, "credit-live-cache.json")
+QUOTA_CREDIT_TTL = 600          # 余额缓存多久内仍可用来判额度（秒），0=不看新旧
+
+
+def _credit_reset_text(nearest_ms):
+    """毫秒时间戳 → "12-31 23:59"；拿不到就空串（沿用 quotas 的文案口径）。"""
+    try:
+        ts = int(nearest_ms) / 1000.0
+        if ts <= 0:
+            return ""
+        return time.strftime("%m-%d %H:%M", time.localtime(ts))
+    except Exception:
+        return ""
+
+
+def _credit_cache_quota(cfg, uid, stale_since=0):
+    """从 data/credit-live-cache.json 反算当前号「已用额度百分比」。
+
+    返回 (used_pct|None, "", reset_human)，与 current_quota 的返回形态一致。
+    下面三种情况一律返回 (None, "", "")，让调用方维持「额度未知 → 不主动换」：
+      · 拿不到 uid / 文件读不出来 / 缓存里没有这个号
+      · 数据比 config 的 quota_credit_fallback_ttl 还旧
+      · 数据时间点早于本轮换号的 stale_since（换了号还没刷过的新读数不能用旧号数字判死刑）
+    """
+    if not uid:
+        return None, "", ""
+    try:
+        with open(CREDIT_CACHE_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return None, "", ""
+    ent = raw.get(uid) if isinstance(raw, dict) else None
+    if not isinstance(ent, dict):
+        return None, "", ""
+    try:
+        ttl = float((cfg or {}).get("quota_credit_fallback_ttl") or QUOTA_CREDIT_TTL)
+    except Exception:
+        ttl = QUOTA_CREDIT_TTL
+    try:
+        at = float(ent.get("at") or 0)
+    except Exception:
+        at = 0.0
+    if ttl > 0 and at and (time.time() - at) > ttl:
+        return None, "", ""
+    if at and stale_since and at <= float(stale_since):
+        return None, "", ""
+    reset = _credit_reset_text(ent.get("nearestExpiry") or 0)
+    if ent.get("unlimited"):
+        return 0.0, "", reset
+    segs = ent.get("segments")
+    rem = 0.0
+    tot = 0.0
+    if isinstance(segs, list):
+        for s in segs:
+            if not isinstance(s, dict):
+                continue
+            try:
+                t = float(s.get("total") or 0)
+                r = float(s.get("remaining") or 0)
+            except Exception:
+                continue
+            if t > 0:
+                tot += t
+                rem += max(0.0, min(r, t))
+    if tot <= 0:
+        return None, "", reset
+    used = (1.0 - rem / tot) * 100.0
+    return round(max(0.0, min(100.0, used)), 1), "", reset
 
 
 def _qprobe_load():

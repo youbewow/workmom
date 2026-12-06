@@ -1,5 +1,112 @@
 ﻿# 更新记录
 
+## 0.8.11 — 2026-12-06
+**修额度主动轮换静默失效：判据从 `/relay_state.quotas` 兜底到余额缓存；补齐 P0 文档与依赖**
+
+体检发现 0.5.1 的「额度前置轮换」早就哑了：上游 2026-12 起不再回传 `usage.quota`，
+`data/quota_probe_cache.json` 里九成条目是 `percent: null / note: 流里没有 quota`，
+`/relay_state` 的 `quotas`、`quotas_by_uid` 实测长期为 `{}`。`current_quota()` 拿不到数就返回
+`None`，主循环 `if th > 0 and pct is not None` 永不成立——面板开关看着正常，实际只能等撞 6004。
+
+**一、额度兜底（workmom_guard.py）**
+- 新增 `_credit_cache_quota()` / `_credit_reset_text()`：`quotas` 缺数时回落到
+  `data/credit-live-cache.json`，按 `segments[].remaining/total` 加权算剩余比例，取反成
+  「已用百分比」，与内部 `quotas.percent` 同口径（0=没用，100=用完）。
+- `current_quota()` 在 `q` 为空或无有效 `percent` 时调用兜底，拿不到仍返回 `None`，
+  上层「额度未知 → 不主动换」的行为不变。
+- 三道守卫：缓存 `at` 超 TTL（新键 `quota_credit_fallback_ttl`，默认 600 秒）、
+  `at` 早于本轮换号 `stale_since`、缓存无当前 uid / 无 `segments` —— 任一不成立就交回上层。
+- 实测 `--quota-check`：从「已用额度 未知」变成 `3.5%（12-13 10:20 重置）`，
+  结论「3.5% < 92%，保持当前号」，判据恢复。
+
+**二、修过时文档入口**
+- `workmom_guard.py` 顶部 docstring 一直写 `python auto_switch.py`，项目里从来没有这个文件。
+  改为 `run_guard.vbs` / `workmom_guard.py`，并补 `--quota-check` / `--sweep` 两条实际可用的用法。
+
+**三、P0 依赖与文档补齐**
+- `requirements.txt` 补 `pywebview>=6.0.0`：0.8.0 起面板靠它自渲染，缺了直接起不来；
+  4.x 没有 `create_window(hidden=...)`，必须 6 以上（本机实测 6.2.1）。
+- `docs/ARCHITECTURE.md`：新增「十·八、HTML 面板（0.8.0 起）」，写清文件分工、前后端 29/24 契约、
+  `build_snapshot()` 串行取数的耗时现状、`VERSION` 与资源戳对齐、单实例互斥体、`dashboard.py` 不可删；
+  「十·五」补「额度判据断供与兜底（0.8.11）」小节。
+- `CHANGELOG.md` 补回断档的 0.7.2 / 0.7.3 / 0.7.5 / 0.7.6 / 0.8.0~0.8.8 / 0.8.9 / 0.8.10，
+  依据是 git 提交正文而非回忆。
+
+**四、工作区清理（未跟踪文件，不影响 git）**
+- 删 `backup/`（6 个快照 51.49MB）、`backups/`（17 个历史备份 0.44MB）、
+  `backup_20261119_192011/`（0.17MB）、`logs/` 下 17 张调试 PNG（1.96MB）、
+  死文件 `dashboard_K31_old.py`（依赖不存在的 `auto_switch`）、孤儿 `data/rate_limit_ledger.json`。
+- 项目体积 103MB → 49MB。`data/webview2/`（38MB）因面板占用未动，删了会自动重建。
+- 清理后 `/health` 200、CDP ok、三个 `pythonw` 进程全在。
+
+**自测**：`python -m py_compile workmom_guard.py` 通过；`--quota-check` 输出真实额度百分比；
+`config.json` / `config.example.json` 各加一个 `quota_credit_fallback_ttl: 600`（前者保 BOM）。
+
+**回退**：把 `current_quota()` 里那段 `q` 为空的兜底调用删掉即回到 0.8.10 行为。
+
+## 0.8.10 — 2026-12-06
+**积分条配色 1:1 照 WorkDaddy**
+
+- 条色改回 WorkDaddy 主绿 `#22c55e`，空槽 `#e8e8eb` 70% 不透明。
+- 透明度沿用 `creditOpacity(days) = 0.05 + 0.95 * clamp(days-1, 0, 29) / 29`：剩余越少越淡，越多越实。
+- 删除 `t-na` 灰档（表示「无数据」的那一档去了，缺数据直接不画条）。
+- 到期标签统一 `#8a8f99`，只有已过期才红色加粗。
+- `dashboard.py` 的 Tk tag 同步，两套面板观感一致；`VERSION` 与三处资源戳 bump 到 0.8.10。
+
+## 0.8.9 — 2026-12-06
+**积分条回到冷色调**
+
+- 积分条统一主题绿 `#15803d`，紧迫度只靠 alpha 表达（0.30~1.00），不再随档位换色。
+- 标签文字改冷色梯度：靛蓝 / 蓝 / 青 / 亮青 / 青绿 / 绿 / 亮绿。
+- `dashboard.py` 同步 `COOL_*` 常量，去掉暖色档。
+- `VERSION -> 0.8.9`。
+
+## 0.8.0 ~ 0.8.8 — 2026-12-06
+**HTML 面板落地：pywebview 自渲染，零注入，Tk 面板保留回退**
+
+- 新增 `panel_html.py` + `web/`（`index.html` / `app.js` / `style.css`）浅色面板，
+  pywebview + WebView2 自渲染，不碰 WorkBuddy 页面、不走 CDP、不注入。
+- 账号按「最近到期」升序排列，到期分 7 档（0 / 1 / 3 / 7 / 14 / 30 天以上）。
+- 0.8.8 配色回退原四色体系：红 `#d13438` / 黄 `#b26a00` / 青 `#0e7490` / 绿 `#15803d`，
+  去掉橙 / 琥珀 / 橄榄三色，同色相内用 alpha 区分档位。
+- 页头版本号跟随 `panel_html.py` 的 `VERSION`，`style.css?v=` / `app.js?v=` 资源戳同步，
+  避免 WebView2 拿旧 JS。
+- `server.py` 日志降噪；stderr 超 8MB 自动截尾轮转。
+- 单实例互斥：防重复拉起旧 Tk 面板（「两个框体又消失」的根因）。
+- `tools/` 增加 CDP 自检探针与 `run_panel_html*.vbs` 无黑框启动脚本。
+- 旧 `dashboard.py` 完整保留，可随时回退。
+
+## 0.7.6 — 2026-12-05
+**积分悬浮明细 + 默认不置顶**
+
+- 「余额 credits」「积分最近到期」两列支持 hover 出明细：总积分 / 最近到期 / 分段 / 分布 / 数据时间。
+  Tk 没有原生 tooltip，`dashboard.CellTip` 用无边框 `Toplevel` 自绘：`<Motion>` 触发、
+  停 320ms 弹出、跟随鼠标、自动避屏幕边缘；换格子/点击/滚轮立刻收，鼠标离开由 `_watch()` 每 600ms 轮询兜底。
+- 弹窗内容 `credit_tip_text()` 纯计算不发请求；走旧缓存时补一行「旧缓存，非实时」。
+- 剩余时间 `fmt_left_precise()`：`<1 天` 显示 `x小时y分`，`≥1 天` 显示 `x天y小时`，负数显示「已过期」。
+- `on_top` 默认改 `False`，置顶只由「设置 ▾ → 窗口置顶」手动开；`ui_geom.json` 只写不读，不把上次置顶状态带回来。
+- `_dump_geom()` 顺带把账号表首行 `t1_credits` / `t1_cr_exp` 格子中心屏幕坐标写进 `data/ui_geom.json`，
+  跨进程验证 tooltip 时直接读坐标挪鼠标。
+
+## 0.7.5 — 2026-12-05
+**面板圆角化 + 巡检保活改走便宜模型**
+
+- 面板控件统一圆角，去掉直角硬边。
+- 巡检/保活不再用贵模型，优先 `deepseek-v4.1-flash`，失败自动按链降级。
+
+## 0.7.3 — 2026-12-05
+**面板瘦身 + 额度探不到失败节流**
+
+- 顶部三行 17 个按钮收成 3 个高频按钮 + 账号 / 模型 / 积分 / 喵喵 / 设置五个分组菜单。
+- 额度探不到时写失败时间戳，1800 秒内不重探（`--hard` 可强制硬探），避免反复空探。
+- 首屏「模型可用数」合并 guard 体检结论，避免开机瞬间显示可用 0 让人以为全死。
+
+## 0.7.2 — 2026-12-05
+**额度巡检改手动**
+
+- 默认只在 guard 启动时跑一次巡检，不再周期性自动扫。
+- 面板加「额度自动巡检」开关与「立即巡检额度」按钮，要扫的时候手动点。
+
 ## 0.7.1 — 2026-12-04
 **修「登录又掉了」：探活不再拿当前登录账号当探针、不再连发、不再重复探**
 

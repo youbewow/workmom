@@ -235,7 +235,7 @@ class CdpTimeout(RuntimeError):
     """CDP 上游超时：WorkBuddy 渲染进程无响应，或没带 --remote-debugging-port 启动。"""
 
 # ----------------------------------------------------------------------------
-# 运行状态记录（供 auto_switch.py 守护进程只读消费，零额外 token 成本）
+# 运行状态记录（供 workmom_guard.py 守护进程只读消费，零额外 token 成本）
 # ----------------------------------------------------------------------------
 AUTH_FILE = os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local"),

@@ -1,3 +1,6 @@
 # workmom 运行依赖（Python 3.9+，其余全部走标准库）
 websocket-client>=1.6.0
 cryptography>=41.0.0
+# 0.8.0 起的 HTML 面板（panel_html.py）用 pywebview 自渲染，缺它面板直接起不来。
+# 本机实测 6.2.1；4.x 没有 create_window(hidden=...) 等参数，必须 >=6.0.0。
+pywebview>=6.0.0
