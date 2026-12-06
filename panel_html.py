@@ -33,7 +33,7 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
-VERSION = "0.8.12"
+VERSION = "0.8.13"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑

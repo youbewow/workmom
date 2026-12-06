@@ -2720,7 +2720,7 @@ def save_credit_live(d):
     _atomic_write(CREDIT_LIVE_FILE, json.dumps(d, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
-def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL):
+def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL, save=True):
     """实时查单个账号余额。返回 {credits, at, from, err}；ttl 秒内复用缓存。"""
     now = int(time.time())
     store = load_credit_live()
@@ -2794,10 +2794,11 @@ def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL):
                    "segments": segs, "nearestExpiry": nearest_expiry(segs),
                    "unlimited": bool(unlimited)}
             store[uid] = dict(res)
-            try:
-                save_credit_live(store)
-            except Exception:
-                pass
+            if save:
+                try:
+                    save_credit_live(store)
+                except Exception:
+                    pass
             return dict(res)
     ent.update({"from": "fail", "err": last or "查询失败"})
     return ent
@@ -2821,25 +2822,57 @@ def _auth_times(uid):
     return out
 
 
-def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL):
-    """批量取余额：一次读缓存、一次落盘，只有过期项才真正打接口。"""
+def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL, concurrency=None):
+    """批量取余额：一次读缓存、一次落盘，只有过期项才真正打接口。
+
+    0.8.13：过期项改并发请求（credit_concurrency，默认 4）。
+    实测单号 0.49s、9 号串行 5.28s（面板自动刷新慢的主因），3 并发 2.0s、6 并发 1.2s。
+    并发只压缩等待时间，不改任何取数语义；并发期间子线程不落盘（save=False），
+    由本函数最后统一写一次，避免多线程抢写同一个 credit-live.json 互相覆盖。
+    """
     now = int(time.time())
     store = load_credit_live()
     out = {}
-    dirty = False
+    todo = []
     for uid in uids:
         ent = dict(store.get(uid) or {})
-        if (not force) and ent.get("at") and (now - int(ent["at"])) < ttl and ent.get("credits") is not None:
+        if (not force) and ent.get("at") and (now - int(ent["at"])) < ttl \
+                and ent.get("credits") is not None:
             ent["from"] = "cache"
             out[uid] = ent
             continue
-        one = fetch_credits(uid, force=True, ttl=0)
-        out[uid] = one
+        todo.append(uid)
+    if not todo:
+        return out
+
+    def _one_credit(u):
+        try:
+            return u, fetch_credits(u, force=True, ttl=0, save=False)
+        except Exception as e:
+            return u, {"uid": u, "from": "fail",
+                       "err": "%s: %s" % (type(e).__name__, str(e)[:80])}
+
+    n = int(concurrency or cfg().get("credit_concurrency") or 4)
+    n = max(1, min(n, len(todo)))
+    if n <= 1:
+        res = [_one_credit(u) for u in todo]
+    else:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=n) as ex:
+                res = list(ex.map(_one_credit, todo))
+        except Exception:
+            res = [_one_credit(u) for u in todo]
+
+    dirty = False
+    for u, one in res:
+        out[u] = one
         if one.get("credits") is not None:
+            store[u] = dict(one)
             dirty = True
     if dirty:
         try:
-            save_credit_live(load_credit_live())
+            save_credit_live(store)
         except Exception:
             pass
     return out

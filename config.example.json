@@ -13,6 +13,8 @@
   "wd_dir": "",
   "default_model": "kimi-k3.1-pro",
   "checkin_concurrency": 3,
+  "credit_concurrency": 4,
+  "_comment_credit_pool": "0.8.13 余额批量取数的并发数，缺省 4；9 个号串行约 5.1s，4 并发约 1.8s，6 并发约 1.2s；设为 1 退回串行",
   "_comment_transport": "auto=直连优先失败回落渲染进程 / direct=只直连 / cdp=只走渲染进程(旧行为)",
   "transport": "auto",
   "max_concurrency": 4,

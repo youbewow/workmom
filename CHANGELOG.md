@@ -1,5 +1,35 @@
 ﻿# 更新记录
 
+## 0.8.13 — 2026-12-06
+0.8.12 把刷新链路拆开计时后，日志证明自动刷新 5.4s 里几乎全是余额取数：`load_credits` 约 3.43s，而它调的 `fetch_credits_many` 是 `for uid in uids` 串行打 9 个号接口。单号实测 0.49s，9 号串行 5.3s，纯粹在排队等网络。本轮只动这一处调度层。
+
+**一、`fetch_credits_many` 并发取余额（workmom_core.py）**
+- 过期项收集成 `todo` 列表，用 `ThreadPoolExecutor` 并发打接口，并发数取 `cfg().get("credit_concurrency")`，缺省 4；`concurrency` 参数可显式覆盖，传 1 退回串行。
+- 单号异常不再中断整批：子任务内 try 住，返回 `{"from": "fail", "err": "..."}` 结构化结果，与其他号一起汇总。
+- 线程池本身出异常时自动退回串行，不会因为并发库问题导致整块余额取不到。
+
+**二、并发写盘互斥（workmom_core.py）**
+- `fetch_credits(uid, force, ttl, save=True)` 新增 `save` 开关：成功分支里的 `save_credit_live(store)` 改为受 `save` 控制。
+- 并发子任务统一 `save=False`，由 `fetch_credits_many` 主线程汇总后写一次 `credit-live.json`，避免 9 个线程同时读改写同一文件互相覆盖。
+- 其余顺序调用方行为不变，默认仍落盘。
+
+**三、实测（9 个号，force=True）**
+
+| 模式 | 耗时 | 成功 | 余额一致性 |
+| --- | --- | --- | --- |
+| 串行 concurrency=1 | 5.137s | 9/9 | 基准 |
+| 并发 concurrency=4（默认） | 1.790s | 9/9 | 与串行完全一致 |
+| 并发 concurrency=6 | 1.192s | 9/9 | 与串行完全一致 |
+
+- 缓存命中路径（`force=False` 且在 TTL 内）仍是 0.0000s，未受影响。
+- 自动刷新余额段预期从 3.43s 降到 1.2~1.8s。
+
+**四、配置**
+- `config.example.json` 新增 `credit_concurrency`（默认 4）及说明；`config.json` 未改动，缺键走代码默认值。
+
+**待办（本轮不动）**
+- `CREDIT_LIVE_TTL = 60` 与面板自动刷新间隔 120s 仍错配，导致每次自动刷新都会全量打 9 个号。要彻底消掉这段耗时需在 `dashboard.load_credits` 侧显式传更长 ttl，涉及余额新鲜度口径，确认后单独改。
+
 ## 0.8.12 — 2026-12-06
 **面板刷新拆解与自动刷新减负：自动走 light 取数，日志拆出 build/落盘/推送三段耗时**
 
