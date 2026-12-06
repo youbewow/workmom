@@ -1,0 +1,938 @@
+/* workmom HTML 面板 0.8.0 批1
+   前端只做渲染与交互，所有数据来自 Python 进程内 api.get_snapshot()，
+   不调 HTTP、不读文件、不碰 WorkBuddy。 */
+"use strict";
+
+var API = null;              // window.pywebview.api
+var SNAP = null;             // 最近一次快照
+var BUSY = false;            // 刷新/切号互斥
+var SNAP_AT = 0;             // 上次拿到数据的时间戳
+var beatTimer = null;
+var stateTimer = null;
+
+/* ---------------------------------------------------------------- 工具 */
+function $(id) { return document.getElementById(id); }
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function setStatus(text, kind) {
+  var el = $("status-main");
+  el.textContent = text || "";
+  el.className = "status" + (kind ? " " + kind : "");
+}
+function toast(text, kind, ms) {
+  var w = $("toast-wrap");
+  var d = document.createElement("div");
+  d.className = "toast" + (kind ? " " + kind : "");
+  d.textContent = text;
+  w.appendChild(d);
+  setTimeout(function () {
+    d.style.opacity = "0";
+    d.style.transition = "opacity .25s";
+    setTimeout(function () { if (d.parentNode) w.removeChild(d); }, 260);
+  }, ms || 5200);
+}
+function pushLog(msg) {           // 前端异常转发给 Python 日志
+  try { if (API && API.log) API.log(String(msg)); } catch (e) {}
+}
+
+/* 全局错误兜底：任何 JS 报错都进 logs/panel_html.log，不再"报错不可见" */
+window.onerror = function (msg, src, line, col, err) {
+  pushLog("[js-error] " + msg + " @" + (src || "?") + ":" + line + ":" + col +
+          (err && err.stack ? "\n" + err.stack : ""));
+  setStatus("界面脚本报错：" + msg, "err");
+  return false;
+};
+window.addEventListener("unhandledrejection", function (ev) {
+  var r = ev.reason;
+  pushLog("[js-reject] " + (r && r.stack ? r.stack : String(r)));
+});
+
+/* ---------------------------------------------------------------- 启动 */
+function boot() {
+  API = window.pywebview.api;
+  bindUI();
+  setStatus("正在读取数据…", "warn");
+  reloadAll("首次加载");
+  startHeartbeat();
+}
+
+function whenReady(fn) {
+  if (window.pywebview && window.pywebview.api) { fn(); return; }
+  window.addEventListener("pywebviewready", fn, { once: true });
+  // 兜底：某些版本事件早于脚本执行
+  var n = 0;
+  var t = setInterval(function () {
+    n++;
+    if (window.pywebview && window.pywebview.api) { clearInterval(t); fn(); }
+    else if (n > 120) { clearInterval(t); setStatus("pywebview 桥没起来，界面拿不到数据（看 logs/panel_html.log）", "err"); }
+  }, 250);
+}
+
+/* ---------------------------------------------------------------- 心跳 */
+function startHeartbeat() {
+  beatTimer = setInterval(function () {
+    try { if (API && API.heartbeat) API.heartbeat(); } catch (e) {}
+  }, 2000);
+}
+
+/* ---------------------------------------------------------------- 取数 */
+function setBusyUI(on) {
+  var btn = $("btn-refresh");
+  if (!btn) return;
+  btn.disabled = !!on;
+  btn.textContent = on ? "刷新中…" : "立即刷新";
+}
+
+/* 后台刷新完成：Python 用 evaluate_js 调这里，把新快照推过来。
+   这样窗口不用等 10 秒联网，先显示上次快照，好了自动换新的。 */
+window.__push = function (payload) {
+  try {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.type === "snapshot" && payload.snapshot) {
+      var s = payload.snapshot;
+      render(s);
+      SNAP_AT = Date.now();
+      BUSY = false;
+      setBusyUI(false);
+      setStatus("✔ 已刷新 " + (s.fetched_at || "") + " · 账号 " +
+                ((s.rows || []).length) + " 个 · 模型 " +
+                ((s.models || []).length) + " 个", "ok");
+    } else if (payload.type === "action") {
+      // 批2：后台动作的结果回来了
+      ACT = false;
+      setActionUI(false);
+      var ok = !!payload.ok;
+      if (payload.msg) {
+        setStatus((ok ? "✔ " : "✘ ") + payload.msg, ok ? "ok" : "err");
+        toast(payload.msg, ok ? "ok" : "err", ok ? 7000 : 11000);
+      }
+      if (payload.payload) showTablePayload(payload.payload);
+      if (payload.reload) setTimeout(function () { reloadAll("动作后同步"); }, 500);
+    } else if (payload.type === "error") {
+      BUSY = false;
+      ACT = false;
+      setBusyUI(false);
+      setActionUI(false);
+      setStatus("刷新失败：" + payload.error + "（看 logs/panel_html.log）", "err");
+      toast("刷新失败：" + payload.error, "err", 9000);
+    }
+  } catch (e) {
+    pushLog("[push] 渲染推送失败 " + (e && e.stack ? e.stack : e));
+  }
+};
+
+function reloadAll(reason) {
+  if (BUSY) { toast("上一次还在拉，等它推过来", "warn"); return; }
+  BUSY = true;
+  setBusyUI(true);
+  SNAP_AT = Date.now();
+  var why = reason || "手动";
+  setStatus("正在拉最新数据…（" + why + "）· 约 10 秒，先把上次的显示出来", "warn");
+  API.refresh().then(function (res) {
+    if (res && res.snapshot) {
+      render(res.snapshot);
+      setStatus("正在拉最新数据…（" + why + "）· 当前显示 " +
+                (res.snapshot.fetched_at || "上次缓存") +
+                "，约 10 秒后自动换成最新的", "warn");
+    } else {
+      setStatus("首次启动，没有缓存，正在联网拉取（约 10 秒）…", "warn");
+    }
+    if (res && res.started === false) {
+      toast("后台已经有一轮在拉了，等它推过来就行", "warn");
+    }
+  }).catch(function (e) {
+    pushLog("[refresh] " + (e && e.stack ? e.stack : e));
+    BUSY = false;
+    setBusyUI(false);
+    setStatus("刷新异常：" + e + "（看 logs/panel_html.log）", "err");
+  });
+  // 兜底：25 秒还没收到推送（后台线程挂了或推送失败），解锁让人能再点
+  setTimeout(function () {
+    if (BUSY) {
+      BUSY = false;
+      setBusyUI(false);
+      setStatus("等太久了，没收到新数据。点「立即刷新」重试，或看 logs/panel_html.log", "err");
+      toast("后台刷新超时（25s 没收到推送）", "err", 9000);
+    }
+  }, 25000);
+}
+
+/* ---------------------------------------------------------------- 渲染 */
+function render(s) {
+  SNAP = s;
+  // 顶部版本号：跟后端 VERSION 走，别再在 index.html 里写死（以前一直写死 0.8.1，看着像没升级）
+  var verEl = $("app-ver");
+  if (verEl && s.ver) verEl.textContent = s.ver;
+  // 顶部
+  var nowEl = $("now-acct");
+  if (s.cur_name) {
+    nowEl.textContent = "在用账号：" + s.cur_name + (s.cur_quota_txt ? "，" + s.cur_quota_txt : "");
+    nowEl.className = "now" + (s.cur_dead ? " warn" : "");
+  } else {
+    nowEl.textContent = "没读到登录态";
+    nowEl.className = "now idle";
+  }
+  $("now-model").textContent = "当前模型：" + (s.cur_model || "—");
+
+  // 统计
+  var st = s.stats || {};
+  setStat("s-exp1", st.exp1, st.exp1 && st.exp1 !== "0.00" ? "r" : "m");
+  setStat("s-exp7", st.exp7, st.exp7 && st.exp7 !== "0.00" ? "y" : "m");
+  setStat("s-total", st.total, "");
+  setStat("s-ok", st.ok, "g");
+  setStat("s-limited", st.limited, st.limited && st.limited !== "0 个" ? "r" : "m");
+  setStat("s-exhausted", st.exhausted, st.exhausted && st.exhausted !== "0 个" ? "r" : "m");
+  setStat("s-quota", st.quota, st.quota_kind || "");
+  setStat("s-claim", st.claim, "");
+  setStat("s-usage", st.usage, "");
+  setStat("s-req", st.req, "");
+  setStat("s-relay", st.relay, s.port_ok ? "g" : "r");
+
+  // 账号表
+  var body = $("acct-body");
+  var html = [];
+  (s.rows || []).forEach(function (r) { html.push(rowHtml(r)); });
+  body.innerHTML = html.join("");
+  $("acct-empty").hidden = !!(s.rows && s.rows.length);
+
+  // 模型表
+  var mb = $("model-body");
+  mb.innerHTML = (s.models || []).map(modelRowHtml).join("");
+
+  $("foot-info").textContent = s.foot || "";
+  if (s.stale_note) toast(s.stale_note, "warn", 8000);
+}
+
+function setStat(id, val, kind) {
+  var el = $(id);
+  el.textContent = (val == null || val === "") ? "—" : val;
+  el.className = kind || "";
+}
+
+function cls(txt, okCls, warnCls, badCls) {
+  var t = String(txt || "");
+  if (t === "可用") return okCls;
+  if (t === "限流中" || t === "额度耗尽") return badCls;
+  if (t === "待复测") return warnCls;
+  return "c-muted";
+}
+
+function cntCls(txt) {
+  var m = /^(\d+)\s*\/\s*(\d+)$/.exec(String(txt || "").trim());
+  if (!m) return "c-muted";
+  var a = +m[1], b = +m[2];
+  if (a === 0) return "c-red";
+  if (a < b) return "c-yellow";
+  return "c-green";
+}
+
+/* 积分到期条：架构照抄 WorkDaddy（flex 分段 + 金额比例宽度 + 天数控制透明度） */
+function creditCellHtml(r) {
+  var segs = r.segs || [];
+  var label = r.cr_exp_txt || "—";
+  var lcls = r.cr_exp_tag ? "credit-label " + r.cr_exp_tag : "credit-label";
+
+  if (!segs.length) {
+    if (r.unlimited) {
+      return '<div class="credit-cell" data-tip="' + esc(r.cr_tip || "") + '">' +
+             '<div class="credit-bar"><span class="credit-seg unlim" ' +
+             'style="--credit-alpha:1;flex:1 1 0" data-tip="' + esc(r.cr_tip || "") + '"></span></div>' +
+             '<span class="' + lcls + ' unlim">' + esc(label) + '</span></div>';
+    }
+    return '<div class="credit-cell" data-tip="' + esc(r.cr_tip || "") + '">' +
+           '<div class="credit-bar"></div>' +
+           '<span class="' + lcls + '">' + esc(label) + '</span></div>';
+  }
+
+  var bars = segs.map(function (g) {
+    var st = "--credit-alpha:" + g.alpha + ";flex:" + g.w + " 1 0;";
+    // 0.8.8：tier 决定色相（红 / 黄 / 青 / 绿四色体系，同色相内靠 alpha 拉深浅）
+    var tcls = g.tier ? " t-" + g.tier : "";
+    return '<span class="credit-seg' + tcls + '" style="' + st + '" data-tip="' +
+           esc(g.tip || "") + '"></span>';
+  }).join("");
+
+  return '<div class="credit-cell" data-tip="' + esc(r.cr_tip || "") + '">' +
+         '<div class="credit-bar">' + bars + '</div>' +
+         '<span class="' + lcls + '">' + esc(label) + '</span></div>';
+}
+
+function rowHtml(r) {
+  var trCls = [];
+  if (r.cur) trCls.push("cur");
+  if (r.limited) trCls.push("limited");
+  var nameMark = "";
+  if (r.cur) nameMark = '<span class="mark">▶</span>';
+  if (r.stale) nameMark += '<span class="warn">⚠</span>';
+
+  var stCls = cls(r.st_txt, "c-green", "c-yellow", "c-red");
+  var ckCls = /已签|已领|^✔/.test(r.ck_txt || "") ? "c-green" : (/未|^—$|^-$/.test(r.ck_txt || "") ? "c-muted" : "c-cyan");
+
+  return '<tr class="' + trCls.join(" ") + '" data-uid="' + esc(r.uid) + '" data-name="' + esc(r.name) + '">' +
+    '<td class="name" title="' + esc(r.name) + '">' + nameMark + esc(r.name) + '</td>' +
+    '<td class="num" title="' + esc(r.credits_tip || r.credits_txt) + '">' + esc(r.credits_txt) + '</td>' +
+    '<td data-credit="1">' + creditCellHtml(r) + '</td>' +
+    '<td class="num">' + esc(r.total_txt) + '</td>' +
+    '<td class="num">' + esc(r.cnt_txt) + '</td>' +
+    '<td>' + esc(r.model_cnt_txt) + '</td>' +
+    '<td class="num">' + esc(r.share) + '</td>' +
+    '<td class="' + stCls + '">' + esc(r.st_txt) + '</td>' +
+    '<td class="' + (r.q_warn ? "c-red" : "") + '">' + esc(r.q_txt) + '</td>' +
+    '<td>' + esc(r.clear_txt) + '</td>' +
+    '<td class="' + ckCls + '">' + esc(r.ck_txt) + '</td>' +
+    '<td>' + esc(r.buddy_txt) + '</td>' +
+    '<td>' + esc(r.exp_txt) + '</td>' +
+    '<td>' + esc(r.checked_txt) + '</td>' +
+  '</tr>';
+}
+
+function modelRowHtml(m) {
+  var trCls = m.cur ? "cur" : "";
+  var mark = m.cur ? "▶" : "";
+  var nameCls = m.dead ? "c-red" : "c-blue";
+  return '<tr class="' + trCls + '" data-model="' + esc(m.model) + '">' +
+    '<td class="c-green">' + esc(mark) + '</td>' +
+    '<td class="' + nameCls + '">' + esc(m.label) + '</td>' +
+    '<td class="num ' + cntCls(m.cnt_ratio) + '">' + esc(m.cnt_ratio) + '</td>' +
+    '<td title="' + esc(m.who) + '">' + esc(m.who) + '</td>' +
+    '<td class="num">' + esc(m.credit) + '</td>' +
+    '<td class="num">' + esc(m.count) + '</td>' +
+  '</tr>';
+}
+
+/* ---------------------------------------------------------------- 交互 */
+function bindUI() {
+  $("btn-refresh").addEventListener("click", function () { reloadAll("手动"); });
+  // 常用动作：领积分摆在顶栏，点一下直接跑，不再弹确认（误点也有幂等保护，已领过会自动跳过）
+  var bc = $("btn-claim");
+  if (bc) bc.addEventListener("click", function () { runAction("claim"); });
+  $("btn-dist").addEventListener("click", showDist);
+  bindMenu();
+  // 0.8.6：btn-old 入口已下线（新旧面板不并存）。旧面板 dashboard.py 仍保留，
+  // 需要回退时直接跑 D:\workmom\run_panel.vbs，它自带单实例锁。
+  $("modal-close").addEventListener("click", closeModal);
+  $("modal-mask").addEventListener("click", function (ev) {
+    if (ev.target === $("modal-mask")) closeModal();
+  });
+
+  // 双击账号 → 切号（与旧面板同一个语义：直接切，不再弹窗二次确认）
+  $("acct-body").addEventListener("dblclick", function (ev) {
+    var tr = ev.target.closest("tr[data-uid]");
+    if (!tr) return;
+    doSwitch(tr.dataset.uid, tr.dataset.name);
+  });
+
+  // 悬浮提示
+  var tip = $("tip");
+  var showTip = function (text, ev) {
+    if (!text) return;
+    tip.textContent = text;
+    tip.hidden = false;
+    moveTip(ev);
+  };
+  $("acct-body").addEventListener("mouseover", function (ev) {
+    var t = ev.target.closest("[data-tip]");
+    if (!t) return;
+    var txt = t.getAttribute("data-tip");
+    if (txt) showTip(txt, ev);
+  });
+  $("acct-body").addEventListener("mouseout", function (ev) {
+    var t = ev.target.closest("[data-tip]");
+    if (!t) return;
+    tip.hidden = true;
+  });
+  $("acct-body").addEventListener("mousemove", function (ev) {
+    if (!tip.hidden) moveTip(ev);
+  });
+}
+
+function moveTip(ev) {
+  var tip = $("tip");
+  var pad = 14;
+  var w = tip.offsetWidth, h = tip.offsetHeight;
+  var x = ev.clientX + pad, y = ev.clientY + pad;
+  if (x + w > window.innerWidth - 8) x = ev.clientX - w - pad;
+  if (y + h > window.innerHeight - 8) y = Math.max(8, ev.clientY - h - pad);
+  if (x < 8) x = 8;
+  if (y < 8) y = 8;
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
+}
+
+/* 切号：后端线程跑 WM.seamless_switch，前端轮询进度 */
+function doSwitch(uid, name) {
+  if (BUSY) { toast("正在跑别的动作，等它出结果再切", "warn"); return; }
+  if (SNAP && SNAP.cur_uid === uid) {
+    setStatus("现在用的就是 " + name + "，已经在这个号上了。", "ok");
+    return;
+  }
+  BUSY = true;
+  setStatus("正在切到 " + name + "…", "warn");
+  API.switch_account(uid).then(function (res) {
+    if (!res || !res.started) {
+      BUSY = false;
+      setStatus("切号没启动：" + ((res && res.error) || "未知原因"), "err");
+      return;
+    }
+    pollState(name);
+  }).catch(function (e) {
+    BUSY = false;
+    pushLog("[switch] " + (e && e.stack ? e.stack : e));
+    setStatus("切号异常：" + e, "err");
+  });
+}
+
+function pollState(name) {
+  if (stateTimer) clearInterval(stateTimer);
+  stateTimer = setInterval(function () {
+    API.get_state().then(function (s) {
+      if (!s) return;
+      if (s.msg) setStatus(s.msg, s.kind || "");
+      if (!s.busy) {
+        clearInterval(stateTimer);
+        stateTimer = null;
+        BUSY = false;
+        if (s.msg) toast(s.msg, s.kind === "err" ? "err" : "ok", 7000);
+        if (s.need_reload) reloadAll("切号后");
+      }
+    }).catch(function (e) { pushLog("[poll] " + e); });
+  }, 600);
+}
+
+/* ---------------------------------------------------------------- 弹窗 */
+function openModal(title, html) {
+  $("modal-title").textContent = title;
+  $("modal-body").innerHTML = html;
+  var m = $("modal-mask");
+  m.hidden = false;
+  m.removeAttribute("hidden");
+  m.style.display = "flex";        // 双保险：不依赖 hidden 属性优先级
+  m.style.pointerEvents = "auto";
+  try { $("modal-close").focus(); } catch (e) {}
+}
+function closeModal() {
+  var m = $("modal-mask");
+  m.hidden = true;
+  m.setAttribute("hidden", "hidden");
+  m.style.display = "none";        // 关键：强制隐藏，彻底不拦操作
+  m.style.pointerEvents = "none";
+  try { $("modal-body").innerHTML = ""; } catch (e) {}
+}
+// 兜底：任何残留遮罩都能用 Esc 关掉
+function forceCloseAll() {
+  closeModal();
+  var t = $("toast");
+  if (t) { t.classList.remove("on"); t.style.display = "none"; }
+}
+
+function showDist() {
+  if (!SNAP) return;
+  var d = SNAP.dist || {};
+  var html = [];
+  html.push("<h4>按到期远近（金额与占比）</h4>");
+  (d.buckets || []).forEach(function (b) {
+    html.push('<div class="dist-row"><span class="dv ' + esc(b.cls || "") + '">' + esc(b.label) + '</span>' +
+              '<span class="dd">' + esc(b.hint || "") + '</span>' +
+              '<span class="dm">' + esc(b.amount) + ' 　' + esc(b.pct) + '</span></div>');
+  });
+  if (d.top && d.top.length) {
+    html.push("<h4>最快到期的号（前 8 个）</h4>");
+    d.top.forEach(function (t) {
+      html.push('<div class="dist-row"><span class="dv">' + esc(t.name) + '</span>' +
+                '<span class="dd">' + esc(t.when) + '</span>' +
+                '<span class="dm">' + esc(t.amount) + '</span></div>');
+    });
+  }
+  html.push("<h4>口径</h4>");
+  html.push('<div class="kv"><b>颜色</b><span>0.8.8：沿用面板原有四色——1 天内红、7 天内黄、30 天内青、更久绿；同一色系里越接近到期颜色越深（3 天≈黄 95%、13 天≈青 78%，不会再糊成一片）</span></div>');
+  html.push('<div class="kv"><b>段宽</b><span>按每段金额占该号总积分比例，最小 0.8%</span></div>');
+  html.push('<div class="kv"><b>排序</b><span>段按到期时间升序，无到期时间的排最后</span></div>');
+  html.push('<div class="kv"><b>数据时间</b><span>' + esc(d.asof || SNAP.asof || "—") + '</span></div>');
+  openModal("积分到期分布", html.join(""));
+}
+
+function modelCheck() {
+  if (BUSY) { toast("正在跑别的动作，等一下", "warn"); return; }
+  BUSY = true;
+  setStatus("正在逐个探活模型（每个一次 1 token 请求，十几秒）…", "warn");
+  toast("模型体检开始了，跑完会报结果", "warn", 4000);
+  API.model_check().then(function (res) {
+    BUSY = false;
+    if (res && res.ok) {
+      setStatus(res.msg || "模型体检完成", "ok");
+      toast(res.msg || "模型体检完成", "ok", 8000);
+      reloadAll("模型体检后");
+    } else {
+      setStatus("模型体检失败：" + ((res && res.error) || ""), "err");
+      toast("模型体检失败：" + ((res && res.error) || ""), "err", 9000);
+    }
+  }).catch(function (e) {
+    BUSY = false;
+    pushLog("[model_check] " + (e && e.stack ? e.stack : e));
+    setStatus("模型体检异常：" + e, "err");
+  });
+}
+
+/* ---------------------------------------------------------------- 键盘 */
+document.addEventListener("keydown", function (ev) {
+  if (ev.key === "F5" || (ev.ctrlKey && ev.key === "r")) { ev.preventDefault(); reloadAll("快捷键"); }
+  if (ev.key === "Escape") forceCloseAll();
+});
+
+// 启动即清场：保证任何情况下都不会有遮罩挡住操作
+try { forceCloseAll(); } catch (e) {}
+setTimeout(function () { try { forceCloseAll(); } catch (e) {} }, 30);
+setTimeout(function () { try { forceCloseAll(); } catch (e) {} }, 400);
+
+/* ======================================================================
+   批2：更多菜单 / 逐号动作 / 表格弹窗 / 省钱设置 / 自动刷新 / 置顶
+   设计要点：
+   - 耗时动作全部走 Python 后台线程（Api._act），前端只接推送，不做 await 长挂
+   - 只读报表走同步 API（_sync），点了立刻出表格
+   - 保存配置直接写 config.json，guard 下一轮自己读，不需要重启
+   ====================================================================== */
+var ACT = false;              // 后台动作正在跑
+var ACT_LABEL = "";
+var FLAGS = { auto_refresh: true, auto_refresh_secs: 120, auto_claim: false, on_top: false };
+var autoTimer = null;
+var autoLeft = 0;
+
+/* 耗时动作：调起来就返回，结果靠 __push 的 action 推回来 */
+var ACTIONS = {
+  claim:          { label: "领今日积分",     fn: function () { return API.claim_all(); } },
+  growth:         { label: "成长中心",       fn: function () { return API.growth(); } },
+  cat_depart:     { label: "派喵喵",         fn: function () { return API.cat("depart"); } },
+  cat_claim:      { label: "领喵喵奖励",     fn: function () { return API.cat("claim"); } },
+  keepchat:       { label: "逐号保活",       fn: function () { return API.keepchat(); } },
+  refresh_models: { label: "刷新模型目录",   fn: function () { return API.refresh_models(); } },
+  model_check:    { label: "模型体检",       fn: function () { return API.model_check(); } },
+  sweep:          { label: "额度巡检",       fn: function () { return API.sweep(false); } },
+  sweep_hard:     { label: "额度巡检（硬探）", fn: function () { return API.sweep(true); } },
+  restart_wb:     { label: "重启 WorkBuddy", fn: function () { return API.restart_wb(); } },
+  oauth:          { label: "无感登录新号",   fn: function () { return API.oauth(); } },
+  // 积分汇总要现扫账号库+拉积分（十几秒），必须走后台线程，否则同步调用会卡住整个界面
+  credit_summary: { label: "积分汇总",       fn: function () { return API.credit_summary(); } }
+};
+
+/* 只读报表：同步返回，直接开弹窗 */
+var SYNCS = {
+  models:         { label: "模型清单",     fn: function () { return API.models_list(); } },
+  credit_daily:   { label: "每日积分消耗", fn: function () { return API.credit_daily(7); } },
+  token_stats:    { label: "Token 用量",   fn: function () { return API.token_stats(30); } },
+  log:            { label: "面板日志",     fn: function () { return API.tail_log(400); } }
+};
+
+/* ------------------------------------------------ 菜单 */
+// 注意：这个菜单初始只靠 CSS .menu{display:none} 藏着，没有 hidden 属性，
+// 所以判断开合必须看真实可见性，不能看 menu.hidden —— 否则第一次点会走到“关闭”分支，点了没反应。
+function isMenuOpen() {
+  var m = $("more-menu");
+  if (!m) return false;
+  return m.style.display === "block" && !m.hasAttribute("hidden");
+}
+function openMenu() {
+  var m = $("more-menu");
+  if (!m) return;
+  m.hidden = false;
+  m.removeAttribute("hidden");
+  m.style.display = "block";
+}
+function bindMenu() {
+  var more = $("btn-more"), menu = $("more-menu");
+  if (window.__menuBound) return;   // 幂等：重复 bindMenu 会绑两份监听，一点就开又立刻被关
+  window.__menuBound = true;
+  closeMenu();                      // 先把 hidden 属性补齐，状态从一开始就是确定的
+  more.addEventListener("click", function (ev) {
+    ev.stopPropagation();
+    if (isMenuOpen()) closeMenu(); else openMenu();
+  });
+  menu.addEventListener("click", function (ev) {
+    var b = ev.target.closest(".mi");
+    if (!b || b.disabled) return;
+    closeMenu();
+    var k = b.dataset.act;
+    if (k === "dist") { showDist(); return; }
+    if (k === "settings") { showSettings(); return; }
+    if (SYNCS[k]) { runSync(k); return; }
+    if (ACTIONS[k]) { askConfirm(k); return; }
+  });
+  document.addEventListener("click", function (ev) {
+    if (isMenuOpen() && !ev.target.closest(".menu-wrap")) closeMenu();
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") closeMenu();
+  });
+
+  $("btn-top").addEventListener("click", function () {
+    var want = !FLAGS.on_top;
+    API.set_top(want).then(function (res) {
+      if (res && res.ok) {
+        FLAGS.on_top = !!res.on_top;
+        syncTopBtn();
+        toast(res.msg || (FLAGS.on_top ? "已置顶" : "已取消置顶"), "ok", 2600);
+        persistFlag("on_top", FLAGS.on_top);
+      } else {
+        toast("置顶失败：" + ((res && res.error) || "不支持"), "err", 7000);
+      }
+    }).catch(function (e) { toast("置顶异常：" + e, "err", 7000); });
+  });
+
+  // 菜单里点任意项 → 顺手关掉悬浮提示，避免它压在菜单上
+  var tip = $("tip");
+  if (tip) tip.hidden = true;
+}
+
+function closeMenu() {
+  var m = $("more-menu");
+  if (!m) return;
+  m.hidden = true;
+  m.setAttribute("hidden", "hidden");
+  m.style.display = "none";
+}
+
+function syncTopBtn() {
+  var b = $("btn-top");
+  if (!b) return;
+  b.textContent = FLAGS.on_top ? "已置顶" : "置顶";
+  b.classList.toggle("on", !!FLAGS.on_top);
+}
+
+function setActionUI(on) {
+  var items = document.querySelectorAll("#more-menu .mi");
+  for (var i = 0; i < items.length; i++) items[i].disabled = !!on;
+  var m = $("btn-more");
+  if (m) { m.textContent = on ? "跑着…" : "更多 ▾"; m.classList.toggle("busy", !!on); }
+  var d = $("btn-dist");
+  if (d) d.disabled = !!on;
+  // 顶部常驻「领积分」：跑起来时同样锁住并换文案，避免连点重复请求
+  var c = $("btn-claim");
+  if (c) { c.disabled = !!on; c.textContent = on ? "领取中…" : "领积分"; c.classList.toggle("busy", !!on); }
+}
+
+/* ------------------------------------------------ 动作 */
+// 会真的发请求/动 WorkBuddy 的动作，先问一句再跑；只读动作（积分汇总）直接跑
+// claim 例外：老马天天点、已经提到顶部独立按钮，再问一遍纯属挡路，直接跑
+var NEED_CONFIRM = {
+  growth:         "会对每个号跑一遍成长中心（抽奖/接任务/开盲盒），耗额度，几十秒起步。",
+  cat_depart:     "会给每个号派喵喵出门旅行，之后要等它到站才能领奖。",
+  cat_claim:      "会给每个号领喵喵到站的奖励，没到站的号会跳过。",
+  keepchat:       "会给每个号真发一条保活消息，耗额度，慢的话几分钟。",
+  restart_wb:     "会重启 WorkBuddy 本体，重启期间面板取不到数，20~90 秒。",
+  sweep_hard:     "硬探额度会忽略失败节流，把每个模型都真打一遍，慢且费额度。"
+};
+
+function askConfirm(key) {
+  var a = ACTIONS[key];
+  if (!a) return;
+  var why = NEED_CONFIRM[key];
+  if (!why) { runAction(key); return; }      // 不需要确认的直接跑
+  var h = [];
+  h.push('<div class="modal-sum">' + a.label + "</div>");
+  h.push('<div class="modal-note">' + why + "</div>");
+  h.push('<div class="confirm-row">');
+  h.push('<button class="btn primary" id="cf-yes">确认执行</button>');
+  h.push('<button class="btn" id="cf-no">算了</button>');
+  h.push("</div>");
+  openModal("确认：" + a.label, h.join(""));
+  var y = $("cf-yes"), n = $("cf-no");
+  if (y) y.addEventListener("click", function () { closeModal(); runAction(key); });
+  if (n) n.addEventListener("click", closeModal);
+}
+
+function runAction(key) {
+  var a = ACTIONS[key];
+  if (!a) return;
+  if (ACT || BUSY) { toast("正在跑" + (ACT_LABEL || "刷新") + "，等它出结果", "warn"); return; }
+  ACT = true; ACT_LABEL = a.label;
+  setActionUI(true);
+  setStatus(a.label + " 开跑…（后台线程，界面不卡）", "warn");
+  a.fn().then(function (res) {
+    if (!res || (!res.ok && !res.started)) {
+      ACT = false; ACT_LABEL = ""; setActionUI(false);
+      var m = (res && (res.error || res.msg)) || "没启动";
+      setStatus(a.label + " 没跑起来：" + m, "err");
+      toast(a.label + " 没跑起来：" + m, "err", 10000);
+      return;
+    }
+    if (res.msg) setStatus(a.label + "：" + res.msg, "warn");
+  }).catch(function (e) {
+    ACT = false; ACT_LABEL = ""; setActionUI(false);
+    pushLog("[act:" + key + "] " + (e && e.stack ? e.stack : e));
+    setStatus(a.label + " 异常：" + e, "err");
+  });
+}
+
+function runSync(key) {
+  var a = SYNCS[key];
+  if (!a) return;
+  setStatus("正在取「" + a.label + "」…", "warn");
+  a.fn().then(function (res) {
+    if (!res || res.ok === false) {
+      var m = (res && (res.error || res.msg)) || "取不到数据";
+      setStatus(a.label + " 失败：" + m, "err");
+      toast(a.label + " 失败：" + m, "err", 9000);
+      return;
+    }
+    if (!res.payload) { toast(a.label + " 没数据（可能官方账单还没出）", "warn", 7000); return; }
+    showTablePayload(res.payload);
+    setStatus("✔ " + a.label + " 已打开", "ok");
+  }).catch(function (e) {
+    pushLog("[sync:" + key + "] " + (e && e.stack ? e.stack : e));
+    toast(a.label + " 异常：" + e, "err", 9000);
+  });
+}
+
+/* ------------------------------------------------ 通用表格弹窗 */
+function cellText(v) { return (v === null || v === undefined) ? "" : String(v); }
+
+// 后端 _col() 给的是 {k,label,w,align}，也兼容纯字符串列名
+function normCols(cols) {
+  return (cols || []).map(function (c, i) {
+    if (typeof c === "string") return { k: c, label: c, w: 120, align: "center" };
+    return {
+      k: c.k || c.key || ("c" + i),
+      label: c.label || c.title || c.k || ("列" + (i + 1)),
+      w: c.w || 120,
+      align: c.align || "center"
+    };
+  });
+}
+
+// 行可能是 dict（键=col.k）也可能是数组，统一摊成数组
+function normRow(r, defs) {
+  if (Array.isArray(r)) return r;
+  if (r && typeof r === "object") {
+    return defs.map(function (d) {
+      var v = r[d.k];
+      if (v === undefined) v = r[d.label];
+      return v;
+    });
+  }
+  return [r];
+}
+
+function cellClass(text, idx) {
+  if (idx === 0) return "c-name";
+  if (/^(可用|已领|成功|是|ok|完成)$/.test(text)) return "c-green";
+  if (/^(不可用|失败|已下线|否|error|不可)$/.test(text)) return "c-red";
+  if (/^(未验|待复测|跳过|限流|未知)/.test(text)) return "c-yellow";
+  return "";
+}
+
+function showTablePayload(p) {
+  var html = [];
+  if (p.summary) html.push('<div class="modal-sum">' + esc(String(p.summary)) + '</div>');
+  if (p.note) html.push('<pre class="modal-note">' + esc(String(p.note)) + '</pre>');
+  var defs = normCols(p.cols);
+  var rows = p.rows || [];
+  if (!rows.length) {
+    html.push('<div class="modal-empty">没有数据（可能官方账单还没出，或者都领过了）</div>');
+  } else {
+    html.push('<div class="modal-scroll"><table class="grid mini"><thead><tr>');
+    defs.forEach(function (d) {
+      var al = d.align === "left" ? "left" : (d.align === "right" ? "right" : "center");
+      html.push('<th style="text-align:' + al + '">' + esc(String(d.label)) + '</th>');
+    });
+    html.push('</tr></thead><tbody>');
+    rows.forEach(function (r) {
+      var arr = normRow(r, defs);
+      html.push('<tr>');
+      arr.forEach(function (v, i) {
+        var t = cellText(v);
+        var d = defs[i] || {};
+        var al = d.align === "left" ? "left" : (d.align === "right" ? "right" : "center");
+        html.push('<td class="' + cellClass(t, i) + '" style="text-align:' + al + '">' + esc(t) + '</td>');
+      });
+      html.push('</tr>');
+    });
+    html.push('</tbody></table></div>');
+  }
+  if (p.raw) {
+    html.push('<details class="raw"><summary>原始返回</summary><pre>' + esc(String(p.raw)) + '</pre></details>');
+  }
+  openModal(p.title || "结果", html.join(""));
+}
+
+/* ------------------------------------------------ 省钱与自动设置 */
+function showSettings() {
+  API.get_config().then(function (c) {
+    if (!c || c.ok === false) { toast("读配置失败：" + ((c && c.error) || ""), "err", 9000); return; }
+    var kc = c.keepchat || {};
+    var h = [];
+    h.push('<h4>省钱模型（留空 = 走默认便宜链）</h4>');
+    h.push('<div class="set-row"><label>额度巡检用模型</label><input id="cfg-probe" class="inp" value="' + esc(kc ? (c.quota_probe_model || "") : "") + '" placeholder="如 deepseek-v4.1-flash"></div>');
+    h.push('<div class="set-row"><label>逐号保活用模型</label><input id="cfg-keepmodel" class="inp" value="' + esc(kc.model || "") + '" placeholder="留空 = 默认链"></div>');
+    h.push('<div class="set-row"><label>保活消息内容</label><input id="cfg-keeprompt" class="inp" value="' + esc(kc.prompt || "1+1=") + '"></div>');
+    h.push('<h4>自动动作</h4>');
+    h.push('<div class="set-row"><label>额度自动巡检（guard 后台跑）</label><input id="cfg-sweepauto" type="checkbox"' + (c.quota_sweep_auto ? " checked" : "") + '></div>');
+    h.push('<div class="set-row"><label>面板自动刷新</label><input id="cfg-autorf" type="checkbox"' + (FLAGS.auto_refresh ? " checked" : "") + '></div>');
+    h.push('<div class="set-row"><label>刷新间隔（秒，≥30）</label><input id="cfg-secs" class="inp narrow" type="number" min="30" max="3600" value="' + esc(String(FLAGS.auto_refresh_secs || 120)) + '"></div>');
+    h.push('<div class="set-row"><label>每天第一次开面板自动领积分</label><input id="cfg-autoclaim" type="checkbox"' + (FLAGS.auto_claim ? " checked" : "") + '></div>');
+    h.push('<div class="set-row"><label>窗口置顶</label><input id="cfg-ontop" type="checkbox"' + (FLAGS.on_top ? " checked" : "") + '></div>');
+    h.push('<div class="set-actions"><button id="cfg-save" class="btn primary">保存</button><span class="set-hint">写入 config.json / panel_flags.json，即时生效，不用重启</span></div>');
+    openModal("省钱与自动设置", h.join(""));
+    $("cfg-save").addEventListener("click", saveSettings);
+  }).catch(function (e) {
+    pushLog("[settings] " + (e && e.stack ? e.stack : e));
+    toast("读配置异常：" + e, "err", 9000);
+  });
+}
+
+function saveSettings() {
+  var p = ($("cfg-probe").value || "").trim();
+  var km = ($("cfg-keepmodel").value || "").trim();
+  var kp = ($("cfg-keeprompt").value || "").trim();
+  var secs = parseInt($("cfg-secs").value, 10);
+  if (!(secs >= 30)) secs = 120;
+  var sweepAuto = $("cfg-sweepauto").checked;
+  FLAGS.auto_refresh = $("cfg-autorf").checked;
+  FLAGS.auto_refresh_secs = secs;
+  FLAGS.auto_claim = $("cfg-autoclaim").checked;
+  var wantTop = $("cfg-ontop").checked;
+
+  var jobs = [];
+  jobs.push(API.set_config("quota_probe_model", p));
+  // keepchat 是子对象，走合并写入，别写顶层 keepchat_model 那种假键
+  jobs.push(API.set_config("keepchat", { model: km, prompt: kp }));
+  jobs.push(API.set_config("quota_sweep_auto", !!sweepAuto));
+  jobs.push(persistFlag("auto_refresh", FLAGS.auto_refresh));
+  jobs.push(persistFlag("auto_refresh_secs", secs));
+  jobs.push(persistFlag("auto_claim", FLAGS.auto_claim));
+
+  Promise.all(jobs).then(function (rs) {
+    var bad = rs.filter(function (r) { return r && r.ok === false; });
+    if (wantTop !== FLAGS.on_top) {
+      API.set_top(wantTop).then(function (r2) {
+        if (r2 && r2.ok) { FLAGS.on_top = !!r2.on_top; syncTopBtn(); persistFlag("on_top", FLAGS.on_top); }
+      });
+    }
+    startAuto();
+    closeModal();
+    if (bad.length) toast("有 " + bad.length + " 项没存进去：" + (bad[0].error || ""), "err", 10000);
+    else toast("设置已保存", "ok", 4000);
+    setStatus("✔ 设置已保存（省的钱从下一轮巡检/保活开始算）", "ok");
+  }).catch(function (e) {
+    toast("保存异常：" + e, "err", 9000);
+    pushLog("[settings-save] " + (e && e.stack ? e.stack : e));
+  });
+}
+
+function persistFlag(k, v) {
+  if (!API || !API.set_flag) return Promise.resolve({ ok: false, error: "no api" });
+  return API.set_flag(k, v);
+}
+
+/* ------------------------------------------------ 自动刷新 / 自动领积分 */
+function startAuto() {
+  stopAuto();
+  var info = $("auto-info");
+  if (!FLAGS.auto_refresh) { if (info) info.textContent = "自动刷新 关"; return; }
+  var span = Math.max(30, parseInt(FLAGS.auto_refresh_secs, 10) || 120);
+  autoLeft = span;
+  if (info) info.textContent = "自动刷新 " + autoLeft + "s";
+  autoTimer = setInterval(function () {
+    autoLeft -= 1;
+    if (autoLeft <= 0) {
+      autoLeft = span;
+      if (!BUSY && !ACT) reloadAll("自动");
+      else if (info) info.textContent = "自动刷新 等你手上跑完";
+    }
+    var t = $("auto-info");
+    if (t) t.textContent = "自动刷新 " + autoLeft + "s";
+  }, 1000);
+}
+
+function stopAuto() {
+  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+}
+
+function todayKey() {
+  var d = new Date();
+  var m = ("0" + (d.getMonth() + 1)).slice(-2);
+  var day = ("0" + d.getDate()).slice(-2);
+  return "wm_autoclaim_" + d.getFullYear() + m + day;
+}
+
+function maybeAutoClaim() {
+  if (!FLAGS.auto_claim) return;
+  if (ACT || BUSY) return;
+  try { if (localStorage.getItem(todayKey())) return; } catch (e) {}
+  pushLog("[auto] 今天还没自动领过积分，开跑");
+  try { localStorage.setItem(todayKey(), "1"); } catch (e) {}
+  runAction("claim");
+}
+
+// 启动读设置：桥刚起来时第一次 get_flags 可能一直挂着不 resolve（实测过），所以必须带超时+重试，
+// 否则 FLAGS 停在默认值上：按钮显示“置顶”但后端其实是 true，点了就变成取消置顶，人会被绕晕。
+function loadFlags(tries) {
+  tries = tries || 0;
+  var again = function (why) {
+    if (tries >= 5) { pushLog("[flags] 读设置失败，放弃重试：" + why); return; }
+    setTimeout(function () { loadFlags(tries + 1); }, 900);
+  };
+  if (!API || !API.get_flags) { again("api 未就绪"); return; }
+  var done = false;
+  var to = setTimeout(function () {
+    if (done) return;
+    done = true;
+    pushLog("[flags] 第 " + (tries + 1) + " 次读取超时（8s），重试");
+    again("超时");
+  }, 8000);
+  API.get_flags().then(function (f) {
+    if (done) return;
+    done = true;
+    clearTimeout(to);
+    if (!f || f.ok === false) { again("返回空"); return; }
+    FLAGS.auto_refresh = f.auto_refresh !== false;
+    FLAGS.auto_refresh_secs = parseInt(f.auto_refresh_secs, 10) || 120;
+    FLAGS.auto_claim = !!f.auto_claim;
+    FLAGS.on_top = !!f.on_top;
+    syncTopBtn();
+    pushLog("[flags] 读到了：" + JSON.stringify(f));
+    // 上次勾了置顶 → 这次启动要真的顶上去（按钮状态和后端 flag 必须一致，不能只改文案）
+    if (FLAGS.on_top) { try { API.set_top(true); } catch (e) {} }
+    startAuto();
+    setTimeout(maybeAutoClaim, 6000);   // 等首屏数据落地再领，别和刷新抢登录态
+  }).catch(function (e) {
+    if (done) return;
+    done = true;
+    clearTimeout(to);
+    pushLog("[flags] 读取异常：" + e);
+    again("异常");
+  });
+}
+
+// 心跳顺带报活：面板在前台时不应该被系统降频（配合 WebView2 抗遮挡参数）
+setInterval(function () {
+  if (!API || !API.get_state) return;
+  API.get_state().then(function (s) {
+    if (!s) return;
+    if (s.busy && !ACT && !BUSY) setStatus(s.msg || "后台在忙…", s.kind || "warn");
+  }).catch(function () {});
+}, 8000);
+
+/* 布局自检：把关键控件的屏幕坐标打一条日志，方便远程排查“点了没反应/按钮跑位” */
+function logLayout() {
+  try {
+    var ids = ["btn-refresh", "btn-claim", "btn-dist", "btn-more", "btn-top", "more-menu", "auto-info"];
+    var out = ids.map(function (id) {
+      var el = $(id);
+      if (!el) return id + "=缺";
+      var r = el.getBoundingClientRect();
+      return id + "=" + Math.round(r.left) + "," + Math.round(r.top) + "," +
+             Math.round(r.width) + "x" + Math.round(r.height);
+    }).join(" | ");
+    out += " | dpr=" + (window.devicePixelRatio || 1) +
+           " | inner=" + window.innerWidth + "x" + window.innerHeight;
+    pushLog("[layout] " + out);
+  } catch (e) {}
+}
+
+whenReady(function () {
+  boot();
+  setTimeout(loadFlags, 1200);
+  setTimeout(logLayout, 2600);
+});

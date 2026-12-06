@@ -60,6 +60,38 @@ if sys.stdout is None or sys.stderr is None:
     except Exception:
         pass
 
+# 0.8.7 日志轮转：relay.err.log 以前是纯追加无上限，实测已涨到 45MB（内容 99% 是
+# /health、/relay_state 的高频轮询）。这里加两道闸：探针请求不落盘 + 超 8MB 只留尾 4000 行。
+_LOG_ROTATE_SIZE = 8 * 1024 * 1024
+_LOG_ROTATE_KEEP = 4000
+_LOG_TICK = {"n": 0}
+
+
+def _maybe_rotate_stderr():
+    _LOG_TICK["n"] += 1
+    if _LOG_TICK["n"] % 200:
+        return
+    try:
+        f = sys.stderr
+        path = getattr(f, "name", None)
+        if not path or not os.path.isfile(path):
+            return
+        if os.path.getsize(path) < _LOG_ROTATE_SIZE:
+            return
+        with open(path, "r", encoding="utf-8", errors="replace") as r:
+            tail = r.readlines()[-_LOG_ROTATE_KEEP:]
+        with open(path, "w", encoding="utf-8") as w:
+            w.writelines(tail)
+        try:
+            f.flush()
+            f.close()
+        except Exception:
+            pass
+        sys.stderr = open(path, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        pass
+
+
 CDP_HOST = "127.0.0.1"
 CDP_PORT = 9226
 UPSTREAM_PATH = "/v2/chat/completions"
@@ -1647,7 +1679,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "workmom/1.1"
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("[relay] " + (fmt % args) + "\n")
+        msg = fmt % args
+        # 0.8.7 降噪：守护进程与面板每隔几秒就轮询这俩探针，日志被它们刷爆。
+        if "/health" in msg or "/relay_state" in msg:
+            return
+        sys.stderr.write("[relay] " + msg + "\n")
+        _maybe_rotate_stderr()
 
     def _json(self, code, obj, extra_headers=None):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")

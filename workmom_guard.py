@@ -96,6 +96,10 @@ DEF = {
     # 同一额度档内，最近到期早的号排前面；到期未知/不限量的排最后。
     # false 则退回「只看额度、按队列顺序」的老行为。
     "credit_expiry_first": True,
+    # 0.8.7 实测结论：上游 SSE 的 usage.quota 恒为 null（deepseek-v4.1-flash 与
+    # kimi-k3.1-pro 都实测过），探针只能靠撞 429/6004 才有值，等于白打请求。
+    # 默认关掉自动巡检；想手动探可在面板「立即巡检额度」(hard=True) 或把它设 true。
+    "quota_probe_enabled": False,
 }
 
 LOG_FILE = os.path.join(LOGDIR, "workmom_guard.log")
@@ -1038,6 +1042,12 @@ def sweep_quotas(cfg, rs=None, force=False, hard=False):
     0.7.2：force=True 时无视缓存 TTL（面板「立即巡检额度」/ CLI --sweep 用），
     但仅限用户手动触发——自动路径一律走缓存，别把 TTL 逻辑废掉。
     """
+    # 0.8.7：探针默认停用（见 DEFAULTS 说明），只有手动硬探才绕过去
+    if cfg.get("quota_probe_enabled") is not True and not hard:
+        _LAST_SWEEP_STAT["probed"] = 0
+        _LAST_SWEEP_STAT["probe_disabled"] = True
+        return 0
+    _LAST_SWEEP_STAT["probe_disabled"] = False
     rs = rs if rs is not None else relay_state(cfg)
     live_model = (rs or {}).get("model") or _active_model(cfg.get("default_model") or "")
     # 0.7.4 省钱：巡检只为了拿回一个 usage.quota，1 个 token 的请求没必要挂在当前最贵的

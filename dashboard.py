@@ -436,16 +436,28 @@ def fmt_cr_days(days, exp_ms=None):
 
 
 def cr_exp_tag(ent):
-    """到期紧迫度 → Treeview 行 tag：24 小时内红、7 天内黄、30 天内青、更久绿。"""
+    """到期紧迫度 → 颜色档（0.8.7 细分）。
+
+    老档位只有 1/7/30 三档，13 天和 3 天在「7~30 天」这个同色区间里长得一样
+    （用户吐槽「13天的颜色怎么跟3天差不多」）。现在拆成 7 档：
+    已过期 → 1 天内 → 3 天内 → 7 天内 → 14 天内 → 30 天内 → 更久。
+    分档口径与 panel_html.credit_tier 必须一致，改一处要同步另一处。
+    """
     if not isinstance(ent, dict):
         return ""
     days = ent.get("days")
     if days is None:
         return ""
+    if days <= 0:
+        return "exp0"
     if days <= 1:
         return "exp1"
+    if days <= 3:
+        return "exp3"
     if days <= 7:
         return "exp7"
+    if days <= 14:
+        return "exp14"
     if days <= 30:
         return "exp30"
     return "exp99"
@@ -1205,9 +1217,12 @@ class App:
         self.t1.tag_configure("ok", foreground=GREEN)
         self.t1.tag_configure("limited", foreground=RED)
         self.t1.tag_configure("now", background=HEAD)
-        # 到期紧迫度配色：越接近蒸发越刺眼（对应 WorkDaddy 积分条按剩余天数变暗）
+        # 到期紧迫度配色：0.8.8 回退面板原有四色（红 / 黄 / 青 / 绿），不再用橙与橄榄
+        self.t1.tag_configure("exp0", foreground=RED)
         self.t1.tag_configure("exp1", foreground=RED)
+        self.t1.tag_configure("exp3", foreground=YELLOW)
         self.t1.tag_configure("exp7", foreground=YELLOW)
+        self.t1.tag_configure("exp14", foreground=CYAN)
         self.t1.tag_configure("exp30", foreground=CYAN)
         self.t1.tag_configure("exp99", foreground=GREEN)
         # 0.7.6：指到「余额 / 积分最近到期」上，弹出这号的积分明细（总额 + 逐段到期 + 还剩多久）
@@ -2618,8 +2633,40 @@ def _ensure_stdio():
         pass
 
 
+_PANEL_MUTEX = None
+
+
+def _single_instance_guard():
+    """单实例锁：同一个命名互斥体只允许一个 Tk 面板实例。
+    已有实例在跑时返回 None，调用方直接退出，不再创建第二个窗口。
+    （双击图标 / 新面板重复触发"旧面板"都会撞在这里）"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.restype = wintypes.HANDLE
+        k.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        h = k.CreateMutexW(None, False, "Local\\workmom_dashboard_panel")
+        err = ctypes.get_last_error()
+        if not h:
+            return True            # 拿不到句柄：放行，宁可多开也别打不开
+        if err == 183:             # ERROR_ALREADY_EXISTS
+            return None
+        return h                   # 句柄必须全局持有，否则会被回收释放掉锁
+    except Exception:
+        return True
+
+
 def main():
     _ensure_stdio()
+    global _PANEL_MUTEX
+    _PANEL_MUTEX = _single_instance_guard()
+    if _PANEL_MUTEX is None:
+        try:
+            print("[dashboard] 已有面板实例在运行，本次启动自动退出")
+        except Exception:
+            pass
+        return
     root = tk.Tk()
     App(root)
     root.mainloop()

@@ -304,6 +304,37 @@ _PROBE_SRC = r"""try {
 """
 
 
+def _probe_bin(exe):
+    """密钥探针要的是真正的 Electron 主体，不是启动器。
+
+    WorkBuddy 5.12.3 起安装目录变成「launcher + versions\\<版本>\\WorkBuddy-app.exe」：
+    主 exe 只有 0.5MB，把参数整个吞掉去打 activation-log，根本不认 ELECTRON_RUN_AS_NODE，
+    于是探针 stdout 里永远没有 WORKMOM_KEY —— 取不到 at-rest 密钥，本地备份里的 token
+    一个都解不开，签到/喵喵/额度全变 HTTP 401。这里自动往 versions 里找主体。
+    """
+    try:
+        root = os.path.dirname(os.path.abspath(exe))
+        vdir = os.path.join(root, "versions")
+        if os.path.isdir(vdir):
+            cands = []
+            for name in os.listdir(vdir):
+                p = os.path.join(vdir, name)
+                if not os.path.isdir(p):
+                    continue
+                for fn in os.listdir(p):
+                    if fn.lower().endswith(".exe") and "app" in fn.lower():
+                        cands.append((name, os.path.join(p, fn)))
+            if cands:
+                def vkey(t):
+                    return [int(x) if x.isdigit() else 0
+                            for x in str(t[0]).replace("-", ".").split(".")]
+                cands.sort(key=vkey)
+                return cands[-1][1]
+    except Exception:
+        pass
+    return exe
+
+
 def secret_key(force=False):
     """取 AES-256 主密钥（32 字节）。失败缓存 60 秒，避免反复拉进程。"""
     if KEY_CACHE["key"] and not force:
@@ -315,6 +346,8 @@ def secret_key(force=False):
         KEY_CACHE["fail_at"] = time.time()
         KEY_CACHE["reason"] = "找不到 WorkBuddy.exe：%s" % exe
         raise RuntimeError(KEY_CACHE["reason"])
+    # launcher 型安装要把探针指向 versions 里的真主体，否则永远拿不到密钥
+    probe_exe = _probe_bin(exe)
     ensure_dirs()
     with open(KEY_PROBE_JS, "w", encoding="utf-8") as f:
         f.write(_PROBE_SRC)
@@ -323,7 +356,7 @@ def secret_key(force=False):
     try:
         # 探针进程的 stderr 可能混入非 UTF-8 字节，一律按 bytes 取回再自己解码，
         # 避免 subprocess 在 reader 线程里抛 UnicodeDecodeError
-        r = subprocess.run([exe, KEY_PROBE_JS], env=env, capture_output=True,
+        r = subprocess.run([probe_exe, KEY_PROBE_JS], env=env, capture_output=True,
                            text=False, timeout=25)
         r.stdout = (r.stdout or b"").decode("utf-8", "replace")
         r.stderr = (r.stderr or b"").decode("utf-8", "replace")
@@ -500,10 +533,38 @@ def read_plain(path=None, use_cache=True):
 
 
 def _atomic_write(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
-    os.replace(tmp, path)
+    """原子写文件。
+
+    0.8.6 修复 config.json 被写坏的根因：
+      1) tmp 名带 pid + 线程号。原来固定叫 xxx.tmp，server / guard / 面板多进程同时写时
+         会打开同一个 tmp 句柄、内容互相踩，最终落盘的就是半截拼接体
+         （历史表现：合法 JSON 尾部多出 "20 }"，ConvertFrom-Json 报"无效的 JSON 基元"）；
+      2) os.replace 遇到目标被别的进程占用（WinError 32 / 5）时指数退避重试，不当场丢数据；
+      3) 写完 fsync 再替换，避免掉电 / 被强杀时留下半截正式文件。
+    """
+    payload = data if isinstance(data, bytes) else data.encode("utf-8")
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        delay = 0.05
+        for attempt in range(10):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2.0, 1.0)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
 
 
 def current_uid():
@@ -1038,7 +1099,11 @@ def _wb_processes():
     is_main=False 的是 Electron 的 --type= 子进程；port_known=False 表示拿不到命令行
     （PowerShell 被策略禁用等），这时无法判断归属，只能按"无端口实例"处理。
     """
-    ps = ("@(Get-CimInstance Win32_Process -Filter \"Name='WorkBuddy.exe'\" | "
+    # 5.12.x 起安装目录变成 launcher + versions\<ver>\WorkBuddy-app.exe 结构：
+    # 真正在跑的是 WorkBuddy-app.exe，只按 WorkBuddy.exe 找会永远返回空（(none)），
+    # 于是 kill 无从下手 → 重启必然 wb_exited → CDP 9226 永远起不来。
+    ps = ("@(Get-CimInstance Win32_Process | "
+          "Where-Object { $_.Name -eq 'WorkBuddy.exe' -or $_.Name -eq 'WorkBuddy-app.exe' } | "
           "ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; cmd=[string]$_.CommandLine } }) "
           "| ConvertTo-Json -Compress -Depth 3")
     raw = ""
@@ -1078,25 +1143,26 @@ def _wb_processes():
         if items:
             return items
     # 退路：PowerShell 不可用时 tasklist 只能给 PID，端口未知
-    try:
-        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe", "/NH"],
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=15)
-        for ln in (r.stdout or "").splitlines():
-            ln = ln.strip()
-            if not ln.lower().startswith("workbuddy.exe"):
-                continue
-            pid = 0
-            for tok in ln.split()[1:]:
-                t = tok.replace(",", "")
-                if t.isdigit():
-                    pid = int(t)
-                    break
-            if pid:
-                items.append({"pid": pid, "cmd": "", "port": None,
-                              "is_main": True, "port_known": False})
-    except Exception:
-        pass
+    for img in ("WorkBuddy.exe", "WorkBuddy-app.exe"):
+        try:
+            r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % img, "/NH"],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=15)
+            for ln in (r.stdout or "").splitlines():
+                ln = ln.strip()
+                if not ln.lower().startswith(img.lower()):
+                    continue
+                pid = 0
+                for tok in ln.split()[1:]:
+                    t = tok.replace(",", "")
+                    if t.isdigit():
+                        pid = int(t)
+                        break
+                if pid:
+                    items.append({"pid": pid, "cmd": "", "port": None,
+                                  "is_main": True, "port_known": False})
+        except Exception:
+            pass
     return items
 
 
@@ -1256,12 +1322,17 @@ def restart_wb(config=None, force=False):
         _save_restart_state(False, "kill_blocked", detail, port)
         log("!! 重启 WorkBuddy 中止：%s" % detail)
         return False
+    # 必须用真正的 Electron 主体启动：launcher（WorkBuddy.exe，仅 0.5MB）会把
+    # --remote-debugging-port 整个吞掉，CDP 端口根本开不出来（和 0.8.5 修密钥探针
+    # 是同一个坑）。_probe_bin 往 versions\<最新版本>\ 里找 WorkBuddy-app.exe，
+    # 找不到才退回原始 exe。
+    launch = _probe_bin(exe)
     log("   旧实例处理完成（%s），拉起 %s --remote-debugging-port=%d"
-        % (detail, os.path.basename(exe), port))
+        % (detail, os.path.basename(launch), port))
     time.sleep(1.5)
     DETACHED = 0x00000008 | 0x00000200
     try:
-        subprocess.Popen([exe, "--remote-debugging-port=%d" % port],
+        subprocess.Popen([launch, "--remote-debugging-port=%d" % port],
                          close_fds=True, creationflags=DETACHED,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:

@@ -1,0 +1,1331 @@
+﻿# -*- coding: utf-8 -*-
+"""workmom HTML 面板（0.8.0 批1）—— pywebview + WebView2 自渲染，不注入 WorkBuddy。
+
+设计要点
+--------
+1. 数据全部在进程内直接复用 dashboard.py 的模块级取数函数（sync_accounts / load_* /
+   quota_of / checkin_state / credit_tip_text ...），口径与旧 Tk 面板 100% 一致，
+   不存在"两套算法对不上"的问题。
+2. 不开新端口、不走 HTTP、不做注入、不碰 WorkBuddy 进程。
+3. 不写登录文件。唯一会写登录态的动作是用户双击切号，走的是和旧面板同一个
+   workmom_core.seamless_switch()。
+4. 报错不再不可见：excepthook / threading.excepthook / 前端 onerror 全部落到
+   logs/panel_html.log；另有渲染心跳守护，渲染进程假死会自动记日志并尝试重载。
+5. 远程截图不再黑屏：启动即注入 WebView2 抗遮挡参数，窗口被遮挡/最小化也照常绘制。
+"""
+import json
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+
+LOGDIR = os.path.join(BASE, "logs")
+DATADIR = os.path.join(BASE, "data")
+WEBDIR = os.path.join(BASE, "web")
+LOG_FILE = os.path.join(LOGDIR, "panel_html.log")
+GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
+WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
+INDEX_HTML = os.path.join(WEBDIR, "index.html")
+
+VERSION = "0.8.8"
+
+# 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
+#   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
+OLD_PANEL_MUTEX = "Local\\workmom_dashboard_panel"
+OLD_PANEL_COOLDOWN = 5.0
+_OLD_LOCK = threading.Lock()
+_OLD_LAST = {"at": 0.0}
+
+
+def _old_panel_running():
+    """旧 Tk 面板是否已在运行：打开它的命名互斥体，ERROR_ALREADY_EXISTS 说明有实例。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.restype = wintypes.HANDLE
+        k.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k.CreateMutexW(None, False, OLD_PANEL_MUTEX)
+        err = ctypes.get_last_error()
+        if not h:
+            return False
+        k.CloseHandle(h)
+        return err == 183          # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+# ---------------------------------------------------------------------------
+# WebView2：关掉"窗口被遮挡就暂停渲染"—— 手机远程截图黑屏的根因就在这
+# 必须在 import webview 之前设置
+# ---------------------------------------------------------------------------
+_FEATURES = ("--disable-backgrounding-occluded-windows "
+             "--disable-renderer-backgrounding "
+             "--disable-background-timer-throttling "
+             "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling")
+# 自检用：设了 WORKMOM_CDP_PORT=9222 才开远程调试端口，平时一律不开（不额外暴露端口）
+_CDP_PORT = os.environ.get("WORKMOM_CDP_PORT", "").strip()
+if _CDP_PORT.isdigit():
+    _FEATURES += " --remote-debugging-port=%s" % _CDP_PORT
+os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", _FEATURES)
+os.environ.setdefault("WEBVIEW2_USER_DATA_FOLDER", WEBVIEW_DATA)
+
+
+def log(msg):
+    """所有报错/关键动作都写这里。pythonw 没控制台，这是唯一的证据链。"""
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 1024 * 1024:
+            bak = LOG_FILE + ".1"
+            try:
+                if os.path.exists(bak):
+                    os.remove(bak)
+                os.rename(LOG_FILE, bak)
+            except Exception:
+                pass
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        text = msg if isinstance(msg, str) else repr(msg)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (ts, text))
+    except Exception:
+        pass
+
+
+def _install_hooks():
+    _old = sys.excepthook
+
+    def _hook(exc_type, exc, tb):
+        log("✘ 未捕获异常\n" + "".join(traceback.format_exception(exc_type, exc, tb)))
+        try:
+            _old(exc_type, exc, tb)
+        except Exception:
+            pass
+
+    sys.excepthook = _hook
+
+    def _thook(args):
+        try:
+            name = getattr(getattr(args, "thread", None), "name", "?")
+        except Exception:
+            name = "?"
+        log("✘ 线程异常 [%s]\n%s" % (name, "".join(
+            traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))))
+
+    try:
+        threading.excepthook = _thook
+    except Exception:
+        pass
+
+
+_install_hooks()
+
+# ---------------------------------------------------------------------------
+# 复用旧面板的取数与格式化（同一个模块，不是复制粘贴的第二套）
+# ---------------------------------------------------------------------------
+try:
+    import workmom_core as WM
+    import dashboard as D
+    log("[boot] 复用 dashboard 模块成功")
+except Exception:
+    log("[boot] ✘ 导入 dashboard/workmom_core 失败\n" + traceback.format_exc())
+    raise
+
+try:
+    import panel_actions as A
+    log("[boot] 批2 动作层 panel_actions 载入成功")
+except Exception:
+    A = None
+    log("[boot] ✘ 载入 panel_actions 失败（批2 功能将不可用）\n" + traceback.format_exc())
+
+
+# ---------------------------------------------------------------------------
+# 账号名：WorkBuddy 5.12.3 起把 nickname/phone 换成了 $wbEncrypted 信封，
+# workmom_core 取不到密钥就把它 str() 成了 "{'$wbEncrypted': 1, 'envelope': ...}"。
+# 明文只在 meta（load_meta）里还留着，所以名字以 meta 为准，加密串一律拒绝显示。
+# ---------------------------------------------------------------------------
+_ENC_MARKS = ("$wbEncrypted", "envelope")
+
+
+def plain_str(v):
+    if isinstance(v, str):
+        s = v.strip()
+        if s and not any(m in s for m in _ENC_MARKS):
+            return s
+    return ""
+
+
+def nick_of(uid, meta=None):
+    if meta is None:
+        try:
+            meta = WM.load_meta() or {}
+        except Exception:
+            meta = {}
+    ent = meta.get(uid) if isinstance(meta, dict) else None
+    if isinstance(ent, dict):
+        n = plain_str(ent.get("nickname"))
+        if n:
+            return n
+    n = plain_str((D.NAME or {}).get(uid))
+    if n:
+        return n
+    return (uid or "")[:8]
+
+
+# ---------------------------------------------------------------------------
+# 积分条：width = 金额占比，颜色 = 到期紧迫度
+#   老公式照抄 WorkDaddy「离到期越近越淡」（3 天 alpha≈0.12、13 天≈0.44），
+#   浅色底上肉眼几乎分不出来（用户实测吐槽「13天怎么跟3天差不多」）。
+#   0.8.7 曾改成红→橙→琥珀→橄榄→青→绿的七段色相，用户嫌橙红难看。
+#   0.8.8 起：色相回退面板原有四色（红 / 黄 / 青 / 绿），保留「越近越深」，
+#   档位扩到 0/1/3/7/14/30 天保证远近能分，但不再出现橙与橄榄。
+#   weight（分段宽度）= max(0.008, 金额 / 该号总积分)
+# ---------------------------------------------------------------------------
+TIER_DAYS = (("exp0", 0.0), ("exp1", 1.0), ("exp3", 3.0), ("exp7", 7.0),
+             ("exp14", 14.0), ("exp30", 30.0))
+
+TIER_TEXT = {
+    "exp0": "已过期", "exp1": "1 天内", "exp3": "3 天内", "exp7": "7 天内",
+    "exp14": "14 天内", "exp30": "30 天内", "exp99": "30 天以上", "na": "长期有效",
+}
+
+
+def credit_tier(exp_ms, days=None):
+    """到期紧迫度分档（前端上色用，跟标签 cr_exp_tag 同口径）。"""
+    if not exp_ms:
+        return "na"
+    if days is None:
+        try:
+            days = WM.credit_expiry_days(exp_ms)
+        except Exception:
+            return "na"
+    if days is None:
+        return "na"
+    try:
+        d = float(days)
+    except Exception:
+        return "na"
+    for name, edge in TIER_DAYS:
+        if d <= edge:
+            return name
+    return "exp99"
+
+
+def credit_alpha(exp_ms):
+    """到期越近 → 颜色越深（0.30..1.00）；无到期时间的按长期有效给 0.42。"""
+    if not exp_ms:
+        return 0.42
+    try:
+        days = WM.credit_expiry_days(exp_ms)
+    except Exception:
+        return 0.42
+    if days is None:
+        return 0.42
+    try:
+        d = float(days)
+    except Exception:
+        return 0.42
+    if d <= 0:
+        return 1.0
+    v = 0.30 + 0.70 * (1.0 - min(d, 30.0) / 30.0) ** 0.85
+    return round(max(0.30, min(1.0, v)), 3)
+
+
+def seg_amount(seg):
+    try:
+        v = float(seg.get("remaining") or 0)
+    except Exception:
+        return 0.0
+    return v if v > 0 else 0.0
+
+
+def credit_segments(uid, ent):
+    """把缓存里的 segments 转成前端要的 [{w, alpha, tip}]，排序照抄 WorkDaddy：
+    有到期时间的按时间升序在前，无到期时间的排最后。"""
+    if not isinstance(ent, dict):
+        return []
+    raw = [s for s in (ent.get("segments") or []) if isinstance(s, dict)]
+    segs = [s for s in raw if seg_amount(s) > 0]
+    if not segs:
+        return []
+    total = sum(seg_amount(s) for s in segs) or 1.0
+    segs.sort(key=lambda s: (1 if s.get("expiresAt") is None else 0, s.get("expiresAt") or 0))
+    out = []
+    for s in segs[:64]:
+        amt = seg_amount(s)
+        exp = s.get("expiresAt")
+        w = max(0.008, amt / total)
+        if exp:
+            left = D.fmt_left_precise(WM.credit_expiry_days(exp))
+            when = "%s　%s" % (D.fmt_cr_exp(exp), "已过期" if left == "已过期" else "剩" + left)
+        else:
+            when = "长期有效"
+        src = str(s.get("packageCode") or s.get("source") or "")
+        if src in ("other", "cache", "wd-cache", "meter"):
+            src = ""
+        elif "code_" in src:
+            src = "code_" + src.split("code_")[-1].split("_")[0]
+        tier = credit_tier(exp, WM.credit_expiry_days(exp) if exp else None)
+        tip = "%s credits\n%s%s\n紧迫度 %s（颜色 alpha=%s，越近越深）" % (
+            D.fmt_credits(amt), when, ("　" + src) if src else "",
+            TIER_TEXT.get(tier, "—"), credit_alpha(exp))
+        out.append({"w": round(w, 4), "alpha": credit_alpha(exp), "tier": tier, "tip": tip})
+    return out
+
+
+def build_dist(credit_info):
+    """「积分到期分布」弹窗数据。"""
+    buckets_src = [
+        ("expired", "已过期", "已经过期，等于没了", "c-red"),
+        ("h24", "24 小时内", "马上要烧完，优先用它们", "c-red"),
+        ("d7", "7 天内", "这周内会过期", "c-yellow"),
+        ("d30", "30 天内", "这个月内会过期", "c-cyan"),
+        ("later", "更久", "暂时安全", "c-green"),
+        ("unknown", "无到期时间", "长期有效", "c-muted"),
+    ]
+    try:
+        bk = WM.summarize_credit_days(credit_info) or {}
+    except Exception:
+        log("[dist] summarize_credit_days 失败\n" + traceback.format_exc())
+        bk = {}
+    grand = 0.0
+    for k, _, _, _ in buckets_src:
+        try:
+            grand += float(bk.get(k) or 0)
+        except Exception:
+            pass
+    grand = grand or 1.0
+
+    buckets = []
+    for key, label, hint, cls in buckets_src:
+        try:
+            val = float(bk.get(key) or 0)
+        except Exception:
+            val = 0.0
+        if key in ("expired", "unknown") and val <= 0:
+            continue
+        buckets.append({
+            "label": label,
+            "hint": hint,
+            "cls": cls if val > 0 else "c-muted",
+            "amount": D.fmt_credits(val),
+            "pct": "%.0f%%" % (val / grand * 100.0) if val > 0 else "—",
+        })
+
+    top = []
+    items = []
+    for uid, ent in (credit_info or {}).items():
+        if not isinstance(ent, dict):
+            continue
+        ne = ent.get("nearestExpiry")
+        if not ne:
+            continue
+        try:
+            nv = float(ne)
+        except Exception:
+            continue
+        amt = ent.get("credits")
+        items.append((nv, uid, amt, ne))
+    items.sort(key=lambda x: x[0])
+    for _, uid, amt, ne in items[:8]:
+        try:
+            left = D.fmt_left_precise(WM.credit_expiry_days(ne))
+        except Exception:
+            left = "—"
+        top.append({
+            "name": nick_of(uid),
+            "when": "%s　%s" % (D.fmt_cr_exp(ne), "已过期" if left == "已过期" else "剩" + left),
+            "amount": (D.fmt_credits(amt) + " credits") if isinstance(amt, (int, float)) else "余额未知",
+        })
+
+    # load_credit_live() 的结构是 {uid: {credits, at, from, url, err, segments}}，
+    # 不是统一的 {at: ...}，所以取各账号里最新的那个时间当「数据时间」。
+    live = WM.load_credit_live() or {}
+    asof = ""
+    try:
+        ats = [float(v.get("at") or 0) for v in live.values() if isinstance(v, dict)]
+        at = max(ats) if ats else 0.0
+        if at > 0:
+            asof = time.strftime("%m-%d %H:%M", time.localtime(at))
+            age = time.time() - at
+            if age > 1800:
+                asof += "（%.1f 小时前，非实时）" % (age / 3600.0)
+    except Exception:
+        pass
+    return {"buckets": buckets, "top": top, "asof": asof}
+
+
+def build_snapshot():
+    """一次完整取数 + 组装前端要的 JSON。逻辑照抄 dashboard.refresh_all 的数据部分。"""
+    t0 = time.time()
+    D.sync_accounts()
+    credits = D.load_credits()
+    buddy = D.load_buddy()
+    usage = D.load_usage()
+    ledger = D.read_json(D.LEDGER, {})
+    relay = D.load_relay(max_age=1.0)
+    cur_uid = WM.current_uid()
+    cur_model = WM.active_model()
+    qby = (relay or {}).get("quotas_by_uid") or (relay or {}).get("quotas") or {}
+    probe = D.load_qprobe()
+    try:
+        th = float((relay or {}).get("quota_switch_percent")
+                   or WM.cfg().get("quota_switch_percent") or 92)
+    except Exception:
+        th = 92.0
+
+    credit_info = D.CREDIT_INFO or {}
+    stale_set = D.CREDIT_STALE or set()
+    try:
+        meta = WM.load_meta() or {}
+    except Exception:
+        meta = {}
+
+    rows = []
+    total_credits = 0.0
+    n_ok = n_lim = n_exh = n_claimed = 0
+
+    for uid, name in D.ACCOUNTS:
+        cr = credits.get(uid)
+        ci = credit_info.get(uid) or {}
+        bst = buddy.get(uid) or {}
+        u = usage.get(uid, {"total": 0.0, "count": 0, "models": {}})
+        led = ledger.get(uid, {}) or {}
+        status = led.get("status", "unknown")
+        clear_at = led.get("clear_at") or 0
+        checked = led.get("checked_at") or 0
+        checked_txt = time.strftime("%H:%M:%S", time.localtime(checked)) if checked else "—"
+        try:
+            ck = WM.checkin_state(uid)
+        except Exception:
+            ck = {}
+        if ck.get("ok"):
+            n_claimed += 1
+        if cr:
+            total_credits += cr
+
+        pct, qsrc, qreset, qdead = D.quota_of(uid, cur_model, qby, probe)
+        q_txt = "—"
+        if pct is not None:
+            if pct >= 99.5:
+                q_txt = "%.0f%% 满" % pct
+            elif pct >= th:
+                q_txt = "%.0f%% 接近" % pct
+            else:
+                q_txt = "%.0f%%" % pct
+            if qsrc == "探测":
+                q_txt += "*"
+            if pct >= 99.5:
+                qdead = True
+
+        if status == "ok":
+            st_txt = "可用"
+        elif status == "limited":
+            if pct is not None and pct < 99.5:
+                st_txt = "可用"
+            elif clear_at and clear_at <= time.time():
+                st_txt = "待复测"
+            else:
+                st_txt = "限流中"
+        else:
+            st_txt = "未测"
+        if qdead and st_txt != "限流中":
+            st_txt = "额度耗尽"
+
+        if st_txt == "可用":
+            n_ok += 1
+        elif st_txt == "限流中":
+            n_lim += 1
+        elif st_txt == "额度耗尽":
+            n_exh += 1
+
+        is_cur = (uid == cur_uid)
+        is_stale = bool((meta.get(uid) or {}).get("stale"))
+        nick = plain_str(name) or nick_of(uid, meta)
+        show_name = ("▶ " if is_cur else "") + ("⚠ " if is_stale else "") + nick
+
+        try:
+            cr_tip = D.credit_tip_text(uid, ci, nick)
+        except Exception:
+            cr_tip = ""
+            log("[snapshot] credit_tip_text 失败 %s\n%s" % (uid[:8], traceback.format_exc()))
+
+        rows.append({
+            "uid": uid,
+            "name": show_name,
+            "cur": is_cur,
+            "stale": is_stale,
+            "limited": st_txt in ("限流中", "额度耗尽"),
+            "credits_txt": D.fmt_credits(cr) + ("*" if uid in stale_set else ""),
+            "credits_tip": cr_tip,
+            "cr_exp_txt": D.cr_exp_cell(ci),
+            "cr_exp_tag": D.cr_exp_tag(ci) or "",
+            "_exp": (None if ci.get("unlimited") else ci.get("nearestExpiry")),
+            "unlimited": bool(ci.get("unlimited")),
+            "segs": credit_segments(uid, ci),
+            "cr_tip": cr_tip,
+            "total_txt": D.fmt_credits(u["total"]) if u["total"] else "0.00",
+            "cnt_txt": str(u["count"]) if u["count"] else "未用过",
+            "model_cnt_txt": ("%d 个" % len(u["models"])) if u["models"] else "未用过",
+            "share": ("%.0f%%" % (u["total"] / (u["total"] + cr) * 100)) if (cr and u["total"] + cr) else "",
+            "st_txt": st_txt,
+            "q_txt": q_txt,
+            "q_warn": bool(pct is not None and pct >= 99.5),
+            "clear_txt": D.fmt_left(clear_at) if st_txt == "限流中" else "—",
+            "ck_txt": ck.get("text") or "-",
+            "buddy_txt": D.fmt_buddy(bst),
+            "exp_txt": D.fmt_exp(WM.account_summary(uid).get("expiresAt")),
+            "checked_txt": checked_txt,
+            "_total": u["total"],
+        })
+
+    # 0.8.7 排序（用户要求「排序快过期的放前面」）：
+    #   有到期时间的按到期时刻升序排最前 → 无到期/不限量的排最后 → 同档按累计消耗降序。
+    def _exp_key(r):
+        e = r.get("_exp")
+        try:
+            e = float(e)
+        except (TypeError, ValueError):
+            e = None
+        return (1 if e is None else 0, e if e is not None else 0.0,
+                -(r.get("_total") or 0.0))
+
+    rows.sort(key=_exp_key)
+    for r in rows:
+        r.pop("_total", None)
+        r.pop("_exp", None)
+
+    # -------- 模型表 --------
+    models = {}
+    for uid, rec in usage.items():
+        for m, pair in (rec.get("models") or {}).items():
+            try:
+                credit, cnt = pair
+            except Exception:
+                continue
+            mm = models.setdefault(m, {"credit": 0.0, "count": 0, "who": []})
+            mm["credit"] += credit
+            mm["count"] += cnt
+            mm["who"].append(nick_of(uid, meta))
+    grand_req = sum(v["count"] for v in usage.values())
+    grand_used = sum(v["total"] for v in usage.values())
+
+    try:
+        known = list(WM.known_models())
+    except Exception:
+        known = []
+    order = [cur_model] + [m for m in known if m != cur_model]
+    for m in list(models.keys()):
+        if m not in order:
+            order.append(m)
+    try:
+        mh = (WM.model_health() or {}).get("models") or {}
+    except Exception:
+        mh = {}
+
+    model_rows = []
+    for m in order:
+        v = models.get(m)
+        is_cur = (m == cur_model)
+        dead = ((mh.get(m) or {}).get("alive") is False)
+        if v:
+            who = "、".join(v["who"][:8]) + ("…" if len(v["who"]) > 8 else "")
+            model_rows.append({
+                "model": m, "cur": is_cur, "dead": dead,
+                "label": m + ("（已下线）" if dead else ""),
+                "cnt_ratio": "%d / %d" % (len(v["who"]), len(D.ACCOUNTS)),
+                "who": who,
+                "credit": D.fmt_credits(v["credit"]),
+                "count": str(v["count"]),
+            })
+        else:
+            model_rows.append({
+                "model": m, "cur": is_cur, "dead": dead,
+                "label": m + ("（已下线）" if dead else ""),
+                "cnt_ratio": "0 / %d" % len(D.ACCOUNTS),
+                "who": "没人用过",
+                "credit": "—",
+                "count": "0",
+            })
+
+    # -------- 统计条 --------
+    try:
+        bk = WM.summarize_credit_days(credit_info) or {}
+    except Exception:
+        bk = {}
+    h24 = float(bk.get("h24") or 0)
+    d7 = float(bk.get("d7") or 0)
+    n_trav = sum(1 for r in (buddy or {}).values() if isinstance(r, dict) and r.get("state") == "traveling")
+    n_arr = sum(1 for r in (buddy or {}).values() if isinstance(r, dict) and r.get("state") == "arrived")
+
+    cur_pct, cur_src, cur_reset, cur_dead = D.quota_of(cur_uid, cur_model, qby, probe)
+    try:
+        port_ok = D.port_alive()
+    except Exception:
+        port_ok = False
+
+    if cur_uid:
+        cur_name = nick_of(cur_uid, meta)
+    else:
+        cur_name = ""
+
+    quota_kind = "m"
+    if cur_pct is not None:
+        quota_kind = "r" if cur_pct >= 99.5 else ("y" if cur_pct >= th else "g")
+
+    stats = {
+        "exp1": D.fmt_credits(h24) if h24 else "0.00",
+        "exp7": D.fmt_credits(d7) if d7 else "0.00",
+        "total": D.fmt_credits(total_credits) + ((" 旧缓存%d个" % len(stale_set)) if stale_set else ""),
+        "ok": "%d / %d" % (n_ok, len(D.ACCOUNTS)),
+        "limited": "%d 个" % n_lim,
+        "exhausted": "%d 个" % n_exh,
+        "quota": ("%.0f%%" % cur_pct) if cur_pct is not None else "—",
+        "quota_kind": quota_kind,
+        "claim": "%d / %d" % (n_claimed, len(D.ACCOUNTS)),
+        "usage": D.fmt_credits(grand_used),
+        "req": str(grand_req),
+        "relay": "运行中" if port_ok else "未运行",
+    }
+
+    cur_quota_txt = ""
+    if cur_pct is not None:
+        cur_quota_txt = "额度已用 %.0f%%%s" % (
+            cur_pct, ("（%s 重置）" % cur_reset) if cur_reset else "")
+
+    foot = ("反代 127.0.0.1:%d · 账号库 %s（%d 个）· 模型状态 %s · 更新于 %s · 面板 %s"
+            % (D.PORT, WM.ACCOUNTS_DIR, len(D.ACCOUNTS), WM.MODEL_FILE,
+               time.strftime("%H:%M:%S"), VERSION))
+
+    snap = {
+        "asof": time.strftime("%H:%M:%S"),
+        "elapsed": round(time.time() - t0, 2),
+        "ver": VERSION,
+        "cur_uid": cur_uid or "",
+        "cur_name": cur_name,
+        "cur_model": cur_model,
+        "cur_quota_txt": cur_quota_txt,
+        "cur_dead": bool(cur_pct is not None and cur_pct >= 99.5),
+        "port_ok": port_ok,
+        "stats": stats,
+        "rows": rows,
+        "models": model_rows,
+        "dist": build_dist(credit_info),
+        "foot": foot,
+        "stale_note": "",
+        "buddy_note": "在途%d 待领%d" % (n_trav, n_arr),
+    }
+    return snap
+
+
+# ---------------------------------------------------------------------------
+# 快照缓存 + 后台刷新推送
+# load_credits 要联网拉 9 个账号（实测 8~9s）、load_buddy 还要 2s 左右，
+# 直接等就把窗口堵成「10 秒白屏」。所以：先渲染上次落盘的快照（秒开），
+# 再后台线程跑完整取数，完事用 evaluate_js 把新快照推给页面。
+# ---------------------------------------------------------------------------
+SNAP_CACHE = os.path.join(DATADIR, "panel_snap.json")
+_WIN = {"w": None, "geom": None}
+_RF_LOCK = threading.Lock()
+_RF_STATE = {"n": 0, "reason": "", "last_ok": 0.0, "last_err": ""}
+
+
+def save_snap_cache(snap):
+    try:
+        os.makedirs(DATADIR, exist_ok=True)
+        tmp = SNAP_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snap, f, ensure_ascii=False)
+        os.replace(tmp, SNAP_CACHE)
+        return True
+    except Exception:
+        log("[cache] 快照落盘失败\n" + traceback.format_exc())
+        return False
+
+
+def load_snap_cache():
+    try:
+        with open(SNAP_CACHE, "r", encoding="utf-8") as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else None
+    except Exception:
+        return None
+
+
+def push_to_front(obj):
+    """把数据推给页面。窗口没就绪或已关闭时静默失败，只记日志。"""
+    w = _WIN.get("w")
+    if not w:
+        log("[push] 窗口还没就绪，跳过推送")
+        return False
+    try:
+        payload = json.dumps(obj, ensure_ascii=False)
+        w.evaluate_js("window.__push && window.__push(%s);" % payload)
+        return True
+    except Exception:
+        log("[push] evaluate_js 失败\n" + traceback.format_exc())
+        return False
+
+
+def refresh_state():
+    with _RF_LOCK:
+        return dict(_RF_STATE)
+
+
+def start_refresh(reason="manual"):
+    """后台跑一次完整取数，完事把快照推给前端。已经在跑就直接返回 False。"""
+    with _RF_LOCK:
+        if _RF_STATE["n"] > 0:
+            return False
+        _RF_STATE["n"] = 1
+        _RF_STATE["reason"] = reason
+
+    def work():
+        t0 = time.time()
+        try:
+            snap = build_snapshot()
+            snap["from_cache"] = False
+            snap["fetched_at"] = time.strftime("%m-%d %H:%M:%S")
+            save_snap_cache(snap)
+            push_to_front({"type": "snapshot", "snapshot": snap})
+            with _RF_LOCK:
+                _RF_STATE["last_ok"] = time.time()
+                _RF_STATE["last_err"] = ""
+            log("[refresh] %s ok %.2fs rows=%d models=%d"
+                % (reason, time.time() - t0, len(snap.get("rows") or []),
+                   len(snap.get("models") or [])))
+        except Exception as e:
+            msg = "%s: %s" % (type(e).__name__, e)
+            with _RF_LOCK:
+                _RF_STATE["last_err"] = msg
+            log("[refresh] %s 失败 %s\n%s" % (reason, msg, traceback.format_exc()))
+            push_to_front({"type": "error", "error": msg})
+        finally:
+            with _RF_LOCK:
+                _RF_STATE["n"] = 0
+
+    threading.Thread(target=work, name="refresh", daemon=True).start()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Windows 窗口操作：绕开 pywebview 的 GUI 队列，直接对 HWND 下手
+# ---------------------------------------------------------------------------
+def _panel_hwnd():
+    """找本进程里标题含 workmom 的可见顶层窗口。置顶不走 pywebview 的 on_top，
+    免得它挤 GUI 队列把 js 桥卡住（实测启动阶段会卡到 CDP 调用超时）。"""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    pid = os.getpid()
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            wpid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value != pid:
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            if "workmom" in (buf.value or "").lower():
+                found.append(hwnd)
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return found[0] if found else None
+
+
+def _win32_topmost(on):
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                    ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    hwnd = _panel_hwnd()
+    if not hwnd:
+        raise RuntimeError("没找到面板窗口句柄")
+    HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+    SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+    ok = user32.SetWindowPos(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST,
+                             0, 0, 0, 0,
+                             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+    if not ok:
+        raise RuntimeError("SetWindowPos 返回失败")
+    return hwnd
+
+
+# ---------------------------------------------------------------------------
+# js_api
+# ---------------------------------------------------------------------------
+class Api(object):
+    def __init__(self):
+        self.t0 = time.time()
+        self.last_beat = time.time()
+        self.beat_count = 0
+        self.closed = False
+        self.reloads = 0
+        self._busy = False
+        self._state = {"busy": False, "msg": "就绪", "kind": "ok", "need_reload": False}
+        self._slock = threading.Lock()
+        self._busy_guard = threading.Lock()
+
+    # ---- 状态通道 ----
+    def _set_state(self, busy=None, msg=None, kind=None, need_reload=None):
+        with self._slock:
+            if busy is not None:
+                self._state["busy"] = busy
+            if msg is not None:
+                self._state["msg"] = msg
+            if kind is not None:
+                self._state["kind"] = kind
+            if need_reload is not None:
+                self._state["need_reload"] = need_reload
+
+    def get_state(self):
+        with self._slock:
+            return dict(self._state)
+
+    # ---- 心跳 ----
+    def heartbeat(self):
+        self.last_beat = time.time()
+        self.beat_count += 1
+        return True
+
+    def log(self, msg):
+        log("[ui] " + str(msg)[:4000])
+        return True
+
+    # ---- 数据 ----
+    def get_snapshot(self):
+        """先给上次落盘的快照，窗口秒开；联网取数交给 start_refresh 后台跑。"""
+        snap = load_snap_cache()
+        if isinstance(snap, dict):
+            snap["from_cache"] = True
+            return snap
+        return None
+
+    def refresh(self):
+        """不阻塞：立刻返回上次快照，同时后台拉最新，好了推过来。"""
+        snap = load_snap_cache()
+        if isinstance(snap, dict):
+            snap["from_cache"] = True
+        started = start_refresh("manual")
+        return {"ok": True, "started": started,
+                "busy": refresh_state().get("n", 0) > 0,
+                "snapshot": snap}
+
+    def refresh_status(self):
+        return refresh_state()
+
+    # ---- 切号：和旧面板同一个 seamless_switch ----
+    def switch_account(self, uid):
+        if not uid:
+            return {"started": False, "error": "uid 空"}
+        if self._busy:
+            return {"started": False, "error": "已经在跑一个动作了"}
+        self._busy = True
+        name = nick_of(uid)
+        threading.Thread(target=self._switch_worker, args=(uid, name), daemon=True).start()
+        return {"started": True}
+
+    def _switch_worker(self, uid, name):
+        try:
+            self._set_state(busy=True, msg="1/3 备份当前登录态 → 写 %s 的登录文件……" % name, kind="warn")
+            log("[switch] 开始切号 → %s" % name)
+            ok, info = WM.seamless_switch(uid)
+            if not ok:
+                info = info if isinstance(info, dict) else {}
+                tgt = plain_str(info.get("nickname")) or name
+                if info.get("need_relogin"):
+                    msg = ("✘ 没切：%s 的快照登录态已被服务端注销，写回去你现在就掉线，已拦住。"
+                           "要切它，先在 WorkBuddy 里重新登录这个号。" % tgt)
+                else:
+                    msg = "无感切号没成：%s —— 想走老路就点「重启 WB(兜底)」" % str(
+                        info.get("error") or info)[:150]
+                log("[switch] 失败：%s" % msg)
+                self._set_state(busy=False, msg=msg, kind="err", need_reload=False)
+                return
+
+            tgt = plain_str(info.get("nickname")) or name
+            self._set_state(busy=True, msg="2/3 页面已切到 %s（%s），反代 CDP 会自动重连……"
+                            % (tgt,
+                               "跳过" if info.get("skipped") else
+                               ("daemon" if info.get("fallback") else "自研刷新")), kind="warn")
+            time.sleep(1.5)
+            try:
+                ok2 = D.port_alive()
+            except Exception:
+                ok2 = False
+            self._set_state(busy=True, msg="3/3 反代 %s" % ("在线，切号完成" if ok2 else "离线（点右上角重启 WB 或手动启反代）"),
+                            kind="ok" if ok2 else "warn")
+            msg = "✔ 切好了：现在用 %s（%s）。模型仍是 %s，没被换掉。" % (
+                name, (info.get("secs") or 0), (WM.active_model() or ""))
+            log("[switch] " + msg)
+            self._set_state(busy=False, msg=msg, kind="ok", need_reload=True)
+        except Exception as e:
+            log("[switch] 炸了\n" + traceback.format_exc())
+            self._set_state(busy=False, msg="切号过程炸了: %s: %s" % (type(e).__name__, e),
+                            kind="err", need_reload=False)
+        finally:
+            self._busy = False
+
+    # =======================================================================
+    # 批2：统一动作框架
+    # 一切耗时的动作都走这里——后台线程跑，busy 期间按钮置灰，跑完推给前端。
+    # 好处：pywebview 的 js_api 调用不会被长任务卡死，面板也不会“点了没反应”。
+    # =======================================================================
+    def _act(self, key, fn, busy_msg):
+        if A is None:
+            return {"ok": False, "error": "批2 动作层没载入（panel_actions 导入失败），看日志"}
+        if self._busy:
+            return {"ok": False, "error": "上一个动作还在跑，等它干完"}
+        self._busy = True
+        self._set_state(busy=True, msg=busy_msg, kind="busy", need_reload=False)
+
+        def worker():
+            try:
+                log("[act:%s] 开始" % key)
+                res = fn() or {}
+                ok = bool(res.get("ok", True))
+                msg = str(res.get("msg") or ("完成" if ok else "失败"))
+                log("[act:%s] %s" % (key, msg))
+                push_to_front({"type": "action", "key": key, "ok": ok, "msg": msg,
+                               "payload": res.get("payload"),
+                               "reload": bool(res.get("reload"))})
+                self._set_state(busy=False, msg=msg, kind="ok" if ok else "err",
+                                need_reload=bool(res.get("reload")))
+            except Exception as e:
+                log("[act:%s] 炸了\n%s" % (key, traceback.format_exc()))
+                msg = "%s 失败: %s: %s" % (busy_msg, type(e).__name__, e)
+                push_to_front({"type": "action", "key": key, "ok": False, "msg": msg})
+                self._set_state(busy=False, msg=msg, kind="err", need_reload=False)
+            finally:
+                self._busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True, "started": True, "msg": busy_msg}
+
+    def _sync(self, fn):
+        """只读小动作：同步返回，不占 busy 锁（打开弹窗要立刻有东西看）。"""
+        if A is None:
+            return {"ok": False, "error": "批2 动作层没载入"}
+        try:
+            return fn() or {}
+        except Exception as e:
+            log("[sync] 失败\n" + traceback.format_exc())
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    # ---- 模型体检：allow_switch=False，绝不自动把当前模型换掉 ----
+    def model_check(self):
+        return self._act("model_check", A.do_model_check if A else None, "正在体检模型（不给切）…")
+
+    # ---- 模型清单 / 刷新目录+探活 ----
+    def models_list(self):
+        return self._sync(A.models_payload)
+
+    def refresh_models(self):
+        return self._act("refresh_models", A.do_refresh_models, "读模型目录 + 逐个探活（20~30 秒）…")
+
+    # ---- 成长中心（抽奖/接任务/盲盒/首喵）----
+    def growth(self):
+        return self._act("growth", A.do_growth, "逐号跑成长中心（抽奖+任务+盲盒+首喵）…")
+
+    # ---- 每日积分 / Token 用量 / 积分汇总 ----
+    def credit_daily(self, days=7):
+        try:
+            days = max(1, min(90, int(days)))
+        except Exception:
+            days = 7
+        return self._sync(lambda: A.credit_daily_payload(days))
+
+    def token_stats(self, days=30):
+        try:
+            days = max(1, min(180, int(days)))
+        except Exception:
+            days = 30
+        return self._sync(lambda: A.token_stats_payload(days))
+
+    def credit_summary(self):
+        # 现扫账号库 + 拉各号积分，十几秒起步，必须后台跑；同步会把整个界面卡住
+        return self._act("credit_summary", A.credit_summary_payload, "汇总各号积分到期…")
+
+    # ---- 逐号保活 ----
+    def keepchat_preview(self):
+        return self._sync(A.keepchat_preview)
+
+    def keepchat(self):
+        return self._act("keepchat", A.do_keepchat, "给每个号发保活消息…")
+
+    # ---- 领今日积分 ----
+    def claim_all(self):
+        return self._act("claim", A.do_claim, "逐号领今日积分…")
+
+    # ---- 额度巡检 ----
+    def sweep(self, hard=False):
+        return self._act("sweep", lambda: A.do_sweep(bool(hard)),
+                         "额度巡检（硬探，忽略失败节流，可能要几分钟）…" if hard else "额度巡检…")
+
+    # ---- 喵喵 ----
+    def cat(self, mode="depart"):
+        m = "claim" if str(mode) == "claim" else "depart"
+        return self._act("cat_" + m, lambda: A.do_cat(m),
+                         "只领喵喵奖励（逐号）…" if m == "claim" else "派喵喵去旅行 + 到站领奖…")
+
+    # ---- 重启 WorkBuddy ----
+    def restart_wb(self):
+        return self._act("restart_wb", A.do_restart_wb, "重启 WorkBuddy（20~90 秒）…")
+
+    # ---- 无感登录新号 ----
+    def oauth(self):
+        return self._act("oauth", A.do_oauth, "申请授权链接，等你在浏览器里登录…")
+
+    # ---- 配置读写（省钱模型 / 巡检 / 保活）----
+    def get_config(self):
+        return self._sync(A.get_config)
+
+    def set_config(self, key, val):
+        return self._sync(lambda: A.set_config(key, val))
+
+    def get_flags(self):
+        return self._sync(A.get_flags)
+
+    def set_flag(self, key, val):
+        if str(key) == "auto_refresh_secs":
+            try:
+                val = max(30, min(3600, int(val)))
+            except Exception:
+                val = 120
+        else:
+            val = bool(val)
+        return self._sync(lambda: A.set_flag(key, val))
+
+    # ---- 日志 ----
+    def tail_log(self, n=300):
+        return self._sync(lambda: A.tail_log(n))
+
+    # ---- 窗口置顶（窗口形态跟系统，不改边框）----
+    def set_top(self, on):
+        on = bool(on)
+        if _WIN.get("w") is None:
+            return {"ok": False, "error": "窗口还没起来"}
+        # 置顶一律走 Win32 SetWindowPos：pywebview 的 on_top setter 要挤 GUI 队列，
+        # 放在启动流程里会跟桥的首次调用撞车，直接把 js→py 桥卡死（实测 CDP 调用 20s 超时）。
+        def _worker():
+            try:
+                hwnd = _win32_topmost(on)
+                log("[top] 置顶 = %s hwnd=%s" % (on, hwnd))
+            except Exception:
+                log("[top] 置顶设置失败\n" + traceback.format_exc())
+                return
+            try:
+                A.set_flag("on_top", on)
+            except Exception:
+                log("[top] 写置顶标记失败\n" + traceback.format_exc())
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "on_top": on, "msg": "已置顶" if on else "已取消置顶"}
+
+    # ---- 打开旧面板（回退通道）----
+    def open_old_panel(self):
+        try:
+            import subprocess
+            vbs = os.path.join(BASE, "run_panel.vbs")
+            if not os.path.exists(vbs):
+                return {"ok": False, "error": "run_panel.vbs 不存在"}
+            # 0.8.6 防重入：并发锁 + 冷却窗 + 互斥体反查，三重拦住重复拉起
+            if not _OLD_LOCK.acquire(blocking=False):
+                log("[ui] 旧面板正在启动中，忽略重复请求")
+                return {"ok": True, "skipped": True, "msg": "旧面板正在启动中"}
+            try:
+                now = time.time()
+                if now - _OLD_LAST["at"] < OLD_PANEL_COOLDOWN:
+                    log("[ui] 旧面板 %.1fs 前刚拉起过，忽略重复请求" % (now - _OLD_LAST["at"]))
+                    return {"ok": True, "skipped": True, "msg": "旧面板刚启动过"}
+                if _old_panel_running():
+                    log("[ui] 旧 Tk 面板已在运行，跳过重复拉起")
+                    return {"ok": True, "skipped": True, "msg": "旧面板已在运行"}
+                subprocess.Popen(["wscript.exe", vbs], cwd=BASE,
+                                 creationflags=0x08000000)  # CREATE_NO_WINDOW
+                _OLD_LAST["at"] = now
+                log("[ui] 拉起旧 Tk 面板")
+                return {"ok": True}
+            finally:
+                _OLD_LOCK.release()
+        except Exception as e:
+            log("[ui] 拉起旧面板失败\n" + traceback.format_exc())
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    # ---- 窗口几何 ----
+    def save_geom(self, x, y, w, h):
+        try:
+            os.makedirs(DATADIR, exist_ok=True)
+            with open(GEOM_FILE, "w", encoding="utf-8") as f:
+                json.dump({"x": int(x), "y": int(y), "w": int(w), "h": int(h)}, f)
+            return True
+        except Exception:
+            log("[geom] 保存失败\n" + traceback.format_exc())
+            return False
+
+
+def load_geom():
+    try:
+        with open(GEOM_FILE, "r", encoding="utf-8") as f:
+            g = json.load(f)
+        return int(g.get("x", -1)), int(g.get("y", -1)), int(g.get("w", 1280)), int(g.get("h", 840))
+    except Exception:
+        return -1, -1, 1280, 840
+
+
+def _geom_sampler(window):
+    """每 5s 采一次窗口几何：closed 回调触发时窗口已销毁，window.x 取不到，
+    这里留一份最后的有效值兜底（0.8.7 修「几何保存失败」）。"""
+    while _WIN.get("w") is not None:
+        try:
+            g = {}
+            for k in ("x", "y", "width", "height"):
+                v = getattr(window, k, None)
+                if isinstance(v, (tuple, list)):
+                    v = v[0] if v else None
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    g[k] = int(v)
+            if len(g) == 4:
+                _WIN["geom"] = g
+        except Exception:
+            pass
+        time.sleep(5)
+
+
+def _watchdog(window, api):
+    """渲染进程活着没：前端每 2s 调 heartbeat。超过 12s 没动静就记日志并尝试重载。"""
+    time.sleep(6)
+    while not api.closed:
+        time.sleep(3)
+        try:
+            gap = time.time() - api.last_beat
+            if gap > 12:
+                api.reloads += 1
+                log("[watchdog] ✘ 前端心跳断了 %.0fs（心跳总数 %d），第 %d 次尝试重载"
+                    % (gap, api.beat_count, api.reloads))
+                if api.reloads <= 3:
+                    try:
+                        window.evaluate_js("location.reload()")
+                        api.last_beat = time.time()
+                    except Exception:
+                        log("[watchdog] 重载失败\n" + traceback.format_exc())
+                else:
+                    log("[watchdog] 已重载 3 次仍无心跳，放弃自动重载（界面可能白屏，看这里）")
+                    api.reloads = 0
+                    time.sleep(30)
+        except Exception:
+            log("[watchdog] 异常\n" + traceback.format_exc())
+
+
+def _screen_size():
+    """取主屏分辨率，用来算居中位置。"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        try:
+            u.SetProcessDPIAware()
+        except Exception:
+            pass
+        sw, sh = int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1))
+        if sw > 200 and sh > 200:
+            return sw, sh
+    except Exception:
+        log("[boot] 取屏幕尺寸失败\n" + traceback.format_exc())
+    return 1920, 1080
+
+
+def _ensure_visible(window, tag=""):
+    """兜底显示：pywebview 在 WinForms 消息循环未跑起来前调过 Show，
+    实测会出现"窗口对象在、但 IsWindowVisible=False"的情况（远程桌面下尤其明显）。
+    这里在页面加载后主动再 show 一次，并把结果写进日志，避免用户以为程序没启动。"""
+    for i in range(5):
+        time.sleep(0.6)
+        try:
+            window.show()
+            log("[boot] 主动显示窗口第 %d 次成功%s" % (i + 1, tag))
+            return True
+        except Exception as e:
+            log("[boot] 主动显示窗口第 %d 次失败：%s: %s" % (i + 1, type(e).__name__, e))
+    log("[boot] ✘ 主动显示窗口连续 5 次失败，窗口可能是隐藏状态")
+    return False
+
+
+def _stamp_assets():
+    """给 index.html 里的 css/js 引用打上 ?v=VERSION，破掉 WebView2 的静态缓存。
+
+    pywebview 会把 web/ 当静态站点伺服，style.css / app.js 会被 WebView2 缓存；
+    以前改完前端重启面板看不到变化，就是被旧缓存顶掉了。每次发版 bump VERSION 即可。
+    """
+    try:
+        with open(INDEX_HTML, encoding="utf-8") as f:
+            html = f.read()
+        new = re.sub(r'(href="style\.css)(\?v=[0-9A-Za-z.\-]+)?"',
+                     r'\1?v=%s"' % VERSION, html)
+        new = re.sub(r'(src="app\.js)(\?v=[0-9A-Za-z.\-]+)?"',
+                     r'\1?v=%s"' % VERSION, new)
+        if new != html:
+            with open(INDEX_HTML, "w", encoding="utf-8") as f:
+                f.write(new)
+            log("[boot] 前端资源版本戳 -> v%s" % VERSION)
+        else:
+            log("[boot] 前端资源版本戳已是 v%s" % VERSION)
+    except Exception:
+        log("[boot] ✘ 资源版本戳失败\n" + traceback.format_exc())
+
+
+def main():
+    log("=" * 60)
+    log("[boot] workmom HTML 面板 v%s 启动 · python=%s" % (VERSION, sys.version.split()[0]))
+    if not os.path.exists(INDEX_HTML):
+        log("[boot] ✘ 找不到 %s" % INDEX_HTML)
+        raise SystemExit(2)
+    _stamp_assets()
+    try:
+        os.makedirs(WEBVIEW_DATA, exist_ok=True)
+    except Exception:
+        pass
+
+    import webview
+
+    api = Api()
+    x, y, w, h = load_geom()
+    log("[boot] 保存的窗口几何 x=%s y=%s w=%s h=%s" % (x, y, w, h))
+    # x/y 为 -1 表示"没存过"，改成具体居中坐标：把 -1 交给 WinForms 会导致
+    # Location=(-1,-1) 且窗口不显示（实测 IsWindowVisible=False）
+    sw, sh = _screen_size()
+    w = min(int(w or 1300), max(1000, sw - 80))
+    h = min(int(h or 880), max(600, sh - 100))
+    if x is None or y is None or int(x) < 0 or int(y) < 0:
+        x = max(20, (sw - w) // 2)
+        y = max(20, (sh - h) // 3)
+    x, y = int(x), int(y)
+    log("[boot] 实际窗口位置 x=%s y=%s w=%s h=%s（屏幕 %sx%s）" % (x, y, w, h, sw, sh))
+
+    window = webview.create_window(
+        "workmom · 账号面板 %s" % VERSION,
+        url=INDEX_HTML,
+        js_api=api,
+        width=w, height=h, x=x, y=y,
+        min_size=(1000, 600),
+        resizable=True,
+        background_color="#f4f5f7",
+        text_select=False,
+    )
+
+    def _on_closed():
+        api.closed = True
+        _WIN["w"] = None
+        # 0.8.7：pywebview 在 closed 回调里取 window.x/y/width/height 时，底层
+        # get_position(self.uid) 已经返回 None（窗口销毁了），直接解包必炸
+        # 「cannot unpack non-iterable NoneType」。改成逐项取、取不到回落上次缓存。
+        try:
+            g = dict(_WIN.get("geom") or {})
+            for k in ("x", "y", "width", "height"):
+                try:
+                    v = getattr(window, k, None)
+                except Exception:
+                    v = None
+                if isinstance(v, (tuple, list)):
+                    v = v[0] if v else None
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    continue
+                g[k] = int(v)
+            if all(k in g for k in ("x", "y", "width", "height")):
+                api.save_geom(g["x"], g["y"], g["width"], g["height"])
+                log("[boot] 窗口关闭，几何已保存 %s" % g)
+            else:
+                log("[boot] 窗口已销毁，几何取不到，沿用上次缓存 %s" % (g or "无"))
+        except Exception:
+            log("[boot] 几何保存失败（已忽略，不影响退出）\n" + traceback.format_exc())
+
+    def _on_loaded():
+        log("[boot] 页面已加载")
+        _WIN["w"] = window
+        # 兜底显示：日志能证明窗口是否真的可见，避免"启动了却看不见"
+        threading.Thread(target=_ensure_visible, args=(window, " (loaded)"), daemon=True).start()
+        threading.Thread(target=_geom_sampler, args=(window,), daemon=True).start()
+        # 页面就绪后立刻在后台拉一次最新数据；前端先渲染缓存快照，不会白等 10 秒
+        threading.Timer(0.4, lambda: start_refresh("boot")).start()
+
+    try:
+        window.events.closed += _on_closed
+        window.events.loaded += _on_loaded
+    except Exception:
+        log("[boot] 事件挂载失败\n" + traceback.format_exc())
+
+    threading.Thread(target=_watchdog, args=(window, api), daemon=True).start()
+
+    debug = os.environ.get("WORKMOM_PANEL_DEBUG") == "1"
+    # 远程调试端口只在自检时开（tools/cdp_probe.py 用），平时不开
+    if _CDP_PORT.isdigit():
+        try:
+            import webview as _wv
+            _wv.settings["REMOTE_DEBUGGING_PORT"] = int(_CDP_PORT)
+            log("[boot] CDP 远程调试端口已开: %s" % _CDP_PORT)
+        except Exception:
+            log("[boot] CDP 端口设置失败\n" + traceback.format_exc())
+    try:
+        webview.start(gui="edgechromium", debug=debug,
+                      private_mode=False, storage_path=WEBVIEW_DATA)
+    except Exception:
+        log("[boot] ✘ webview.start 失败\n" + traceback.format_exc())
+        raise
+    log("[boot] 退出")
+
+
+_PANEL_LOCK = None
+
+
+def _single_instance_guard():
+    """新面板自己的单实例锁（0.8.6）。
+
+    以前只有旧 Tk 面板有锁，新面板没有：双击两次图标、或者开机脚本和手动各拉
+    一次，就会同时挂两个 HTML 窗口——和"两个框体又消失"是同一类症状。
+    这里用独立互斥体名，和旧面板的 Local\\workmom_dashboard_panel 互不干扰。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.restype = wintypes.HANDLE
+        k.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        h = k.CreateMutexW(None, False, "Local\\workmom_panel_html")
+        if not h:
+            return True
+        if ctypes.get_last_error() == 183:          # ERROR_ALREADY_EXISTS
+            return None
+        return h
+    except Exception:
+        return True
+
+
+if __name__ == "__main__":
+    _PANEL_LOCK = _single_instance_guard()
+    if _PANEL_LOCK is None:
+        log("[boot] 已有面板实例在运行，本次启动自动退出")
+        sys.exit(0)
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        log("[boot] ✘ 启动崩了\n" + traceback.format_exc())
+        raise

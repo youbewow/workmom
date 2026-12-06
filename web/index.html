@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>workmom · 账号面板</title>
+<link rel="stylesheet" href="style.css?v=0.8.8">
+</head>
+<body>
+
+<!-- ============================= 顶部标题栏 ============================= -->
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">wm</span>
+    <span class="title">workmom<span class="ver" id="app-ver">0.8.8</span></span>
+  </div>
+  <div class="topmid">
+    <span id="now-acct" class="now">正在读登录态…</span>
+    <span id="now-model" class="model">当前模型 —</span>
+  </div>
+  <div class="topbtns">
+    <button id="btn-refresh" class="btn primary">立即刷新</button>
+    <button id="btn-claim" class="btn claim" title="一键领取所有账号的今日签到积分（已领过的自动跳过，不问直接跑）">领积分</button>
+    <button id="btn-dist" class="btn">积分分布</button>
+    <div class="menu-wrap">
+      <button id="btn-more" class="btn">更多 ▾</button>
+      <div id="more-menu" class="menu" hidden>
+        <div class="menu-sec">逐号动作</div>
+        <button class="mi" data-act="claim">领今日积分</button>
+        <button class="mi" data-act="growth">成长中心（抽奖/任务/盲盒/首喵）</button>
+        <button class="mi" data-act="cat_depart">派喵喵旅行 + 到站领奖</button>
+        <button class="mi" data-act="cat_claim">只领喵喵奖励</button>
+        <button class="mi" data-act="keepchat">逐号保活（发一条固定消息）</button>
+        <div class="menu-sec">模型</div>
+        <button class="mi" data-act="models">模型清单</button>
+        <button class="mi" data-act="refresh_models">刷新模型目录 + 探活</button>
+        <button class="mi" data-act="model_check">模型体检（不换当前模型）</button>
+        <div class="menu-sec">报表</div>
+        <button class="mi" data-act="credit_daily">每日积分消耗（7 天）</button>
+        <button class="mi" data-act="token_stats">Token 用量（30 天）</button>
+        <button class="mi" data-act="credit_summary">积分汇总（按账号）</button>
+        <button class="mi" data-act="dist">积分到期分布</button>
+        <div class="menu-sec">运维</div>
+        <button class="mi" data-act="sweep">额度巡检</button>
+        <button class="mi" data-act="sweep_hard">额度巡检（硬探，忽略失败节流）</button>
+        <button class="mi" data-act="restart_wb">重启 WorkBuddy</button>
+        <button class="mi" data-act="oauth">无感登录新号</button>
+        <button class="mi" data-act="settings">省钱与自动设置…</button>
+        <button class="mi" data-act="log">面板日志</button>
+      </div>
+    </div>
+    <button id="btn-top" class="btn" title="窗口置顶">置顶</button>
+    <!-- 0.8.6：旧 Tk 面板入口下线（新旧不再并存，避免同号两边同时探活 / 双框体）。
+         dashboard.py 文件本体保留可随时回退：需要时直接跑 run_panel.vbs 即可，
+         它自己带命名互斥体单实例锁，重复点也只会有一个窗口。 -->
+  </div>
+</header>
+
+<!-- ============================= 统计条 ============================= -->
+<section class="stats" id="stats">
+  <div class="stat"><b id="s-exp1">—</b><i>24h 内到期</i></div>
+  <div class="stat"><b id="s-exp7">—</b><i>7 天内到期</i></div>
+  <div class="stat"><b id="s-total">—</b><i>积分总额</i></div>
+  <div class="stat"><b id="s-ok">—</b><i>可用账号</i></div>
+  <div class="stat"><b id="s-limited">—</b><i>限流中</i></div>
+  <div class="stat"><b id="s-exhausted">—</b><i>额度耗尽</i></div>
+  <div class="stat"><b id="s-quota">—</b><i>当前额度</i></div>
+  <div class="stat"><b id="s-claim">—</b><i>今日签到</i></div>
+  <div class="stat"><b id="s-usage">—</b><i>累计消耗</i></div>
+  <div class="stat"><b id="s-req">—</b><i>请求数</i></div>
+  <div class="stat"><b id="s-relay">—</b><i>反代</i></div>
+</section>
+
+<!-- ============================= 账号表 ============================= -->
+<section class="tablewrap">
+  <div class="scroll" id="acct-scroll">
+    <table class="grid" id="acct-table">
+      <thead>
+        <tr>
+          <th style="width:172px">账号</th>
+          <th style="width:104px">余额</th>
+          <th style="width:158px">积分最近到期</th>
+          <th style="width:98px">累计消耗</th>
+          <th style="width:74px">请求数</th>
+          <th style="width:86px">用过模型</th>
+          <th style="width:78px">积分占比</th>
+          <th style="width:86px">状态</th>
+          <th style="width:98px">模型额度</th>
+          <th style="width:94px">限流解除</th>
+          <th style="width:98px">今日签到</th>
+          <th style="width:94px">探险</th>
+          <th style="width:98px">套餐到期</th>
+          <th style="width:78px">体检</th>
+        </tr>
+      </thead>
+      <tbody id="acct-body"></tbody>
+    </table>
+    <div class="empty" id="acct-empty">正在加载…</div>
+  </div>
+</section>
+
+<!-- ============================= 模型表 ============================= -->
+<section class="tablewrap half">
+  <div class="scroll" id="model-scroll">
+    <table class="grid" id="model-table">
+      <thead>
+        <tr>
+          <th style="width:44px"></th>
+          <th style="width:260px">模型</th>
+          <th style="width:104px">使用号数</th>
+          <th>谁在用</th>
+          <th style="width:110px">消耗积分</th>
+          <th style="width:84px">请求数</th>
+        </tr>
+      </thead>
+      <tbody id="model-body"></tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ============================= 状态栏 ============================= -->
+<footer class="foot">
+  <span id="status-main" class="status">就绪</span>
+  <span id="foot-info" class="footinfo"></span>
+  <span id="auto-info" class="footinfo auto">自动刷新 —</span>
+</footer>
+
+<!-- ============================= 悬浮提示 / 弹窗 / toast ============================= -->
+<div id="tip" class="tip" hidden></div>
+
+<div id="modal-mask" class="mask" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <span id="modal-title">积分到期分布</span>
+      <button id="modal-close" class="x">×</button>
+    </div>
+    <div id="modal-body" class="modal-body"></div>
+  </div>
+</div>
+
+<div id="toast-wrap" class="toast-wrap"></div>
+
+<script src="app.js?v=0.8.8"></script>
+</body>
+</html>
