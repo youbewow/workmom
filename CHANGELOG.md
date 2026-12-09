@@ -33,7 +33,12 @@ AIGC:
 - 再 `relay_connect("dsh")` 写入 `wb` 组，回读校验全绿：provider wb / baseURL / apiKeyEnv / api / refs / YAML 可解析 / providers 命中，共 7 项。
 - 新备份：`dsh_cordis.patch.yml_20261210-013926.bak`、`dsh_.credentials.yaml_20261210-013926.bak`。
 
-**四、已知**
+**四、模型点名真正生效（server.py `resolve_model`）**
+- 原来 `resolve_model` 只认请求头 `X-WM-Model`，请求体 `model` 排在「面板模型 + fallback」之后，等于摆设：拿三个模型名实测，返回的 `model` 全是面板当前那个 `kimi-k3.1-pro`，WB 组写三个名字本来会白写。
+- 改成三级优先：`X-WM-Model` → 请求体 `model`（过得了 `_pick_name`、且没被 `_model_known_dead` 确认下线，就用它）→ 面板模型。白名单外的名字（`claude-sonnet-4-5`、`gpt-5-codex`、乱写）`_pick_name` 返回空串，照旧回落面板模型。
+- 重启反代（18793）后实测：`kimi-k3.1-pro` / `deepseek-v4.1-flash` / `glm-5.3` 各自返回自己的 `model`，响应头 `X-WM-Model-Used` 一致；三个不认识的名字仍走面板模型，降级链没破。
+
+**五、已知**
 - 反代当前模型表里没有 `GLM-5.4`（最高到 `glm-5.3`，另有 `glm-5.3-flash` / `glm-5.3-flashx` / `glm-5.2`），WB 组先落 `glm-5.3`；要换只改 `RELAY_WB_MODELS` 一行。
 
 ## 0.8.14 — 2026-12-10

@@ -650,8 +650,14 @@ def _model_known_dead(model, max_age=1800):
 
 
 def resolve_model(hdr_model=None, req_model=None):
-    """模型归属：面板选定的模型优先（与账号完全无关）；
-    客户端想临时覆盖可带请求头 X-WM-Model: <模型名>，其次才看请求体 model。
+    """模型归属（0.8.16 起改成三级优先，面板模型退到最后一级）：
+    1. 请求头 `X-WM-Model: <模型名>` —— 客户端临时覆盖，优先级最高；
+    2. 请求体 `model` —— 只要过得了 `_pick_name`（本机白名单认得）且没被确认下线，
+       就用它。DSH / ZCode / Codex 里那个「WB」组挂的 kimi-k3.1-pro /
+       deepseek-v4.1-flash / glm-5.3 就是靠这一条真正按名字干活的；
+       Claude Code 传的 claude-sonnet-4-5、Codex 传的 gpt-5-codex 这类白名单不认识的
+       名字，`_pick_name` 返回空串，自动落到第 3 级，不会被当成废名丢掉；
+    3. 面板选定的模型（与账号完全无关）。
 
     自愈：面板锁在一个「已被确认下线」的模型上时直接跳过，改用 default_model /
     fallback_models 里还活着的那个 —— 守护没跑也不会再全员 11102。
@@ -659,6 +665,9 @@ def resolve_model(hdr_model=None, req_model=None):
     hdr = _pick_name(hdr_model)
     if hdr:
         return hdr
+    req = _pick_name(req_model)
+    if req and not _model_known_dead(req):
+        return req
     panel = _pick_name(_active_model())
     if panel and not _model_known_dead(panel):
         return panel
