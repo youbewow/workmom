@@ -104,6 +104,12 @@ window.__push = function (payload) {
       // 批2：后台动作的结果回来了
       ACT = false;
       setActionUI(false);
+      // 一键反代：后台接入/断开跑完了，解锁卡片并按最新状态重画
+      if (String(payload.key || "").indexOf("relay_") === 0) {
+        RELAY_BUSY = "";
+        var rmask = $("relay-mask");
+        if (rmask && !rmask.hidden) loadRelay();
+      }
       var ok = !!payload.ok;
       if (payload.msg) {
         setStatus((ok ? "✔ " : "✘ ") + payload.msg, ok ? "ok" : "err");
@@ -312,6 +318,35 @@ function bindUI() {
   if (bc) bc.addEventListener("click", function () { runAction("claim"); });
   $("btn-dist").addEventListener("click", showDist);
   bindMenu();
+  // 一键反代：顶部按钮弹工具卡片层，卡片上的按钮走事件委托（卡片是动态渲染的）
+  var br = $("btn-relay");
+  if (br) br.addEventListener("click", openRelay);
+  var rcl = $("relay-close");
+  if (rcl) rcl.addEventListener("click", closeRelay);
+  var rmask = $("relay-mask");
+  if (rmask) rmask.addEventListener("click", function (ev) {
+    if (ev.target === rmask) closeRelay();
+  });
+  var rcards = $("relay-cards");
+  if (rcards) rcards.addEventListener("click", function (ev) {
+    var b = ev.target.closest("button[data-relay]");
+    if (b) {
+      ev.stopPropagation();
+      if (!b.disabled) relayDo(b.dataset.relay, b.dataset.op);
+      return;
+    }
+    var card = ev.target.closest(".rcard");
+    if (!card) return;
+    var key = card.getAttribute("data-card");
+    var t = null;
+    ((RELAY && RELAY.targets) || []).forEach(function (x) { if (x.key === key) t = x; });
+    if (!t) return;
+    if (t.connected) {
+      toast(t.name + " 已接入 " + (t.base_url || "") + "，要还原就点「断开还原」", "warn", 7000);
+      return;
+    }
+    relayDo(key, "on");   // 未接入：点卡片直接接入
+  });
   // 0.8.6：btn-old 入口已下线（新旧面板不并存）。旧面板 dashboard.py 仍保留，
   // 需要回退时直接跑 D:\workmom\run_panel.vbs，它自带单实例锁。
   $("modal-close").addEventListener("click", closeModal);
@@ -425,8 +460,138 @@ function closeModal() {
 // 兜底：任何残留遮罩都能用 Esc 关掉
 function forceCloseAll() {
   closeModal();
+  closeRelay();
   var t = $("toast");
   if (t) { t.classList.remove("on"); t.style.display = "none"; }
+}
+
+/* ------------------------------------------------------------ 一键反代
+   点顶部「一键反代」→ 弹工具卡片（ZCode / DSH / Claude Code / Codex CLI）。
+   未接入的点卡片直接接入；已接入的给「断开还原」，按状态记录精确回滚。 */
+var RELAY = null;       // 最近一次 relay_targets 的返回
+var RELAY_BUSY = "";    // 正在接入/断开的工具 key（防连点）
+
+function openRelay() {
+  var m = $("relay-mask");
+  if (!m) return;
+  m.hidden = false;
+  m.removeAttribute("hidden");
+  m.style.display = "flex";
+  m.style.pointerEvents = "auto";
+  $("relay-sub").textContent = "正在读取各工具接入状态…";
+  $("relay-cards").innerHTML = "";
+  loadRelay();
+}
+
+function closeRelay() {
+  var m = $("relay-mask");
+  if (!m) return;
+  m.hidden = true;
+  m.setAttribute("hidden", "hidden");
+  m.style.display = "none";
+  m.style.pointerEvents = "none";
+}
+
+function loadRelay() {
+  if (!API || !API.relay_targets) {
+    $("relay-sub").textContent = "面板桥没就绪（pywebview.api 不在），刷新一下或看日志";
+    return;
+  }
+  API.relay_targets().then(function (res) {
+    if (!res || res.ok === false) {
+      $("relay-sub").textContent = "读状态失败：" + ((res && (res.error || res.msg)) || "未知原因");
+      return;
+    }
+    RELAY = res;
+    renderRelay();
+  }).catch(function (e) {
+    pushLog("[relay] 读状态异常 " + (e && e.stack ? e.stack : e));
+    $("relay-sub").textContent = "读状态异常：" + e;
+  });
+}
+
+function renderRelay() {
+  var d = RELAY || {};
+  var ts = d.targets || [];
+  var on = 0;
+  ts.forEach(function (t) { if (t.connected) on++; });
+  var alive = d.port_alive
+    ? '<span class="on">已监听</span>'
+    : '<span class="off">未监听（接入时自动拉起）</span>';
+  $("relay-sub").innerHTML = "反代 <b>" + esc(d.base || "—") + "</b> · 端口 <b>" +
+    esc(String(d.port || "")) + "</b> " + alive +
+    " · 已接入 <b>" + on + "</b>/" + ts.length +
+    " · 备份目录 <b>" + esc(d.backup_dir || "") + "</b>";
+
+  if (!ts.length) {
+    $("relay-cards").innerHTML = '<div class="rc-note">没有可接入的目标</div>';
+    return;
+  }
+  var html = [];
+  ts.forEach(function (t) {
+    var k = esc(t.key);
+    var busy = RELAY_BUSY && RELAY_BUSY === t.key;
+    var cls = t.connected ? "on" : (t.exists === false ? "bad" : "off");
+    var badge = t.connected
+      ? '<span class="rc-badge on">已接入</span>'
+      : (t.exists === false
+          ? '<span class="rc-badge bad">未安装</span>'
+          : '<span class="rc-badge off">未接入</span>');
+    var url = t.connected && t.base_url
+      ? '<div class="rc-url">' + esc(t.base_url) + "</div>"
+      : '<div class="rc-url none">未接入（没有写 base_url）</div>';
+    var note = [];
+    if (t.path) note.push("配置：" + t.path);
+    if (t.note) note.push(t.note);
+    if (t.backup_at) note.push("上次备份：" + t.backup_at);
+
+    var acts = [];
+    if (t.connected) {
+      acts.push('<button class="undo" data-relay="' + k + '" data-op="off"' +
+                (busy ? " disabled" : "") + ">断开还原</button>");
+      acts.push('<button class="go" data-relay="' + k + '" data-op="on"' +
+                (busy ? " disabled" : "") + ">重新写入</button>");
+    } else {
+      acts.push('<button class="go" data-relay="' + k + '" data-op="on"' +
+                (busy ? " disabled" : "") + ">" + (busy ? "接入中…" : "接入反代") + "</button>");
+    }
+    html.push('<div class="rcard ' + cls + '" data-card="' + k + '">' +
+      '<div class="rc-top"><span class="rc-name">' + esc(t.name || t.key) + "</span>" + badge + "</div>" +
+      url +
+      '<div class="rc-note">' + esc(note.join(" · ")) + "</div>" +
+      '<div class="rc-acts">' + acts.join("") + "</div>" +
+      "</div>");
+  });
+  $("relay-cards").innerHTML = html.join("");
+}
+
+function relayDo(key, op) {
+  if (RELAY_BUSY) { toast("上一个还在跑，等它回来", "warn"); return; }
+  var t = null;
+  ((RELAY && RELAY.targets) || []).forEach(function (x) { if (x.key === key) t = x; });
+  if (!t) return;
+  var fn = op === "off" ? API.relay_disconnect : API.relay_connect;
+  if (!fn) { toast("面板桥没有这个方法", "err"); return; }
+  RELAY_BUSY = key;
+  renderRelay();
+  setStatus((op === "off" ? "正在断开还原 " : "正在接入反代 ") + (t.name || key) + "…", "warn");
+  fn(key).then(function (res) {
+    if (!res || res.ok === false) {
+      RELAY_BUSY = "";
+      renderRelay();
+      var m = (res && (res.error || res.msg)) || "未知原因";
+      setStatus("没启动：" + m, "err");
+      toast("没启动：" + m, "err", 8000);
+      return;
+    }
+    // 真正的结果由后台 __push(action) 推回来，那边统一收尾并刷新卡片
+    setStatus(res.msg || "已开始…", "warn");
+  }).catch(function (e) {
+    RELAY_BUSY = "";
+    renderRelay();
+    pushLog("[relay] " + op + " 异常 " + (e && e.stack ? e.stack : e));
+    setStatus("反代动作异常：" + e, "err");
+  });
 }
 
 function showDist() {

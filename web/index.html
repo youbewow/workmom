@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>workmom · 账号面板</title>
-<link rel="stylesheet" href="style.css?v=0.8.13">
+<link rel="stylesheet" href="style.css?v=0.8.14">
 </head>
 <body>
 
@@ -12,13 +12,14 @@
 <header class="topbar">
   <div class="brand">
     <span class="logo">wm</span>
-    <span class="title">workmom<span class="ver" id="app-ver">0.8.13</span></span>
+    <span class="title">workmom<span class="ver" id="app-ver">0.8.14</span></span>
   </div>
   <div class="topmid">
     <span id="now-acct" class="now">正在读登录态…</span>
     <span id="now-model" class="model">当前模型 —</span>
   </div>
   <div class="topbtns">
+    <button id="btn-relay" class="btn relay" title="一键反代：给 ZCode / DSH / Claude Code / Codex CLI 自动接上本地反代">一键反代</button>
     <button id="btn-refresh" class="btn primary">立即刷新</button>
     <button id="btn-claim" class="btn claim" title="一键领取所有账号的今日签到积分（已领过的自动跳过，不问直接跑）">领积分</button>
     <button id="btn-dist" class="btn">积分分布</button>
@@ -128,6 +129,18 @@
 <!-- ============================= 悬浮提示 / 弹窗 / toast ============================= -->
 <div id="tip" class="tip" hidden></div>
 
+<!-- ============================= 一键反代：工具选择层 ============================= -->
+<div id="relay-mask" class="mask" hidden>
+  <div class="modal relay-modal">
+    <div class="modal-head">
+      <span class="relay-title">一键反代 · 选个工具接上</span>
+      <button id="relay-close" class="x">×</button>
+    </div>
+    <div class="relay-sub" id="relay-sub">正在读取各工具接入状态…</div>
+    <div id="relay-cards" class="relay-cards"></div>
+  </div>
+</div>
+
 <div id="modal-mask" class="mask" hidden>
   <div class="modal">
     <div class="modal-head">
@@ -140,6 +153,6 @@
 
 <div id="toast-wrap" class="toast-wrap"></div>
 
-<script src="app.js?v=0.8.13"></script>
+<script src="app.js?v=0.8.14"></script>
 </body>
 </html>

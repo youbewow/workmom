@@ -790,3 +790,750 @@ def set_flag(key, val):
     if key not in mapping:
         return {"ok": False, "error": "未知开关：%s" % key}
     return set_config(mapping[key], val)
+
+
+# ---------------------------------------------------------------- 13. 一键反代（ZCode / DSH / Claude Code / Codex CLI）
+#
+# 设计要点（0.8.14）：
+# 1) 写前必备份：原文件整份拷到 data/relay_backup/<工具名>_<文件名>_<时间戳>.bak，
+#    同时落 relay_state.json 记账（原路径 / 备份路径 / 写入前 sha256 / 写入后 sha256），
+#    "断开还原"就靠这份账精确回滚，绝不靠猜。
+# 2) 一律用 WM._atomic_write 落盘，避免和 server / guard 抢同一个句柄写坏配置。
+# 3) 写完立刻回读校验，校验结论跟着返回给面板，不校验不算成功。
+# 4) 已有 provider / 配置项一个字节都不动：DSH 走文本级插入（保住原有注释与缩进），
+#    ZCode / Claude 走结构化 patch（只追加、只改 env 两个键），Codex 走文本追加。
+import hashlib
+import re
+import socket
+import urllib.request
+
+RELAY_BAK_DIR = os.path.join(DATADIR, "relay_backup")
+RELAY_STATE_FILE = os.path.join(RELAY_BAK_DIR, "relay_state.json")
+RELAY_PROVIDER_ID = "workmom"
+RELAY_PROVIDER_NAME = "workmom 本地反代"
+RELAY_ENV_KEY = "WORKMOM_RELAY_API_KEY"
+# server.py 入站完全不读 Authorization / x-api-key（历史取证已确认），这里只是占位值
+RELAY_TOKEN = "wb-workmom"
+
+
+def _relay_port():
+    try:
+        return int((WM.cfg() or {}).get("relay_port") or 18793)
+    except Exception:
+        return 18793
+
+
+def _relay_base():
+    return "http://127.0.0.1:%d" % _relay_port()
+
+
+def _relay_alive(port=None):
+    port = int(port or _relay_port())
+    s = socket.socket()
+    s.settimeout(0.6)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _ensure_relay(wait=25):
+    """接入前确保反代在听：没听就复用 run_relay.vbs 后台拉起（和 start_all 一个路子）。"""
+    port = _relay_port()
+    if _relay_alive(port):
+        return True, "反代 %d 已在监听" % port
+    vbs = os.path.join(BASE, "run_relay.vbs")
+    bat = os.path.join(BASE, "run_relay.bat")
+    try:
+        if os.path.exists(vbs):
+            subprocess.Popen(["wscript.exe", "//nologo", vbs], cwd=BASE,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=0x08000000)
+            how = "run_relay.vbs"
+        elif os.path.exists(bat):
+            subprocess.Popen(["cmd", "/c", bat], cwd=BASE,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=0x00000008)
+            how = "run_relay.bat"
+        else:
+            return False, "找不到 run_relay.vbs / run_relay.bat，无法自动拉起反代"
+    except Exception as e:
+        return False, "拉起反代失败：%s" % e
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        if _relay_alive(port):
+            return True, "反代 %d 已自动拉起（%s，%.1fs）" % (port, how, time.time() - t0)
+        time.sleep(0.5)
+    return False, "已用 %s 拉起，但 %d 秒内 %d 端口仍未监听" % (how, wait, port)
+
+
+def _relay_models(limit=8):
+    """模型清单优先取反代真实 /v1/models，取不到再退回面板当前模型，最后才用默认模型。"""
+    ids = []
+    src = "反代 /v1/models"
+    try:
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with op.open(_relay_base() + "/v1/models", timeout=5) as r:
+            obj = json.loads(r.read().decode("utf-8", "replace"))
+        if isinstance(obj, dict):
+            for it in (obj.get("data") or []):
+                if isinstance(it, dict) and it.get("id"):
+                    ids.append(str(it["id"]))
+    except Exception:
+        ids = []
+    if not ids:
+        src = "面板当前模型"
+        try:
+            m = WM.active_model()
+            if m:
+                ids = [str(m)]
+        except Exception:
+            ids = []
+    if not ids:
+        src = "config 默认模型"
+        ids = [str((WM.cfg() or {}).get("default_model") or "kimi-k3.1-pro")]
+    return ids[:limit], src
+
+
+# ---- 文件读写 / 备份 / 记账 ----
+def _read_raw_text(path):
+    """按字节读后再 utf-8 解码：BOM 会以 \\ufeff 留在首字符，写回时原样保留，不擅自去掉。"""
+    with open(path, "rb") as f:
+        return f.read().decode("utf-8", "replace")
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+def _json_indent(text, dflt=2):
+    for ln in (text or "").splitlines()[1:8]:
+        if ln.strip():
+            n = len(ln) - len(ln.lstrip(" "))
+            if n:
+                return n
+    return dflt
+
+
+def _relay_state_read():
+    d = {}
+    try:
+        with open(RELAY_STATE_FILE, encoding="utf-8-sig") as f:
+            d = json.load(f) or {}
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    if not isinstance(d.get("tools"), dict):
+        d["tools"] = {}
+    return d
+
+
+def _relay_state_write(d):
+    os.makedirs(RELAY_BAK_DIR, exist_ok=True)
+    WM._atomic_write(RELAY_STATE_FILE, json.dumps(d, ensure_ascii=False, indent=2))
+
+
+def _sha(raw):
+    return hashlib.sha256(raw or b"").hexdigest()
+
+
+def _relay_write(tool, path, new_text, recs):
+    """备份 → 原子写 → 记一笔（返回备份文件路径）。"""
+    os.makedirs(RELAY_BAK_DIR, exist_ok=True)
+    raw_before = None
+    bak = ""
+    existed = os.path.exists(path)
+    if existed:
+        with open(path, "rb") as f:
+            raw_before = f.read()
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        stem = "%s_%s_%s.bak" % (tool, os.path.basename(path), ts)
+        bak = os.path.join(RELAY_BAK_DIR, stem)
+        n = 1
+        while os.path.exists(bak):
+            bak = os.path.join(RELAY_BAK_DIR, "%s.%d" % (stem, n))
+            n += 1
+        with open(bak, "wb") as f:
+            f.write(raw_before)
+            f.flush()
+            os.fsync(f.fileno())
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    WM._atomic_write(path, new_text)
+    with open(path, "rb") as f:
+        raw_after = f.read()
+    recs.append({"path": path, "backup": bak, "existed": bool(existed),
+                 "before_sha": _sha(raw_before), "after_sha": _sha(raw_after),
+                 "before_size": len(raw_before or b""), "after_size": len(raw_after)})
+    return bak
+
+
+def _target_defs():
+    home = os.path.expanduser("~")
+    return [
+        {"key": "zcode", "name": "ZCode",
+         "path": os.path.join(home, ".zcode", "v2", "provider_config.json"),
+         "how": "config.providerConfigRules.providerRules[] 追加 workmom，providerOrder 末尾加 workmom"},
+        {"key": "dsh", "name": "DSH",
+         "path": os.path.join(home, ".dsh", "profiles", "desktop", "cordis.patch.yml"),
+         "how": "llm-pi-ai 的 providers 下文本级插入 workmom（api=openai-completions），凭据写 .credentials.yaml 的 refs"},
+        {"key": "claude", "name": "Claude Code",
+         "path": os.path.join(home, ".claude", "settings.json"),
+         "how": "settings.json 的 env 写 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN"},
+        {"key": "codex", "name": "Codex CLI",
+         "path": os.path.join(home, ".codex", "config.toml"),
+         "how": "config.toml 追加 [model_providers.workmom] 段"},
+    ]
+
+
+def _target_of(key):
+    key = str(key or "").strip().lower()
+    for t in _target_defs():
+        if t["key"] == key:
+            return t
+    return None
+
+
+# ---- DSH：文本级插入 ----
+def _dsh_paths():
+    home = os.path.expanduser("~")
+    return (os.path.join(home, ".dsh", "profiles", "desktop", "cordis.patch.yml"),
+            os.path.join(home, ".dsh", ".credentials.yaml"))
+
+
+def _dsh_block(text):
+    """取出 workmom provider 这一块的原文（含首行与换行），遇到缩进 <=6 的下一个键就截断。"""
+    m = re.search(r"(?m)^      %s:[ \t]*$" % re.escape(RELAY_PROVIDER_ID), text or "")
+    if not m:
+        return ""
+    buf = [m.group(0) + "\n"]
+    for ln in (text or "")[m.end():].splitlines(True):
+        s = ln.rstrip("\r\n")
+        if s.strip():
+            ind = len(s) - len(s.lstrip(" "))
+            if ind <= 6:
+                break
+        buf.append(ln)
+    return "".join(buf).rstrip("\r\n") + "\n"
+
+
+def _dsh_insert_provider(text, block):
+    lines = text.splitlines(True)
+    pi = -1
+    for i, ln in enumerate(lines):
+        s = ln.rstrip("\r\n")
+        if s.strip() == "providers:" and (len(s) - len(s.lstrip(" "))) == 4:
+            pi = i
+            break
+    if pi < 0:
+        raise ValueError("cordis.patch.yml 里没找到 llm-pi-ai 的 providers: 段（缩进 4 空格）")
+    end = len(lines)
+    for j in range(pi + 1, len(lines)):
+        s = lines[j].rstrip("\r\n")
+        if not s.strip():
+            continue
+        if (len(s) - len(s.lstrip(" "))) <= 4:
+            end = j
+            break
+    k = end
+    while k > pi + 1 and not lines[k - 1].strip():
+        k -= 1
+    head = list(lines[:k])
+    tail = list(lines[k:])
+    if head and not head[-1].endswith("\n"):
+        head[-1] = head[-1] + "\n"
+    return "".join(head) + block + "".join(tail)
+
+
+def _dsh_provider_block(models, base):
+    out = ["      %s:\n" % RELAY_PROVIDER_ID,
+           "        displayName: %s\n" % RELAY_PROVIDER_NAME,
+           "        apiKeyEnv: %s\n" % RELAY_ENV_KEY,
+           "        api: openai-completions\n",
+           "        baseURL: %s/v1\n" % base,
+           "        models:\n"]
+    for m in models:
+        out.append('          - id: "%s"\n' % m)
+        out.append('            name: "%s"\n' % m)
+    return "".join(out)
+
+
+def _cred_insert_ref(text, env_key, value):
+    """在 .credentials.yaml 的 refs: 段末尾追加一行；已有同名 key 则不动。"""
+    if re.search(r"(?m)^  %s:" % re.escape(env_key), text or ""):
+        return text, False
+    lines = text.splitlines(True)
+    ri = -1
+    for i, ln in enumerate(lines):
+        s = ln.rstrip("\r\n")
+        if s.strip() == "refs:" and (len(s) - len(s.lstrip(" "))) == 0:
+            ri = i
+            break
+    row = "  %s: %s\n" % (env_key, value)
+    if ri < 0:
+        new = text if (not text or text.endswith("\n")) else text + "\n"
+        if new and not new.endswith("\n"):
+            new += "\n"
+        return new + "refs:\n" + row, True
+    end = len(lines)
+    for j in range(ri + 1, len(lines)):
+        s = lines[j].rstrip("\r\n")
+        if not s.strip():
+            continue
+        if (len(s) - len(s.lstrip(" "))) == 0:
+            end = j
+            break
+    k = end
+    while k > ri + 1 and not lines[k - 1].strip():
+        k -= 1
+    head = list(lines[:k])
+    tail = list(lines[k:])
+    if head and not head[-1].endswith("\n"):
+        head[-1] = head[-1] + "\n"
+    return "".join(head) + row + "".join(tail), True
+
+
+def _verify_dsh(patch_path, creds_path, base):
+    chk = []
+    txt = _read_raw_text(patch_path)
+    ok_block = bool(_dsh_block(txt))
+    chk.append("patch 含 provider %s=%s" % (RELAY_PROVIDER_ID, "是" if ok_block else "否"))
+    ok_base = ("baseURL: %s/v1" % base) in txt
+    chk.append("patch baseURL=%s/v1=%s" % (base, "是" if ok_base else "否"))
+    ok_env = ("apiKeyEnv: %s" % RELAY_ENV_KEY) in txt
+    chk.append("patch apiKeyEnv=%s=%s" % (RELAY_ENV_KEY, "是" if ok_env else "否"))
+    ok_api = ("        api: openai-completions" in txt)
+    chk.append("patch api=openai-completions=%s" % ("是" if ok_api else "否"))
+    ctxt = _read_raw_text(creds_path) if os.path.exists(creds_path) else ""
+    ok_ref = bool(re.search(r"(?m)^  %s: \S" % re.escape(RELAY_ENV_KEY), ctxt))
+    chk.append("credentials.refs.%s=%s" % (RELAY_ENV_KEY, "是" if ok_ref else "否"))
+    try:
+        import yaml as _yaml   # 可选：装了 pyyaml 就再做一次结构级校验
+        obj = _yaml.safe_load(txt)
+        hit = False
+        for it in (obj or []):
+            if isinstance(it, dict) and it.get("id") == "llm-pi-ai":
+                hit = RELAY_PROVIDER_ID in (((it.get("config") or {}).get("providers")) or {})
+        chk.append("YAML 语法可解析=是；llm-pi-ai.providers 命中 workmom=%s" % ("是" if hit else "否"))
+        ok_block = ok_block and hit
+    except ImportError:
+        chk.append("YAML 结构校验=跳过（未安装 pyyaml）")
+    except Exception as e:
+        chk.append("YAML 解析失败=%s" % e)
+        ok_block = False
+    return (ok_block and ok_base and ok_env and ok_api and ok_ref), chk
+
+
+def _relay_connect_dsh(t):
+    patch, creds = _dsh_paths()
+    if not os.path.exists(patch):
+        return {"ok": False, "msg": "找不到 DSH 配置：%s" % patch}
+    base = _relay_base()
+    raw = _read_raw_text(patch)
+    if _dsh_block(raw):
+        return {"ok": True, "msg": "DSH 已有 workmom provider，未重复写入（baseURL %s/v1）" % base,
+                "fields": {"providerId": RELAY_PROVIDER_ID, "baseURL": base + "/v1"}, "verify": []}
+    models, src = _relay_models()
+    block = _dsh_provider_block(models, base)
+    new_patch = _dsh_insert_provider(raw, block)
+    recs = []
+    bak1 = _relay_write("dsh", patch, new_patch, recs)
+    crow = _read_raw_text(creds) if os.path.exists(creds) else "version: 1\nrecords: {}\n"
+    cnew, changed = _cred_insert_ref(crow, RELAY_ENV_KEY, RELAY_TOKEN)
+    bak2 = ""
+    if changed:
+        bak2 = _relay_write("dsh", creds, cnew, recs)
+    ok, chk = _verify_dsh(patch, creds, base)
+    fields = {"providerId": RELAY_PROVIDER_ID, "displayName": RELAY_PROVIDER_NAME,
+              "api": "openai-completions", "baseURL": base + "/v1",
+              "apiKeyEnv": RELAY_ENV_KEY, "models": models, "models_src": src,
+              "credentials": "refs.%s" % RELAY_ENV_KEY}
+    d = _relay_state_read()
+    d["tools"][t["key"]] = {"name": t["name"], "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "fields": fields, "files": recs}
+    _relay_state_write(d)
+    msg = ("DSH 接入%s：provider=workmom models=%s（来源 %s）｜备份 %s%s｜回读校验：%s"
+           % ("成功" if ok else "已写入但校验未全过", ",".join(models), src,
+              os.path.basename(bak1), (" / " + os.path.basename(bak2)) if bak2 else "",
+              "；".join(chk)))
+    return {"ok": ok, "msg": msg, "fields": fields, "verify": chk,
+            "backups": [b for b in (bak1, bak2) if b]}
+
+
+# ---- ZCode：结构化追加（不动已有 provider）----
+def _relay_connect_zcode(t):
+    path = t["path"]
+    if not os.path.exists(path):
+        return {"ok": False, "msg": "找不到 ZCode 配置：%s" % path}
+    txt = _read_raw_text(path)
+    zbom = "\ufeff" if txt.startswith("\ufeff") else ""
+    try:
+        obj = json.loads(txt.lstrip("\ufeff") or "{}")
+    except Exception as e:
+        return {"ok": False, "msg": "ZCode provider_config.json 解析失败：%s" % e}
+    cfgd = obj.get("config") if isinstance(obj.get("config"), dict) else {}
+    rules = ((cfgd.get("providerConfigRules") or {}).get("providerRules")) or []
+    ids = [r.get("providerId") for r in rules if isinstance(r, dict)]
+    base = _relay_base()
+    if RELAY_PROVIDER_ID in ids:
+        url = ""
+        for r in rules:
+            if isinstance(r, dict) and r.get("providerId") == RELAY_PROVIDER_ID:
+                url = ((r.get("config") or {}).get("api") or {}).get("baseUrl") or ""
+        return {"ok": True, "msg": "ZCode 已有 workmom provider，未重复写入（baseUrl %s）" % url,
+                "fields": {"providerId": RELAY_PROVIDER_ID, "baseUrl": url}, "verify": []}
+    models, src = _relay_models()
+    rule = {"providerId": RELAY_PROVIDER_ID,
+            "providerName": RELAY_PROVIDER_NAME,
+            "config": {"group": "standard-personal",
+                       "access": {"type": "api-key", "apiKey": RELAY_TOKEN},
+                       "api": {"type": "openai-chat-completions", "baseUrl": base + "/v1"},
+                       "personalModelIds": list(models),
+                       "modelOrder": list(models),
+                       "visibility": "visible"}}
+    rules.append(rule)
+    if not isinstance(cfgd.get("providerConfigRules"), dict):
+        cfgd["providerConfigRules"] = {}
+    cfgd["providerConfigRules"]["providerRules"] = rules
+    order = cfgd.get("providerOrder") if isinstance(cfgd.get("providerOrder"), list) else []
+    if RELAY_PROVIDER_ID not in order:
+        order.append(RELAY_PROVIDER_ID)
+    cfgd["providerOrder"] = order
+    obj["config"] = cfgd
+    ind = _json_indent(txt, 2)
+    new = zbom + json.dumps(obj, ensure_ascii=False, indent=ind) + "\n"
+    recs = []
+    bak = _relay_write("zcode", path, new, recs)
+    # 回读校验：结构可解析 + 新 provider 到位 + 老 provider 一个不少
+    chk = []
+    ok = True
+    try:
+        back = _read_json(path)
+        brules = (((back.get("config") or {}).get("providerConfigRules") or {}).get("providerRules")) or []
+        bids = [r.get("providerId") for r in brules if isinstance(r, dict)]
+        hit = RELAY_PROVIDER_ID in bids
+        chk.append("回读 providerRules 命中 %s=%s" % (RELAY_PROVIDER_ID, "是" if hit else "否"))
+        same = [i for i in ids if i in bids]
+        chk.append("原有 provider 保留 %d/%d" % (len(same), len(ids)))
+        burl = ""
+        for r in brules:
+            if isinstance(r, dict) and r.get("providerId") == RELAY_PROVIDER_ID:
+                burl = ((r.get("config") or {}).get("api") or {}).get("baseUrl") or ""
+        chk.append("回读 baseUrl=%s" % (burl or "空"))
+        border = (back.get("config") or {}).get("providerOrder") or []
+        chk.append("providerOrder 末尾=%s" % (border[-1] if border else "空"))
+        ok = bool(hit and same and burl == base + "/v1" and len(same) == len(ids))
+    except Exception as e:
+        chk.append("回读失败：%s" % e)
+        ok = False
+    fields = {"providerId": RELAY_PROVIDER_ID, "api.type": "openai-chat-completions",
+              "api.baseUrl": base + "/v1", "models": models, "models_src": src}
+    d = _relay_state_read()
+    d["tools"][t["key"]] = {"name": t["name"], "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "fields": fields, "files": recs}
+    _relay_state_write(d)
+    return {"ok": ok, "backups": [bak], "fields": fields, "verify": chk,
+            "msg": "ZCode 接入%s：baseUrl %s/v1 models=%s｜备份 %s｜回读校验：%s"
+                   % ("成功" if ok else "已写入但校验未全过", base, ",".join(models),
+                      os.path.basename(bak), "；".join(chk))}
+
+
+# ---- Claude Code ----
+def _claude_state(path):
+    if not os.path.exists(path):
+        return False, "", "配置文件不存在"
+    try:
+        obj = _read_json(path)
+    except Exception as e:
+        return False, "", "解析失败：%s" % e
+    env = obj.get("env") if isinstance(obj.get("env"), dict) else {}
+    url = str(env.get("ANTHROPIC_BASE_URL") or "")
+    return bool(url), url, ("env.ANTHROPIC_AUTH_TOKEN=%s" % ("已设" if env.get("ANTHROPIC_AUTH_TOKEN") else "空"))
+
+
+def _relay_connect_claude(t):
+    path = t["path"]
+    base = _relay_base()
+    exists = os.path.exists(path)
+    obj = {}
+    ind = 4
+    bom = ""
+    if exists:
+        txt = _read_raw_text(path)
+        ind = _json_indent(txt, 4)
+        if txt.startswith("\ufeff"):
+            bom = "\ufeff"          # 原文件带 BOM 就原样留着，别擅自去掉
+        try:
+            obj = json.loads(txt.lstrip("\ufeff") or "{}") or {}
+        except Exception as e:
+            return {"ok": False, "msg": "Claude settings.json 解析失败：%s" % e}
+    env = obj.get("env") if isinstance(obj.get("env"), dict) else {}
+    old_url = str(env.get("ANTHROPIC_BASE_URL") or "")
+    old_tok = str(env.get("ANTHROPIC_AUTH_TOKEN") or "")
+    if old_url == base and old_tok:
+        return {"ok": True, "msg": "Claude Code 已指向 %s，未重复写入" % base,
+                "fields": {"ANTHROPIC_BASE_URL": old_url}, "verify": []}
+    env["ANTHROPIC_BASE_URL"] = base
+    env["ANTHROPIC_AUTH_TOKEN"] = old_tok or RELAY_TOKEN
+    if "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT" not in env:
+        env["CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"] = "1"
+    obj["env"] = env
+    new = bom + json.dumps(obj, ensure_ascii=False, indent=ind) + "\n"
+    recs = []
+    bak = _relay_write("claude", path, new, recs)
+    chk = []
+    ok = True
+    try:
+        back = _read_json(path)
+        benv = back.get("env") or {}
+        hit = str(benv.get("ANTHROPIC_BASE_URL") or "") == base
+        chk.append("回读 ANTHROPIC_BASE_URL=%s=%s" % (base, "是" if hit else "否"))
+        tok = str(benv.get("ANTHROPIC_AUTH_TOKEN") or "")
+        chk.append("回读 ANTHROPIC_AUTH_TOKEN=%s" % ("已设" if tok else "空"))
+        keep = all(k in back for k in ("model", "includeCoAuthoredBy"))
+        chk.append("原有 model 等键保留=%s" % ("是" if keep else "否"))
+        ok = bool(hit and tok)
+    except Exception as e:
+        chk.append("回读失败：%s" % e)
+        ok = False
+    fields = {"ANTHROPIC_BASE_URL": base, "ANTHROPIC_AUTH_TOKEN": env["ANTHROPIC_AUTH_TOKEN"],
+              "原 ANTHROPIC_BASE_URL": old_url or "(空)"}
+    d = _relay_state_read()
+    d["tools"][t["key"]] = {"name": t["name"], "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "fields": fields, "files": recs}
+    _relay_state_write(d)
+    return {"ok": ok, "backups": [bak], "fields": fields, "verify": chk,
+            "msg": "Claude Code 接入%s：ANTHROPIC_BASE_URL=%s｜%s｜备份 %s｜回读校验：%s"
+                   % ("成功" if ok else "已写入但校验未全过", base,
+                      ("文件原本不存在，已新建" if not exists else "原值 %s" % (old_url or "(空)")),
+                      os.path.basename(bak), "；".join(chk))}
+
+
+# ---- Codex CLI ----
+def _codex_state(path):
+    if not os.path.exists(path):
+        return False, "", "配置文件不存在"
+    try:
+        txt = _read_raw_text(path)
+    except Exception as e:
+        return False, "", "读取失败：%s" % e
+    hit = ("[model_providers.%s]" % RELAY_PROVIDER_ID) in txt
+    url = ""
+    m = re.search(r"(?m)^base_url\s*=\s*\"([^\"]+)\"", _dsh_like_section(txt))
+    if m:
+        url = m.group(1)
+    return hit, url, ""
+
+
+def _dsh_like_section(txt):
+    m = re.search(r"(?m)^\[model_providers\.%s\][^\n]*\n(.*?)(?=^\[|\Z)" % re.escape(RELAY_PROVIDER_ID),
+                  txt or "", re.S)
+    return m.group(0) if m else ""
+
+
+def _relay_connect_codex(t):
+    path = t["path"]
+    base = _relay_base()
+    exists = os.path.exists(path)
+    raw = _read_raw_text(path) if exists else ""
+    if ("[model_providers.%s]" % RELAY_PROVIDER_ID) in raw:
+        return {"ok": True, "msg": "Codex CLI 已有 [model_providers.workmom] 段，未重复写入",
+                "fields": {"section": "[model_providers.workmom]"}, "verify": []}
+    models, src = _relay_models()
+    m0 = models[0] if models else "kimi-k3.1-pro"
+    add_top = ""
+    if not re.search(r"(?m)^\s*model\s*=", raw):
+        add_top += 'model = "%s"\n' % m0
+    if not re.search(r"(?m)^\s*model_provider\s*=", raw):
+        add_top += 'model_provider = "%s"\n' % RELAY_PROVIDER_ID
+    new = raw
+    if add_top:
+        lines = new.splitlines(True)
+        idx = None
+        for i, ln in enumerate(lines):
+            if ln.lstrip().startswith("["):
+                idx = i
+                break
+        if idx is not None:
+            head = "".join(lines[:idx])
+            tail = "".join(lines[idx:])
+            if head and not head.endswith("\n"):
+                head += "\n"
+            sep = "\n" if (head and not head.endswith("\n\n")) else ""
+            new = head + sep + add_top + "\n" + tail
+        else:
+            if new and not new.endswith("\n"):
+                new += "\n"
+            new += add_top
+    if new and not new.endswith("\n"):
+        new += "\n"
+    if new and not new.endswith("\n\n"):
+        new += "\n"
+    seg = ["[model_providers.%s]" % RELAY_PROVIDER_ID,
+           'name = "workmom relay"',
+           'base_url = "%s/v1"' % base,
+           'env_key = "%s"' % RELAY_ENV_KEY,
+           'wire_api = "responses"']
+    new += "\n".join(seg) + "\n"
+    recs = []
+    bak = _relay_write("codex", path, new, recs)
+    chk = []
+    ok = True
+    back = _read_raw_text(path)
+    hit = ("[model_providers.%s]" % RELAY_PROVIDER_ID) in back
+    chk.append("回读 [model_providers.%s]=%s" % (RELAY_PROVIDER_ID, "是" if hit else "否"))
+    ok_url = ('base_url = "%s/v1"' % base) in back
+    chk.append("回读 base_url=%s/v1=%s" % (base, "是" if ok_url else "否"))
+    keep = True
+    if exists:
+        keep = ("[model_providers.%s]" % RELAY_PROVIDER_ID) not in raw
+    chk.append("原文件内容保留=%s" % ("是" if keep else "否"))
+    chk.append("新增顶层键=%s" % (add_top.replace("\n", " ").strip() or "(文件已有，未改动)"))
+    ok = bool(hit and ok_url and keep)
+    fields = {"section": "[model_providers.workmom]", "base_url": base + "/v1",
+              "env_key": RELAY_ENV_KEY, "wire_api": "responses", "model": m0,
+              "models_src": src}
+    d = _relay_state_read()
+    d["tools"][t["key"]] = {"name": t["name"], "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "fields": fields, "files": recs}
+    _relay_state_write(d)
+    return {"ok": ok, "backups": [bak], "fields": fields, "verify": chk,
+            "msg": "Codex CLI 接入%s：%s/v1（%s）｜%s｜备份 %s｜回读校验：%s"
+                   % ("成功" if ok else "已写入但校验未全过", base,
+                      ("新建 " + path if not exists else "追加到现有文件"),
+                      "model=" + m0, os.path.basename(bak), "；".join(chk))}
+
+
+# ---- 对外动作 ----
+def relay_targets():
+    """目标清单 + 当前接入状态（只读，前端弹层用）。"""
+    port = _relay_port()
+    st = _relay_state_read().get("tools") or {}
+    rows = []
+    for t in _target_defs():
+        exists = os.path.exists(t["path"])
+        try:
+            if t["key"] == "dsh":
+                patch, creds = _dsh_paths()
+                blk = _dsh_block(_read_raw_text(patch)) if os.path.exists(patch) else ""
+                mm = re.search(r"(?m)^\s+baseURL:\s*(\S+)", blk)
+                connected = bool(blk)
+                url = (mm.group(1) if mm else "")
+                note = "provider %s" % RELAY_PROVIDER_ID if connected else "未写入 provider"
+            elif t["key"] == "zcode":
+                connected, url, note = False, "", ""
+                if exists:
+                    obj = _read_json(t["path"])
+                    rules = (((obj.get("config") or {}).get("providerConfigRules") or {})
+                             .get("providerRules")) or []
+                    for r in rules:
+                        if isinstance(r, dict) and r.get("providerId") == RELAY_PROVIDER_ID:
+                            connected = True
+                            url = ((r.get("config") or {}).get("api") or {}).get("baseUrl") or ""
+                            note = "providerRules 第 %d 条" % (rules.index(r) + 1)
+                            break
+                    if not connected:
+                        note = "无 workmom provider"
+            elif t["key"] == "claude":
+                connected, url, note = _claude_state(t["path"])
+            else:
+                connected, url, note = _codex_state(t["path"])
+        except Exception as e:
+            connected, url, note = False, "", "读取失败：%s" % e
+        rec = st.get(t["key"]) or {}
+        rows.append({"key": t["key"], "name": t["name"], "path": t["path"],
+                     "how": t["how"], "exists": exists, "connected": bool(connected),
+                     "base_url": url, "note": note,
+                     "backup_at": rec.get("at", ""),
+                     "has_backup": bool(rec.get("files"))})
+    return {"ok": True, "port": port, "base": _relay_base(),
+            "port_alive": _relay_alive(port), "backup_dir": RELAY_BAK_DIR,
+            "targets": rows}
+
+
+def relay_connect(key="dsh"):
+    t = _target_of(key)
+    if not t:
+        return {"ok": False, "error": "未知目标：%s" % key}
+    relayok, relaymsg = _ensure_relay()
+    log("[relay] 接入 %s ｜ 反代：%s" % (t["key"], relaymsg))
+    try:
+        if t["key"] == "dsh":
+            res = _relay_connect_dsh(t)
+        elif t["key"] == "zcode":
+            res = _relay_connect_zcode(t)
+        elif t["key"] == "claude":
+            res = _relay_connect_claude(t)
+        else:
+            res = _relay_connect_codex(t)
+    except Exception as e:
+        log("[relay] 接入 %s 异常：%s" % (t["key"], traceback.format_exc()))
+        return {"ok": False, "error": "接入 %s 异常：%s" % (t["name"], e)}
+    res["msg"] = "[%s] %s ｜（%s）" % (relaymsg, res.get("msg") or "", t["name"])
+    out = {"ok": bool(res.get("ok")), "msg": res.get("msg") or "",
+           "reload": False, "targets": relay_targets()["targets"]}
+    if not out["ok"] and not res.get("msg"):
+        out["error"] = "写入未完成"
+    return out
+
+
+def relay_disconnect(key="dsh"):
+    """按记账精确还原：有备份的用备份整份写回，本次新建的删除（内容被动过就拒删）。"""
+    t = _target_of(key)
+    if not t:
+        return {"ok": False, "error": "未知目标：%s" % key}
+    d = _relay_state_read()
+    rec = (d.get("tools") or {}).get(t["key"]) or {}
+    files = rec.get("files") or []
+    if not files:
+        tip = ("%s 没有面板写入的记账（可能不是本面板接入的），为安全起见不自动还原。备份目录：%s"
+               % (t["name"], RELAY_BAK_DIR))
+        return {"ok": False, "msg": tip, "error": tip}
+    okall = True
+    lines = []
+    for f in files:
+        path = f.get("path") or ""
+        bak = f.get("backup") or ""
+        if f.get("existed"):
+            if not bak or not os.path.exists(bak):
+                okall = False
+                lines.append("✘ %s 备份缺失，未还原" % path)
+                continue
+            with open(bak, "rb") as fh:
+                raw = fh.read()
+            WM._atomic_write(path, raw)
+            with open(path, "rb") as fh:
+                now = fh.read()
+            same = _sha(now) == f.get("before_sha")
+            okall = okall and bool(same)
+            lines.append("%s %s ← %s（与写入前字节一致=%s，%d 字节）"
+                         % ("✔" if same else "✘", path, os.path.basename(bak),
+                            "是" if same else "否", len(now)))
+        else:
+            if not os.path.exists(path):
+                lines.append("· %s 已不存在，无需还原" % path)
+                continue
+            with open(path, "rb") as fh:
+                now = fh.read()
+            if _sha(now) != f.get("after_sha"):
+                okall = False
+                lines.append("✘ %s 接入后被改动过，拒删，请人工处理" % path)
+                continue
+            os.remove(path)
+            lines.append("✔ 删除本次新建的 %s" % path)
+    if okall:
+        (d.get("tools") or {}).pop(t["key"], None)
+        _relay_state_write(d)
+    log("[relay] 断开 %s：%s" % (t["key"], " / ".join(lines)))
+    return {"ok": okall, "reload": False,
+            "msg": "%s 断开还原%s：%s" % (t["name"], "成功" if okall else "未完全成功", "；".join(lines)),
+            "targets": relay_targets()["targets"]}

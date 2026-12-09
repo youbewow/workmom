@@ -33,7 +33,7 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
-VERSION = "0.8.13"
+VERSION = "0.8.14"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -1047,6 +1047,20 @@ class Api(object):
         else:
             val = bool(val)
         return self._sync(lambda: A.set_flag(key, val))
+
+    # ---- 一键反代：目标清单（只读，弹层立刻能画）+ 接入 / 断开（后台跑，避免卡界面）----
+    def relay_targets(self):
+        return self._sync(A.relay_targets)
+
+    def relay_connect(self, key="dsh"):
+        k = str(key or "").strip().lower()
+        return self._act("relay_" + (k or "dsh"), (lambda: A.relay_connect(k)) if A else None,
+                         "正在接入反代（必要时先拉起 18793）…")
+
+    def relay_disconnect(self, key="dsh"):
+        k = str(key or "").strip().lower()
+        return self._act("relay_" + (k or "dsh"), (lambda: A.relay_disconnect(k)) if A else None,
+                         "正在断开还原…")
 
     # ---- 日志 ----
     def tail_log(self, n=300):

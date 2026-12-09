@@ -255,6 +255,61 @@ table.grid tbody td.name .warn { color: var(--red); margin-right: 3px; }
 .kv { display: flex; gap: 8px; padding: 3px 0; }
 .kv b { flex: 0 0 96px; font-weight: 600; color: var(--muted); }
 
+/* ============================== 一键反代 弹层 ============================== */
+.btn.relay { background: #f1eefe; border-color: #c4baf5; color: var(--accent); font-weight: 600; }
+.btn.relay:hover { background: #e8e2fd; border-color: #ac9cef; }
+.relay-modal { width: min(880px, 92vw); max-height: 80vh; }
+.relay-title { font-size: 13.5px; font-weight: 700; }
+.relay-sub {
+  flex: 0 0 auto; padding: 9px 16px 0;
+  font-size: 12px; color: var(--muted);
+}
+.relay-sub b { color: var(--fg); font-variant-numeric: tabular-nums; }
+.relay-sub .on { color: var(--green); font-weight: 600; }
+.relay-sub .off { color: var(--red); font-weight: 600; }
+.relay-cards {
+  flex: 1 1 auto; min-height: 0; overflow: auto;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px; padding: 12px 16px 16px;
+}
+.rcard {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 12px 13px;
+  border: 1px solid var(--line); border-left: 3px solid var(--line);
+  border-radius: 10px; background: var(--panel);
+  cursor: pointer; transition: border-color .12s, box-shadow .12s, background .12s;
+}
+.rcard:hover { box-shadow: 0 4px 14px rgba(0,0,0,.08); border-color: #b9c0cc; }
+.rcard.on { border-left-color: var(--green); background: #f7fcf9; }
+.rcard.off { border-left-color: #c9ced8; }
+.rcard.bad { border-left-color: var(--yellow); background: #fffdf6; }
+.rcard .rc-top { display: flex; align-items: center; gap: 8px; }
+.rcard .rc-name { font-size: 13.5px; font-weight: 700; }
+.rcard .rc-badge {
+  margin-left: auto; padding: 1px 8px; border-radius: 10px;
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+}
+.rcard .rc-badge.on { background: #e7f6ed; color: var(--green); }
+.rcard .rc-badge.off { background: #f0f1f4; color: var(--muted); }
+.rcard .rc-badge.bad { background: #fdf3e0; color: var(--yellow); }
+.rcard .rc-url {
+  font-size: 12px; color: var(--fg);
+  font-family: ui-monospace, Consolas, monospace;
+  word-break: break-all;
+}
+.rcard .rc-url.none { color: var(--muted); font-family: inherit; }
+.rcard .rc-note { font-size: 11.5px; color: var(--muted); word-break: break-all; }
+.rcard .rc-acts { display: flex; gap: 8px; margin-top: 2px; }
+.rcard .rc-acts button {
+  padding: 3px 10px; border-radius: 12px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel);
+  font-size: 11.5px; color: var(--fg);
+}
+.rcard .rc-acts button.go { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.rcard .rc-acts button.undo { background: #fff; border-color: #e3b3b5; color: var(--red); }
+.rcard .rc-acts button:hover { filter: brightness(.96); }
+.rcard .rc-acts button[disabled] { opacity: .55; cursor: default; }
+
 /* ============================== toast ============================== */
 .toast-wrap {
   position: fixed; right: 16px; bottom: 42px; z-index: 150;

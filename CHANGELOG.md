@@ -1,5 +1,49 @@
 ﻿# 更新记录
 
+## 0.8.14 — 2026-12-10
+**一键反代：面板顶部点一下，选个工具就接上本地反代（ZCode / DSH / Claude Code / Codex CLI）**
+
+以前接反代全靠文档手工抄：要么翻 `多协议接入说明.md` 抄 JSON，要么进各客户端设置页点。代码里完全没有写入器，也没有入口。
+本轮把「读-写-校验-还原」整条链路做进面板：顶部一个按钮、四张卡片，点未接入的直接接上，点已接入的能一键断开还原。
+
+**一、面板入口（web/index.html、web/app.js、web/style.css）**
+- 顶栏 `topbtns` 首位新增 `#btn-relay`「一键反代」按钮（`.btn.relay` 紫色款），不塞进「更多」菜单。
+- 新增 `#relay-mask` 弹层（复用 `.mask` / `.modal` 的尺寸与配色）：`#relay-sub` 显示反代地址、端口监听状态、已接入 x/4、备份目录；`#relay-cards` 两列卡片。
+- 卡片按状态给不同徽标与底色：`.rcard.on` 已接入 / `.off` 未接入 / `.bad` 配置文件不存在；已接入卡片直接显示真实 `base_url`，未接入显示「未接入（没有写 base_url）」，并列出配置路径、识别说明、上次接入时间。
+- 已接入卡片给「断开还原」+「重新写入」两个动作，未接入卡片给「接入反代」。`RELAY_BUSY` 期间按钮禁用，防连点。
+- 后台动作跑完由 `window.__push` 的 `action` 分支识别 `key` 以 `relay_` 开头的情况：解锁卡片并按最新状态重画（`loadRelay()`），不必关弹层重开。
+
+**二、后端动作（panel_actions.py 新增第 13 段，panel_html.py 暴露三个方法）**
+- `relay_targets()` 只读清单：四个目标的 key/name/path/是否存在/是否已接入/当前 base_url/备注/上次备份时间，外加反代端口、base、端口是否监听、备份目录。Api 走 `_sync`，打开弹层立刻有东西看。
+- `relay_connect(key)` / `relay_disconnect(key)` 走 `_act` 后台线程，key 形如 `relay_dsh`，结果通过 `push_to_front` 回传，不卡 pywebview。
+- 接入前统一 `_ensure_relay()`：端口从 `WM.cfg()["relay_port"]` 取（默认 18793），未监听则优先 `wscript.exe //nologo run_relay.vbs` 隐藏拉起，带 `creationflags=0x08000000`，再轮询 `port_alive` 等端口起来，实测 2.2s。
+- 模型清单优先问反代 `/v1/models`，失败回退 `WM.active_model()`，再回退 `config.default_model`，不写死模型名。
+
+**三、四个目标写到哪、怎么写**
+
+| 目标 | 真实配置文件 | 写入方式 |
+| --- | --- | --- |
+| DSH（重点） | `~\.dsh\profiles\desktop\cordis.patch.yml` | 文本级精确插入：在 `llm-pi-ai` 的 `providers:` 段末加 6 空格缩进的 `workmom:`，字段 `displayName` / `apiKeyEnv=WORKMOM_RELAY_API_KEY` / `api=openai-completions` / `baseURL=<base>/v1` / `models`；同时往 `~\.dsh\.credentials.yaml` 的 `refs` 段尾追加同名 key，值 `wb-workmom`。整文件不重排、注释与 loader patch 结构原样保留 |
+| ZCode | `~\.zcode\v2\provider_config.json` | 结构化追加一条独立 provider（`providerId=workmom`），字段结构照抄同文件 `<new-provider-k3>`：`config.group=standard-personal`、`access.type=api-key`、`api.type=openai-chat-completions`、`api.baseUrl=<base>/v1`、`personalModelIds` / `modelOrder`、`visibility=visible`；`config.providerOrder` 末尾追加 `workmom`。原缩进与 key 顺序不动，已有 provider 一个不碰 |
+| Claude Code | `~\.claude\settings.json` | 改 `env.ANTHROPIC_BASE_URL=<base>`、`env.ANTHROPIC_AUTH_TOKEN`（原有 token 保留，没有才写 `wb-workmom`），缺 `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT` 才补 `"1"`。该文件带 UTF-8 BOM，写回时 BOM 原样保留 |
+| Codex CLI | `~\.codex\config.toml` | 文本追加 `[model_providers.workmom]` 段：`name` / `base_url=<base>/v1` / `env_key=WORKMOM_RELAY_API_KEY` / `wire_api=responses`；原文件缺顶层 `model` 与 `model_provider` 时只在顶部补这两行，其余内容一行不动。目录或文件不存在会自动建 |
+
+**四、安全与还原（四道闸）**
+- 写前备份：原文件整份落到 `data\relay_backup\`，文件名 `<工具>_<原文件名>_<时间戳>.bak`，重名自动加序号，`fsync` 后才继续。
+- 记账：`data\relay_backup\relay_state.json` 记每个工具的 `path` / `backup` / `existed` / `before_sha` / `after_sha` / `before_size` / `after_size` 与写入字段，断开时据此精确还原。
+- 原子写：统一走 `workmom_core._atomic_write`（tmp + `os.replace` 退避重试），不做半截写入。
+- 回读校验：写完立刻重读，DSH 校验 provider 块、`baseURL`、`apiKeyEnv`、`api` 四项 + `credentials.refs` 命中，装了 pyyaml 还做整段 YAML 解析并确认落在 `llm-pi-ai.providers` 里；ZCode 校验新 provider 命中、老 provider 数量一致、`providerOrder` 末尾；Claude 校验 base/token 与原键保留；Codex 校验段名、`base_url`、原内容保留。校验结论直接拼进返回消息。
+- 断开：有备份的用备份整份写回并比对 `before_sha`；本次新建的文件内容未被动过才删，被动过就拒删交人工；还原成功后清掉该工具记账。
+
+**五、实测**
+- DSH 全链路（真机、真文件）：接入后 `_dsh_block()` 实读 `workmom:` 块 6 项字段齐全，`credentials.yaml` 的 `refs` 末尾新增 `WORKMOM_RELAY_API_KEY: wb-workmom`，原有 5 个 key 未动；7 项回读校验全过，模型 8 个来自反代 `/v1/models`。断开后 `cordis.patch.yml`（3824 B）与 `.credentials.yaml`（1031 B）的 sha256 与接入前完全一致，`workmom` provider 已清掉、记账已清。
+- ZCode / Claude / Codex 沙盒演练（临时副本，不碰真配置）：ZCode 追加 `workmom` 后原有 7 个 provider 全保留，断开还原 6117 B 字节一致；Claude 带 BOM 文件接入后 BOM 保留、断开还原 306 B 字节一致；Codex 从无到有建出 `[model_providers.workmom]`，断开把新建文件删掉、状态回到「未安装」。
+- 前端 `node --check app.js` 通过；`VERSION`、`index.html` 里 `style.css?v=` / `app.js?v=` / `#app-ver` 全部 0.8.14。
+
+**待办（本轮不动）**
+- DSH 的 `agent-default-model` 仍指向 `sq-volc-kimi`，接上反代后还需在 DSH 里手动选一次 `workmom` 的模型才算真正走反代。要不要面板顺手改默认模型，涉及「改用户当前选择」，确认后单独做。
+- Claude Code 若本来就是手工接的反代，`relay_state.json` 里没有记账，断开会被拒绝（返回「没有面板写入的记账」），只能人工确认，这是故意的保守设计。
+
 ## 0.8.13 — 2026-12-06
 0.8.12 把刷新链路拆开计时后，日志证明自动刷新 5.4s 里几乎全是余额取数：`load_credits` 约 3.43s，而它调的 `fetch_credits_many` 是 `for uid in uids` 串行打 9 个号接口。单号实测 0.49s，9 号串行 5.3s，纯粹在排队等网络。本轮只动这一处调度层。
 
