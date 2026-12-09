@@ -1,4 +1,40 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 9786fb266a4a0ba7e741af4014ef6d27_f5d24b10f3f411f195f5525400f8a581
+    ReservedCode1: v2W5raqDi3n2HFb5LOmge/FPWUcqP8Tt+Uo84NYs6txKO2rdIuEBkkEItQ3bbEDOG8NBhdmMO//8qTLaToLIPj6oxsKDGm7kyD6wW0P/aG2Az6U6ojEGhsJPr4Yt1Afs4DDnqldRKGUOlc4r5UmHI9OOmaVaRBpYV5n5XQ8sIWS3WL2kc5Aj2FGvuMU=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 9786fb266a4a0ba7e741af4014ef6d27_f5d24b10f3f411f195f5525400f8a581
+    ReservedCode2: v2W5raqDi3n2HFb5LOmge/FPWUcqP8Tt+Uo84NYs6txKO2rdIuEBkkEItQ3bbEDOG8NBhdmMO//8qTLaToLIPj6oxsKDGm7kyD6wW0P/aG2Az6U6ojEGhsJPr4Yt1Afs4DDnqldRKGUOlc4r5UmHI9OOmaVaRBpYV5n5XQ8sIWS3WL2kc5Aj2FGvuMU=
+---
+
 ﻿# 更新记录
+
+## 0.8.15 — 2026-12-10
+**一键反代的模型组改名 WB，模型清单改成老马指定的三个**
+
+0.8.14 的组名是「workmom 本地反代」、模型直接取反代 `/v1/models` 前 8 个（`limit=8` 硬截断），既难看也不受控。
+本轮把组名统一成 `WB`，模型改成固定白名单三选，写盘前用反代真实模型表核验一遍。
+
+**一、组名统一（panel_actions.py）**
+- `RELAY_PROVIDER_ID` `workmom` → `wb`，`RELAY_PROVIDER_NAME`「workmom 本地反代」→ `WB`。
+- `RELAY_ENV_KEY` `WORKMOM_RELAY_API_KEY` → `WB_RELAY_API_KEY`，`RELAY_TOKEN` `wb-workmom` → `wb-relay`。
+- DSH 侧 provider 键变 `wb`、displayName `WB`；ZCode 侧 `providerId=wb`、`providerName=WB`；Codex 侧段名 `[model_providers.wb]`、`name = "WB relay"`。
+- 四张卡片与校验文案里的旧组名同步换掉（`provider WB` / `命中 WB` / `无 WB provider`）。
+
+**二、模型清单改成白名单（`RELAY_WB_MODELS`）**
+- 新增常量 `RELAY_WB_MODELS = ["kimi-k3.1-pro", "deepseek-v4.1-flash", "glm-5.3"]`，顺序即写入顺序。
+- `_relay_models()` 重写：不再取 `/v1/models` 前 N 个；改为「白名单 ∩ 反代真实模型表」，反代连得上就只写核验通过的，缺失项写进 `models_src` 备注（不静默替换）；反代连不上就按白名单直写。
+- `limit` 默认改 `None`（不再默认截断 8 个）。
+
+**三、DSH 真机迁移**
+- 先 `relay_disconnect("dsh")` 按 `relay_state.json` 记账精确还原到 0.8.14 写入前（3824 / 1031 字节，字节一致），旧 `workmom` provider 已从 patch 消失。
+- 再 `relay_connect("dsh")` 写入 `wb` 组，回读校验全绿：provider wb / baseURL / apiKeyEnv / api / refs / YAML 可解析 / providers 命中，共 7 项。
+- 新备份：`dsh_cordis.patch.yml_20261210-013926.bak`、`dsh_.credentials.yaml_20261210-013926.bak`。
+
+**四、已知**
+- 反代当前模型表里没有 `GLM-5.4`（最高到 `glm-5.3`，另有 `glm-5.3-flash` / `glm-5.3-flashx` / `glm-5.2`），WB 组先落 `glm-5.3`；要换只改 `RELAY_WB_MODELS` 一行。
 
 ## 0.8.14 — 2026-12-10
 **一键反代：面板顶部点一下，选个工具就接上本地反代（ZCode / DSH / Claude Code / Codex CLI）**
@@ -932,3 +968,4 @@ ZIP 包内 `*.vbs` / `*.bat` 被 GitHub 按 `.gitattributes` 正确还原成 CRL
 - `server.py` 经 CDP 复用 WorkBuddy 登录态，在 `127.0.0.1:18793` 提供 OpenAI 兼容接口
 - `workmom_guard.py` 盯 `/relay_state`，遇 429/6004 自动按额度队列换号
 - `dashboard.py` 总控面板、`start_all.vbs`/`stop_all.bat` 一键启停、`boot_silent.vbs` 开机静默自启
+*（内容由AI生成，仅供参考）*

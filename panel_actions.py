@@ -809,11 +809,14 @@ import urllib.request
 
 RELAY_BAK_DIR = os.path.join(DATADIR, "relay_backup")
 RELAY_STATE_FILE = os.path.join(RELAY_BAK_DIR, "relay_state.json")
-RELAY_PROVIDER_ID = "workmom"
-RELAY_PROVIDER_NAME = "workmom 本地反代"
-RELAY_ENV_KEY = "WORKMOM_RELAY_API_KEY"
+RELAY_PROVIDER_ID = "wb"
+RELAY_PROVIDER_NAME = "WB"
+RELAY_ENV_KEY = "WB_RELAY_API_KEY"
 # server.py 入站完全不读 Authorization / x-api-key（历史取证已确认），这里只是占位值
-RELAY_TOKEN = "wb-workmom"
+RELAY_TOKEN = "wb-relay"
+
+# WB 组只放这三个模型（老马指定，顺序即写入顺序）
+RELAY_WB_MODELS = ["kimi-k3.1-pro", "deepseek-v4.1-flash", "glm-5.3"]
 
 
 def _relay_port():
@@ -873,10 +876,10 @@ def _ensure_relay(wait=25):
     return False, "已用 %s 拉起，但 %d 秒内 %d 端口仍未监听" % (how, wait, port)
 
 
-def _relay_models(limit=8):
-    """模型清单优先取反代真实 /v1/models，取不到再退回面板当前模型，最后才用默认模型。"""
-    ids = []
-    src = "反代 /v1/models"
+def _relay_models(limit=None):
+    """WB 组模型清单：以 RELAY_WB_MODELS 为准，写盘前用反代真实 /v1/models 核验一次。
+    反代能连上就只写核验通过的（缺失的记进 src，不静默替换）；反代连不上就按指定清单直写。"""
+    avail = []
     try:
         op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with op.open(_relay_base() + "/v1/models", timeout=5) as r:
@@ -884,21 +887,26 @@ def _relay_models(limit=8):
         if isinstance(obj, dict):
             for it in (obj.get("data") or []):
                 if isinstance(it, dict) and it.get("id"):
-                    ids.append(str(it["id"]))
+                    avail.append(str(it["id"]))
     except Exception:
-        ids = []
-    if not ids:
-        src = "面板当前模型"
-        try:
-            m = WM.active_model()
-            if m:
-                ids = [str(m)]
-        except Exception:
-            ids = []
-    if not ids:
-        src = "config 默认模型"
-        ids = [str((WM.cfg() or {}).get("default_model") or "kimi-k3.1-pro")]
-    return ids[:limit], src
+        avail = []
+    want = list(RELAY_WB_MODELS)
+    if avail:
+        ok = [m for m in want if m in avail]
+        miss = [m for m in want if m not in avail]
+        if ok:
+            ids = ok
+            src = "WB 指定清单（反代核验 %d/%d%s）" % (
+                len(ok), len(want), ("，反代无 " + "/".join(miss)) if miss else "")
+        else:
+            ids = want
+            src = "WB 指定清单（反代核验全不命中，按清单直写）"
+    else:
+        ids = want
+        src = "WB 指定清单（反代未连接，未核验）"
+    if limit:
+        ids = ids[:limit]
+    return ids, src
 
 
 # ---- 文件读写 / 备份 / 记账 ----
@@ -982,16 +990,16 @@ def _target_defs():
     return [
         {"key": "zcode", "name": "ZCode",
          "path": os.path.join(home, ".zcode", "v2", "provider_config.json"),
-         "how": "config.providerConfigRules.providerRules[] 追加 workmom，providerOrder 末尾加 workmom"},
+         "how": "config.providerConfigRules.providerRules[] 追加 WB，providerOrder 末尾加 WB"},
         {"key": "dsh", "name": "DSH",
          "path": os.path.join(home, ".dsh", "profiles", "desktop", "cordis.patch.yml"),
-         "how": "llm-pi-ai 的 providers 下文本级插入 workmom（api=openai-completions），凭据写 .credentials.yaml 的 refs"},
+         "how": "llm-pi-ai 的 providers 下文本级插入 WB（api=openai-completions），凭据写 .credentials.yaml 的 refs"},
         {"key": "claude", "name": "Claude Code",
          "path": os.path.join(home, ".claude", "settings.json"),
          "how": "settings.json 的 env 写 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN"},
         {"key": "codex", "name": "Codex CLI",
          "path": os.path.join(home, ".codex", "config.toml"),
-         "how": "config.toml 追加 [model_providers.workmom] 段"},
+         "how": "config.toml 追加 [model_providers.wb] 段"},
     ]
 
 
@@ -1011,7 +1019,7 @@ def _dsh_paths():
 
 
 def _dsh_block(text):
-    """取出 workmom provider 这一块的原文（含首行与换行），遇到缩进 <=6 的下一个键就截断。"""
+    """取出 WB provider 这一块的原文（含首行与换行），遇到缩进 <=6 的下一个键就截断。"""
     m = re.search(r"(?m)^      %s:[ \t]*$" % re.escape(RELAY_PROVIDER_ID), text or "")
     if not m:
         return ""
@@ -1123,7 +1131,7 @@ def _verify_dsh(patch_path, creds_path, base):
         for it in (obj or []):
             if isinstance(it, dict) and it.get("id") == "llm-pi-ai":
                 hit = RELAY_PROVIDER_ID in (((it.get("config") or {}).get("providers")) or {})
-        chk.append("YAML 语法可解析=是；llm-pi-ai.providers 命中 workmom=%s" % ("是" if hit else "否"))
+        chk.append("YAML 语法可解析=是；llm-pi-ai.providers 命中 WB=%s" % ("是" if hit else "否"))
         ok_block = ok_block and hit
     except ImportError:
         chk.append("YAML 结构校验=跳过（未安装 pyyaml）")
@@ -1140,7 +1148,7 @@ def _relay_connect_dsh(t):
     base = _relay_base()
     raw = _read_raw_text(patch)
     if _dsh_block(raw):
-        return {"ok": True, "msg": "DSH 已有 workmom provider，未重复写入（baseURL %s/v1）" % base,
+        return {"ok": True, "msg": "DSH 已有 WB provider，未重复写入（baseURL %s/v1）" % base,
                 "fields": {"providerId": RELAY_PROVIDER_ID, "baseURL": base + "/v1"}, "verify": []}
     models, src = _relay_models()
     block = _dsh_provider_block(models, base)
@@ -1161,7 +1169,7 @@ def _relay_connect_dsh(t):
     d["tools"][t["key"]] = {"name": t["name"], "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                             "fields": fields, "files": recs}
     _relay_state_write(d)
-    msg = ("DSH 接入%s：provider=workmom models=%s（来源 %s）｜备份 %s%s｜回读校验：%s"
+    msg = ("DSH 接入%s：provider=WB models=%s（来源 %s）｜备份 %s%s｜回读校验：%s"
            % ("成功" if ok else "已写入但校验未全过", ",".join(models), src,
               os.path.basename(bak1), (" / " + os.path.basename(bak2)) if bak2 else "",
               "；".join(chk)))
@@ -1189,7 +1197,7 @@ def _relay_connect_zcode(t):
         for r in rules:
             if isinstance(r, dict) and r.get("providerId") == RELAY_PROVIDER_ID:
                 url = ((r.get("config") or {}).get("api") or {}).get("baseUrl") or ""
-        return {"ok": True, "msg": "ZCode 已有 workmom provider，未重复写入（baseUrl %s）" % url,
+        return {"ok": True, "msg": "ZCode 已有 WB provider，未重复写入（baseUrl %s）" % url,
                 "fields": {"providerId": RELAY_PROVIDER_ID, "baseUrl": url}, "verify": []}
     models, src = _relay_models()
     rule = {"providerId": RELAY_PROVIDER_ID,
@@ -1346,8 +1354,8 @@ def _relay_connect_codex(t):
     exists = os.path.exists(path)
     raw = _read_raw_text(path) if exists else ""
     if ("[model_providers.%s]" % RELAY_PROVIDER_ID) in raw:
-        return {"ok": True, "msg": "Codex CLI 已有 [model_providers.workmom] 段，未重复写入",
-                "fields": {"section": "[model_providers.workmom]"}, "verify": []}
+        return {"ok": True, "msg": "Codex CLI 已有 [model_providers.wb] 段，未重复写入",
+                "fields": {"section": "[model_providers.wb]"}, "verify": []}
     models, src = _relay_models()
     m0 = models[0] if models else "kimi-k3.1-pro"
     add_top = ""
@@ -1379,7 +1387,7 @@ def _relay_connect_codex(t):
     if new and not new.endswith("\n\n"):
         new += "\n"
     seg = ["[model_providers.%s]" % RELAY_PROVIDER_ID,
-           'name = "workmom relay"',
+           'name = "WB relay"',
            'base_url = "%s/v1"' % base,
            'env_key = "%s"' % RELAY_ENV_KEY,
            'wire_api = "responses"']
@@ -1399,7 +1407,7 @@ def _relay_connect_codex(t):
     chk.append("原文件内容保留=%s" % ("是" if keep else "否"))
     chk.append("新增顶层键=%s" % (add_top.replace("\n", " ").strip() or "(文件已有，未改动)"))
     ok = bool(hit and ok_url and keep)
-    fields = {"section": "[model_providers.workmom]", "base_url": base + "/v1",
+    fields = {"section": "[model_providers.wb]", "base_url": base + "/v1",
               "env_key": RELAY_ENV_KEY, "wire_api": "responses", "model": m0,
               "models_src": src}
     d = _relay_state_read()
@@ -1442,7 +1450,7 @@ def relay_targets():
                             note = "providerRules 第 %d 条" % (rules.index(r) + 1)
                             break
                     if not connected:
-                        note = "无 workmom provider"
+                        note = "无 WB provider"
             elif t["key"] == "claude":
                 connected, url, note = _claude_state(t["path"])
             else:
