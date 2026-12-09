@@ -33,7 +33,7 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
-VERSION = "0.8.15"
+VERSION = "0.8.16"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -1023,6 +1023,14 @@ class Api(object):
     # ---- 重启 WorkBuddy ----
     def restart_wb(self):
         return self._act("restart_wb", A.do_restart_wb, "重启 WorkBuddy（20~90 秒）…")
+
+    # ---- 清 WorkBuddy 登出标记（标记在 = WB 忽略登录文件，切号白切）----
+    def clear_logout_marker(self):
+        return self._act("clear_logout_marker", A.do_clear_logout_marker,
+                         "清理 WorkBuddy 登出标记…")
+
+    def logout_marker_state(self):
+        return self._sync(WM.logout_marker_state)
 
     # ---- 无感登录新号 ----
     def oauth(self):

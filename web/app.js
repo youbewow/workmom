@@ -678,6 +678,7 @@ var ACTIONS = {
   sweep:          { label: "额度巡检",       fn: function () { return API.sweep(false); } },
   sweep_hard:     { label: "额度巡检（硬探）", fn: function () { return API.sweep(true); } },
   restart_wb:     { label: "重启 WorkBuddy", fn: function () { return API.restart_wb(); } },
+  clear_logout_marker: { label: "清登出标记", fn: function () { return API.clear_logout_marker(); } },
   oauth:          { label: "无感登录新号",   fn: function () { return API.oauth(); } },
   // 积分汇总要现扫账号库+拉积分（十几秒），必须走后台线程，否则同步调用会卡住整个界面
   credit_summary: { label: "积分汇总",       fn: function () { return API.credit_summary(); } }

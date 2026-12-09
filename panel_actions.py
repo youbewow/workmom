@@ -647,6 +647,39 @@ def do_restart_wb():
     return {"ok": ok, "msg": msg, "reload": True}
 
 
+# ------------------------------------------------ 9.5 清 WorkBuddy 登出标记
+# WB 只看 <auth>.logged-out 这个标记：标记在，登录文件写对了也没用（它直接忽略）。
+# 事故/切号残留时一键清，比为了它去重启 WB 划算得多。
+
+def do_clear_logout_marker(side=False):
+    t0 = time.time()
+    try:
+        before = WM.logout_marker_state()
+        done, why = WM.retire_logout_marker(side_files=bool(side))
+    except Exception as e:
+        log("clear_logout_marker 失败\n" + traceback.format_exc())
+        return {"ok": False, "msg": "清登出标记失败：%s: %s" % (type(e).__name__, e)}
+    if done:
+        msg = "已清登出标记（%s）· 耗时 %.1fs" % (why, time.time() - t0)
+    elif before.get("exists"):
+        msg = "登出标记还在（%s）——多半被 WB 占用，可先关掉 WB 再试" % why
+    else:
+        msg = "当前没有登出标记，无需清理（%s）" % why
+    rows = []
+    try:
+        st = WM.logout_marker_state()
+        rows.append(["标记文件", "%s" % ("存在" if st.get("exists") else "不存在")])
+        rows.append(["路径", st.get("path") or "-"])
+        rows.append(["落盘时间", time.strftime("%Y-%m-%d %H:%M:%S",
+                                              time.localtime(st["mtime"])) if st.get("mtime") else "-"])
+    except Exception:
+        pass
+    return {"ok": bool(done) or not before.get("exists"), "msg": msg, "reload": True,
+            "payload": _table("WorkBuddy 登出标记", "标记存在期间 WB 会忽略登录文件，表现为切号无效/被踢登录",
+                              [_col("k", "项", 120, "left"), _col("v", "值", 420, "left")],
+                              rows, summary=msg, raw={"before": before, "detail": why})}
+
+
 # ---------------------------------------------------------------- 10. 无感登录新号
 
 def do_oauth():

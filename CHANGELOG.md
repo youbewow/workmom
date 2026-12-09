@@ -10,6 +10,20 @@ AIGC:
 ---
 
 ﻿# 更新记录
+## 0.8.16 — 2026-12-10
+**补上 WorkDaddy 的收尾动作：写回登录位后退役 .logged-out 标记（切号链路真正闭环）**
+事故后我们一直按「WB 5.12.3 检测到登录位被外部改写即强制登出」理解，把写回/切号/保活全闸了。对照 WorkDaddy `switchTo()` 才看清真实语义：WB 是**标记优先冻结**——`<auth>.logged-out` 存在期间它一律忽略登录文件，标记退役后才重新读。事故里我们是人工清了标记，却没把「清标记」写进切号链路，所以切完看着还停在旧号。
+
+核心（workmom_core.py）：
+- 新增 `LOGOUT_MARKER_SUFFIX` / `logout_marker_path()` / `_retire_one()` / `retire_logout_marker()` / `logout_marker_state()`；退役方式=先 `os.replace` 改名归档再 unlink，三次重试后直删，失败只记日志不抛。
+- `write_login_from_backup()`：`_atomic_write(cur, raw)` 之后立刻 `retire_logout_marker(cur)`。顺序不能反：先清再写会留出「无标记+旧登录文件」窗口，WB 正好读到就是登出态。
+- `seamless_switch()`：刷新后仍非目标 uid 时，再清一次标记（WB 自己也可能在写回之后补落一次）并重刷一轮，不重启 WB。
+- `__main__` 自检多打一行 `logout_marker:`。
+
+面板：`panel_actions.do_clear_logout_marker()`（带标记状态表，可顺带归档 logout-origin.json 与 *.observation.json）、`panel_html` 的 `clear_logout_marker()` / `logout_marker_state()`、前端「清 WorkBuddy 登出标记」按钮；`VERSION` 0.8.15→0.8.16（破 WebView2 缓存）。
+
+实测（全程不碰真实登录位）：临时目录造 `.logged-out` + `logout-origin.json` + `*.observation.json` → retire 全部清掉、登录文件本体完好；幂等再调返回「不存在」；`do_clear_logout_marker` 在真实环境返回「当前没有登出标记，无需清理」。`auth_write_disabled` 仍为 true，硬闸未动。
+
 
 ## 0.8.15 — 2026-12-10
 **一键反代的模型组改名 WB，模型清单改成老马指定的三个**

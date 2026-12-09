@@ -254,10 +254,105 @@ def cfg():
     return c
 
 
+def auth_write_disabled():
+    """应急硬闸（2026-12-10 事故）：config.json 里 auth_write_disabled=true 时，
+    禁止任何写回官方登录位的动作，并让自动保活空转。
+
+    事故链路：WorkBuddy 5.12.3 会校验认证存储，检测到被外部改写即
+    detection_source=authentication.storage_changed 强制登出
+    （logout-origin: reason=session_expired / trigger=renderer.auth_expired）。
+    切号写回是唯一的外部改写源，出问题时用这个开关一键封死，不动其它语义。
+    """
+    try:
+        return bool(cfg().get("auth_write_disabled"))
+    except Exception:
+        return False
+
+
 def auth_file():
     local = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
     return os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth",
                         "workbuddy-desktop.info")
+
+
+# ---------------------------------------------------------- 登出标记生命周期
+# WorkBuddy 是「标记优先冻结」语义：只要 <auth>.logged-out 还在，它一律忽略登录文件。
+# 所以只把备份原字节写回登录位、不清这个标记，WB 刷新/重启后仍按未登录处理，
+# 表现就是「切完还停在旧号」或者「一下被踢去登录页」——而不是登录文件写错了。
+# 2026-12-10 对照 WorkDaddy switchTo() 才看清：它写完登录位紧跟 retireLogoutMarker()
+# 把标记改名归档，这就是整套无感切号里我们一直缺的收尾动作。
+LOGOUT_MARKER_SUFFIX = ".logged-out"
+AUTH_SIDE_FILES = ("logout-origin.json",)
+
+
+def logout_marker_path(authfile=""):
+    """返回登录文件对应的登出标记路径；拿不到登录文件路径时返回空串。"""
+    f = authfile or auth_file()
+    return (f + LOGOUT_MARKER_SUFFIX) if f else ""
+
+
+def _retire_one(path, prefix=".retired"):
+    """把一个标记文件改名归档（再尝试删除），返回 (是否处理过, 说明)。
+
+    先 rename 再 unlink，不直接删：WB 可能正持有句柄，NTFS 上改名通常还能成功，
+    删除却会因共享锁失败；即便留下归档文件也无害，且给事后复盘留了证据。
+    """
+    if not path or not os.path.exists(path):
+        return False, "不存在"
+    retired = "%s%s.%d.%d" % (path, prefix, os.getpid(), int(time.time() * 1000))
+    last = ""
+    for attempt in range(3):
+        try:
+            os.replace(path, retired)
+        except Exception as e:
+            last = "%s: %s" % (type(e).__name__, str(e)[:120])
+            time.sleep(0.15 * (attempt + 1))
+            continue
+        try:
+            os.remove(retired)
+        except Exception:
+            pass  # 归档残留无害，别为了删干净把主流程搞崩
+        return True, os.path.basename(retired)
+    try:
+        os.remove(path)
+        return True, "直删"
+    except Exception as e:
+        return False, last or "%s: %s" % (type(e).__name__, str(e)[:120])
+
+
+def retire_logout_marker(authfile="", side_files=False):
+    """清掉 WorkBuddy 的登出标记，返回 (是否清过, 说明)。
+
+    side_files=True 时顺带归档 logout-origin.json 与 *.observation.json：
+    这两个是事故归因记录，留着不影响登录，但会污染下一次排查的判据。
+    """
+    marker = logout_marker_path(authfile)
+    done, why = _retire_one(marker)
+    detail = ["%s=%s" % (LOGOUT_MARKER_SUFFIX, "已清" if done else why)]
+    if side_files:
+        d = os.path.dirname(authfile or auth_file() or "")
+        try:
+            names = os.listdir(d)
+        except Exception:
+            names = []
+        for n in names:
+            if n == "logout-origin.json" or n.endswith(".observation.json"):
+                ok1, why1 = _retire_one(os.path.join(d, n), ".retired")
+                detail.append("%s=%s" % (n, "已清" if ok1 else why1))
+    return done, "；".join(detail)
+
+
+def logout_marker_state():
+    """给面板看的只读状态：标记在不在、多大、什么时候落的。"""
+    p = logout_marker_path()
+    st = {"path": p, "exists": False, "size": 0, "mtime": 0}
+    try:
+        if p and os.path.exists(p):
+            si = os.stat(p)
+            st.update({"exists": True, "size": si.st_size, "mtime": int(si.st_mtime)})
+    except Exception:
+        pass
+    return st
 
 
 def ensure_dirs():
@@ -716,6 +811,14 @@ def list_accounts():
 
 
 # ------------------------------------------------------------------ 无感切换
+class AuthWriteDisabled(RuntimeError):
+    """硬闸：config.json 里 auth_write_disabled=true 时禁止写回官方登录位。
+
+    2026-12-10 事故后加的保险：WB 5.12.3 一检测到 authentication.storage_changed
+    就强制登出，写回是唯一外部改写源，所以出问题时用它一键封死。
+    """
+
+
 class SnapshotStaleError(RuntimeError):
     """快照里的登录态已被上游判死（401），拒绝写回官方登录位。
 
@@ -845,6 +948,10 @@ def write_login_from_backup(uid, force=False, probe=None):
     把「切一下就连锁掉线、号还可能被注销」变成「一句话拦住，让你去重登」。
     force=True 时跳过体检（面板上确认过要硬上，或命令行 --force）。
     """
+    if auth_write_disabled():
+        raise AuthWriteDisabled("写回登录位已被硬闸关闭（auth_write_disabled=true）："
+                                "WB 5.12.3 检测到登录存储被外部改写会立刻强制登出，"
+                                "请直接在 WB 里人工登录")
     src = backup_path(uid)
     if not os.path.exists(src):
         raise RuntimeError("账号备份不存在: %s" % uid)
@@ -888,6 +995,16 @@ def write_login_from_backup(uid, force=False, probe=None):
     except Exception:
         pass
     _atomic_write(cur, raw)
+    # 写回完成后立刻退役登出标记（顺序不能反）：标记存在期间 WB 会忽略登录文件，
+    # 先削减标记再写会出现「无标记 + 旧登录文件」的窗口，WB 若正好读就是登出态。
+    try:
+        retired, why = retire_logout_marker(cur)
+        if retired:
+            log("写回 %s 后已清登出标记（%s）" % (uid[:8], why))
+        elif "不存在" not in why:
+            log("写回 %s 后清登出标记失败（%s），刷新大概率仍是旧号" % (uid[:8], why))
+    except Exception as e:
+        log("清登出标记异常（忽略，继续刷新）：%s: %s" % (type(e).__name__, str(e)[:120]))
     _RAW_CACHE.update({"path": None, "plain": None, "mtime": 0.0, "size": -1})
     return True
 
@@ -1051,6 +1168,10 @@ def seamless_switch(uid, reload=True, allow_restart=False, force=False):
     uid = str(uid or "").strip()
     if not uid:
         return False, {"error": "缺少 uid"}
+    if auth_write_disabled():
+        return False, {"error": "切号已被硬闸关闭（auth_write_disabled=true），"
+                                "WB 5.12.3 会因登录位被改写而强制登出，请人工登录",
+                       "disabled": True}
     if uid == current_uid():
         return True, {"uid": uid, "skipped": True, "nickname": current_account().get("nickname", "")}
     t0 = time.time()
@@ -1072,6 +1193,21 @@ def seamless_switch(uid, reload=True, allow_restart=False, force=False):
     if not reload:
         return True, {"uid": uid, "reloaded": False, "secs": round(time.time() - t0, 1)}
     ok, info = reload_wb_page(uid)
+    if not ok:
+        # 兜底：刷完还是旧号，最常见原因是写回之后 WB 又落了一次登出标记
+        # （它自己那次 session 过期回写），或标记比我们清得更晚。
+        # 这种情况只需要清标记再刷一轮，不用重启 WB。
+        cur_uid = ""
+        try:
+            cur_uid = str(wb_profile().get("uid") or "")
+        except Exception:
+            cur_uid = ""
+        if cur_uid != uid:
+            retired2, why2 = retire_logout_marker()
+            if retired2:
+                log("刷新后仍是 %s，清掉登出标记（%s）后再刷一轮"
+                    % (str(cur_uid)[:8] or "未知", why2))
+                ok, info = reload_wb_page(uid)
     if ok:
         log("无感切号完成 → %s (%s) 用时 %.1fs" % (info.get("nickname"), uid[:8], time.time() - t0))
         update_meta(uid, nickname=info.get("nickname"))
@@ -2908,6 +3044,10 @@ def keepalive_loaded():
 
 def keepalive_tick(interval_days=KEEPALIVE_DAYS, log=None):
     """守护主循环调用：距上次成功保活超过 interval_days 天才执行一次。"""
+    if auth_write_disabled():
+        if log:
+            log("凭证保活已被硬闸关闭（auth_write_disabled=true），跳过本轮")
+        return None
     st = keepalive_loaded()
     last = int(st.get("last_at") or 0)
     if last and (time.time() - last) < interval_days * 86400:
@@ -3258,6 +3398,10 @@ if __name__ == "__main__":
     print("active_model:", active_model())
     ks = secret_key()
     print("secret_key ok, len=%d" % len(ks))
+    _mk = logout_marker_state()
+    print("logout_marker:", ("存在 %d bytes @ %s" % (
+        _mk["size"], time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_mk["mtime"]))))
+        if _mk["exists"] else "无（正常）")
     rows = list_accounts()
     print("accounts: %d" % len(rows))
     for r in rows:
