@@ -234,7 +234,7 @@ DEF = {
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _LOG_LOCK = threading.Lock()
-KEY_CACHE = {"key": None, "fail_at": 0.0, "reason": ""}
+KEY_CACHE = {"key": None, "fail_at": 0.0, "reason": "", "fp": ""}
 KEY_RETRY_SECONDS = 60
 
 
@@ -269,10 +269,146 @@ def auth_write_disabled():
         return False
 
 
-def auth_file():
+def auth_dir():
+    """WorkBuddy 认证目录（登录位所在目录）。"""
     local = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
-    return os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth",
-                        "workbuddy-desktop.info")
+    return os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth")
+
+
+DEFAULT_AUTH_NAME = "workbuddy-desktop.info"
+_AUTH_RESOLVE_CACHE = {"key": None, "val": None}
+
+
+def _auth_name_ok(name):
+    """只认真正的登录位文件：<xxx>.info，排除归档/临时/旁证文件。"""
+    ln = str(name or "").lower()
+    if not ln.endswith(".info"):
+        return False
+    for bad in (".prev", ".tmp", ".retired", ".stale", ".bak", ".logged-out",
+                ".observation", ".orig", ".save"):
+        if bad in ln:
+            return False
+    return True
+
+
+def _auth_file_uid(path):
+    """读某个登录位文件里的账号 uid（account.uid 是明文字段，不解密）。"""
+    try:
+        obj = read_raw(path)
+    except Exception:
+        return ""
+    return str(((obj or {}).get("account") or {}).get("uid") or "")
+
+
+def auth_candidates(refresh=False):
+    """扫描认证目录，列出所有可当登录位的候选文件（带 uid/size/mtime）。"""
+    d = auth_dir()
+    try:
+        names = sorted(os.listdir(d))
+    except Exception:
+        return []
+    out = []
+    for n in names:
+        if not _auth_name_ok(n):
+            continue
+        p = os.path.join(d, n)
+        try:
+            if not os.path.isfile(p):
+                continue
+            si = os.stat(p)
+        except Exception:
+            continue
+        if si.st_size <= 0:
+            continue
+        out.append({"name": n, "path": p, "uid": _auth_file_uid(p),
+                    "size": si.st_size, "mtime": int(si.st_mtime)})
+    return out
+
+
+def resolve_auth_target(uid="", strict=False, refresh=False):
+    """动态解析「该往哪个登录位文件写/读」（A2）。
+
+    返回 (path, why)。strict=True 解析不出唯一目标时返回 ("", 原因)，调用方必须拒绝写回——
+    宁可报错也不猜，猜错就是把 WB 的登录位写成别的产品的文件。
+
+    优先级：
+      1) config.auth_file_name 显式指定（人工兜底口）
+      2) meta[uid].authFileName（WB 上次实际用的那个文件，最强证据）
+      3) 候选里 uid 精确匹配且唯一
+      4) 默认名 workbuddy-desktop.info 存在
+      5) 目录里只有一个候选
+      6) 都不满足 → strict 拒绝 / 非 strict 退回默认名路径
+    """
+    uid = str(uid or "").strip()
+    d = auth_dir()
+    key = (d, uid, bool(strict))
+    if not refresh and _AUTH_RESOLVE_CACHE.get("key") == key and _AUTH_RESOLVE_CACHE.get("val"):
+        return _AUTH_RESOLVE_CACHE["val"]
+    default_path = os.path.join(d, DEFAULT_AUTH_NAME)
+    cands = auth_candidates()
+    by_name = {c["name"]: c for c in cands}
+    out = None
+    try:
+        c = cfg()
+    except Exception:
+        c = {}
+
+    # 1) config 显式指定
+    want = str((c or {}).get("auth_file_name") or "").strip()
+    if want:
+        hit = by_name.get(want)
+        if hit:
+            out = (hit["path"], "config.auth_file_name")
+        else:
+            out = (os.path.join(d, want), "config.auth_file_name(不存在，按配置名创建)")
+    # 2) meta 记录的目标文件
+    if not out and uid:
+        try:
+            rec = (load_meta().get(uid) or {})
+        except Exception:
+            rec = {}
+        nm = str(rec.get("authFileName") or "").strip()
+        if nm and nm in by_name:
+            out = (by_name[nm]["path"], "meta.authFileName=%s" % nm)
+    # 3) uid 精确匹配
+    if not out and uid:
+        same = [x for x in cands if x["uid"] and x["uid"] == uid]
+        if len(same) == 1:
+            out = (same[0]["path"], "uid 唯一匹配 %s" % same[0]["name"])
+        elif len(same) > 1:
+            pref = [x for x in same if x["name"].lower() == DEFAULT_AUTH_NAME]
+            if len(pref) == 1:
+                out = (pref[0]["path"], "uid 匹配多个，取默认名")
+            elif strict:
+                out = ("", "该账号同时在多个登录位文件里：%s，拒绝猜测"
+                       % ", ".join(x["name"] for x in same))
+    # 4) 默认名
+    if not out and DEFAULT_AUTH_NAME in by_name:
+        out = (default_path, "默认登录位")
+    # 5) 唯一候选
+    if not out and len(cands) == 1:
+        out = (cands[0]["path"], "目录内唯一候选 %s" % cands[0]["name"])
+    # 6) 兜底
+    if not out:
+        if strict:
+            out = ("", "认证目录里有 %d 个候选登录位且无法确定目标（%s），拒绝猜测写入"
+                   % (len(cands), ", ".join(x["name"] for x in cands[:4]) or "空"))
+        else:
+            out = (default_path, "兜底默认名")
+    _AUTH_RESOLVE_CACHE.update({"key": key, "val": out})
+    return out
+
+
+def auth_file():
+    """当前登录位文件路径（读用，宽松解析；写回请用 resolve_auth_target(strict=True)）。"""
+    p, _why = resolve_auth_target("", strict=False)
+    return p
+
+
+def auth_file_why():
+    p, why = resolve_auth_target("", strict=False)
+    return {"path": p, "why": why, "candidates": [
+        {"name": c["name"], "uid": c["uid"][:8], "size": c["size"]} for c in auth_candidates()]}
 
 
 # ---------------------------------------------------------- 登出标记生命周期
@@ -360,6 +496,458 @@ def ensure_dirs():
         os.makedirs(d, exist_ok=True)
 
 
+# ------------------------------------------------------------ 切号全局互斥（A1）
+# 事故模型：面板点切号的同时 guard 因为额度/6004 也在自动换号，两个线程各写各的登录位、
+# 各刷各的页面，结果是「A 写的文件 + B 的清标记 + C 的 reload」交叉执行，
+# 最后谁都不知道 WB 现在到底登录的是谁。WorkDaddy 用 assertAccountSwitchIdle() 挡这个，
+# 我们这里用跨进程文件锁挡，锁必须覆盖「备份→写回→清标记→刷新→收尾」全程。
+SWITCH_LOCK_FILE = os.path.join(DATA, "switch.lock")
+SWITCH_LOCK_TTL = 1200        # 单次切号最长持有秒数，超了视为僵尸锁可被接管
+
+
+def _pid_alive(pid):
+    """判断 pid 还活着没（Windows 用 OpenProcess + STILL_ACTIVE）。"""
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+                return bool(ok) and code.value == STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+# 进程内记录「本进程持有的锁 token」：释放时先核 token，别把别的进程/线程的锁删了
+_LOCAL_LOCKS = {}
+_LOCAL_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_state(path, ttl=SWITCH_LOCK_TTL):
+    """只读：某把锁被谁持有、持有多久、持有者是否还活着。"""
+    st = {"path": path, "exists": False, "pid": 0, "owner": "",
+          "age": 0, "alive": False, "at": 0}
+    try:
+        if not os.path.exists(path):
+            return st
+        si = os.stat(path)
+        file_age = max(0, int(time.time() - si.st_mtime))
+        st.update({"exists": True, "age": file_age})
+        with open(path, encoding="utf-8", errors="replace") as f:
+            d = json.loads(f.read() or "{}")
+        at = int(d.get("at") or 0)
+        st.update({"pid": int(d.get("pid") or 0), "owner": str(d.get("owner") or ""), "at": at})
+        # 以锁内容里的时间戳为准（文件 mtime 会被 touch 之类动作改写，不可靠）
+        if at > 0:
+            st["age"] = max(0, int(time.time() - at))
+        st["alive"] = _pid_alive(st["pid"])
+    except Exception:
+        pass
+    return st
+
+
+def _acquire_file_lock(path, owner="switch", wait=0.0, ttl=SWITCH_LOCK_TTL):
+    """抢一把跨进程文件锁。返回 (是否拿到, 说明)。O_CREAT|O_EXCL 保证跨进程原子性。
+
+    僵尸判定：持有者 pid 已经不在了，或持有时长超过 ttl —— 直接改名接管，不让一次崩溃
+    永久锁死整条链路。
+    """
+    ensure_dirs()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except Exception:
+        pass
+    tok = uuid.uuid4().hex
+    payload = json.dumps({"pid": os.getpid(), "owner": str(owner)[:80], "token": tok,
+                          "at": int(time.time()),
+                          "host": os.environ.get("COMPUTERNAME", "")},
+                         ensure_ascii=False).encode("utf-8")
+    deadline = time.time() + max(0.0, float(wait or 0))
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, payload)
+                try:
+                    os.fsync(fd)
+                except Exception:
+                    pass
+            finally:
+                os.close(fd)
+            with _LOCAL_LOCKS_GUARD:
+                _LOCAL_LOCKS[path] = tok
+            return True, "已持有"
+        except FileExistsError:
+            info = _lock_state(path)
+            if (not info.get("alive")) or info.get("age", 0) > ttl:
+                stale = "%s.stale.%d.%d" % (path, os.getpid(), int(time.time() * 1000))
+                try:
+                    os.replace(path, stale)
+                    try:
+                        os.remove(stale)     # 抢走后立刻丢弃归档，别让 .stale 文件堆积
+                    except Exception:
+                        pass
+                    log("接管僵尸锁（%s pid=%s owner=%s age=%ss alive=%s）"
+                        % (os.path.basename(path), info.get("pid") or "?",
+                           info.get("owner") or "?", info.get("age") or 0, info.get("alive")))
+                    continue
+                except Exception:
+                    pass
+            if time.time() < deadline:
+                time.sleep(0.2)
+                continue
+            return False, ("另一个动作正在进行（%s pid=%s，%s，已持有 %ss），本次不并发执行"
+                           % (os.path.basename(path), info.get("pid") or "?",
+                              info.get("owner") or "?", info.get("age") or 0))
+        except Exception as e:
+            return False, "锁创建失败（%s）：%s: %s" % (os.path.basename(path), type(e).__name__, str(e)[:120])
+
+
+def _release_file_lock(path):
+    """释放自己持有的锁（先核 token，别把别人的锁删了）。"""
+    with _LOCAL_LOCKS_GUARD:
+        tok = _LOCAL_LOCKS.get(path) or ""
+    if not tok:
+        return False
+    ok = False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            d = json.loads(f.read() or "{}")
+        if str(d.get("token") or "") == tok:
+            os.remove(path)
+            ok = True
+    except Exception:
+        pass
+    with _LOCAL_LOCKS_GUARD:
+        _LOCAL_LOCKS.pop(path, None)
+    return ok
+
+
+@contextlib.contextmanager
+def _file_guard(path, owner="switch", wait=0.0, ttl=SWITCH_LOCK_TTL):
+    got, why = _acquire_file_lock(path, owner, wait, ttl)
+    if got:
+        log("锁已获取（%s / %s）" % (os.path.basename(path), owner or "switch"))
+    else:
+        log("锁被占用（%s / %s）：%s" % (os.path.basename(path), owner or "switch", why))
+    try:
+        yield got, why
+    finally:
+        if got:
+            _release_file_lock(path)
+
+
+# -------- 键控锁：同一个 uid 的凭证读写（刷新/回写）也必须有互斥，别再交叉写 --------
+LOCKS_DIR = os.path.join(DATA, "locks")
+TOKEN_LOCK_TTL = 120          # 单次 token 刷新最长持有秒数，超了视为僵尸锁
+
+
+def _lock_key_path(key):
+    safe = re.sub(r"[^0-9A-Za-z_.\-]", "_", str(key or "default"))[:64]
+    return os.path.join(LOCKS_DIR, safe + ".lock")
+
+
+@contextlib.contextmanager
+def keyed_guard(key, owner="", wait=0.0, ttl=TOKEN_LOCK_TTL):
+    """with keyed_guard("token:3a90084f") as (got, why): 按业务键互斥。"""
+    path = _lock_key_path(key)
+    with _file_guard(path, owner or key, wait=wait, ttl=ttl) as got_why:
+        yield got_why
+
+
+def _acquire_switch_lock(owner="switch", wait=0.0, ttl=SWITCH_LOCK_TTL):
+    """抢切号锁（A1 原接口，保持在 switch.lock 这条固定路径上）。"""
+    return _acquire_file_lock(SWITCH_LOCK_FILE, owner, wait, ttl)
+
+
+def _release_switch_lock():
+    return _release_file_lock(SWITCH_LOCK_FILE)
+
+
+def switch_lock_state():
+    """只读：当前切号锁被谁持有、持有多久、持有者是否还活着。"""
+    return _lock_state(SWITCH_LOCK_FILE)
+
+
+@contextlib.contextmanager
+def switch_guard(owner="switch", wait=0.0, ttl=SWITCH_LOCK_TTL):
+    """with switch_guard("panel-switch") as (got, why): ... 全程持锁，异常也释放。"""
+    with _file_guard(SWITCH_LOCK_FILE, owner, wait, ttl) as got_why:
+        yield got_why
+
+
+# ---------------------------------------------------------------- 切号流水账（P0）
+# 事故模型：切号走到「登录位已写、页面还没刷」这一步被强杀 / 断电 / WB 崩溃，
+# 只留下一个和当前内存态不一致的登录位，事后没人知道上次到底停在哪儿。
+# 这里用只追加的 journal 记 intent → written → reloaded → done/abort，
+# 下次启动一扫就知道有没有半截切号，能判断该重试还是该回滚。
+JOURNAL_FILE = os.path.join(DATA, "switch_journal.jsonl")
+_JOURNAL_LOCK = threading.Lock()
+JOURNAL_MAX_BYTES = 512 * 1024
+JOURNAL_TERMINAL = ("done", "abort", "skipped")
+
+
+def journal_append(phase, uid="", **kw):
+    """追加一条切号流水账（fsync 落盘；写失败不影响主流程）。"""
+    ensure_dirs()
+    rec = {"ts": int(time.time()),
+           "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+           "pid": os.getpid(), "phase": str(phase), "uid": str(uid or "")}
+    rec.update(kw)
+    line = json.dumps(rec, ensure_ascii=False)
+    try:
+        with _JOURNAL_LOCK:
+            try:
+                if os.path.exists(JOURNAL_FILE) and os.path.getsize(JOURNAL_FILE) > JOURNAL_MAX_BYTES:
+                    os.replace(JOURNAL_FILE, JOURNAL_FILE + ".1")
+            except Exception:
+                pass
+            fd = os.open(JOURNAL_FILE, os.O_CREAT | os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(fd, (line + "\n").encode("utf-8"))
+                try:
+                    os.fsync(fd)
+                except Exception:
+                    pass
+            finally:
+                os.close(fd)
+    except Exception as e:
+        try:
+            log("切号流水账写入失败（忽略）：%s: %s" % (type(e).__name__, str(e)[:100]))
+        except Exception:
+            pass
+    return rec
+
+
+def journal_tail(n=200):
+    """读最近 n 条流水账。"""
+    out = []
+    try:
+        if not os.path.exists(JOURNAL_FILE):
+            return out
+        with open(JOURNAL_FILE, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        for ln in lines[-int(n or 200):]:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                d = json.loads(ln)
+                if isinstance(d, dict):
+                    out.append(d)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def journal_pending(max_age_s=6 * 3600):
+    """找出「有 intent 但没终态」的半截切号。
+
+    返回 [{"uid","started_at","last_phase","age_s","pid","pid_alive"}]，从旧到新。
+    max_age_s 之外的陈年记录不报（避免历史噪声一直挂在那儿）。
+    """
+    recs = journal_tail(600)
+    open_map = {}
+    now = int(time.time())
+    for r in recs:
+        uid = str(r.get("uid") or "")
+        ph = str(r.get("phase") or "")
+        if ph == "intent":
+            open_map[uid] = r
+        elif ph in JOURNAL_TERMINAL:
+            open_map.pop(uid, None)
+        elif uid in open_map:
+            open_map[uid] = dict(open_map[uid], last_phase=ph, last_ts=r.get("ts"))
+    out = []
+    for uid, r in open_map.items():
+        started = int(r.get("ts") or 0)
+        age = max(0, now - started) if started else 0
+        if max_age_s and age > max_age_s:
+            continue
+        out.append({"uid": uid,
+                    "started_at": r.get("at") or "",
+                    "last_phase": str(r.get("last_phase") or r.get("phase") or ""),
+                    "age_s": age,
+                    "pid": int(r.get("pid") or 0),
+                    "pid_alive": _pid_alive(r.get("pid") or 0)})
+    out.sort(key=lambda x: x.get("age_s") or 0, reverse=True)
+    return out
+
+
+def switch_health():
+    """切号链路体检：僵尸锁、半截切号、登出标记、当前登录位指纹。只读。"""
+    h = {"lock": switch_lock_state(), "pending": journal_pending(),
+         "marker": {}, "auth": {}, "rhythm": {}, "advice": []}
+    try:
+        h["rhythm"] = switch_rhythm_state()
+        if h["rhythm"].get("advice"):
+            h["advice"].append(h["rhythm"]["advice"])
+        if h["rhythm"].get("hourly_cap") and h["rhythm"].get("window_count", 0) >= h["rhythm"]["hourly_cap"]:
+            h["advice"].append("1 小时内切号次数已到上限，节律闸会拦住后续切号"
+                               "（防上游按批量登录判定）")
+    except Exception as e:
+        h["rhythm"] = {"error": str(e)[:100]}
+    try:
+        h["marker"] = logout_marker_state()
+    except Exception as e:
+        h["marker"] = {"error": str(e)[:100]}
+    try:
+        path, why = resolve_auth_target("", strict=False)
+        h["auth"] = {"path": os.path.basename(path or ""), "why": why,
+                     "fp": _file_fingerprint(path) if path else "", "uid": current_uid()}
+    except Exception as e:
+        h["auth"] = {"error": str(e)[:100]}
+    if h["lock"].get("exists") and not h["lock"].get("alive"):
+        h["advice"].append("切号锁是僵尸锁（持有者进程已退出），下次切号会自动接管；"
+                           "想立刻清干净就走 switch_health 的清理动作")
+    if h["pending"]:
+        h["advice"].append("有 %d 条半截切号流水账（进程中途被杀），建议对最新那条重跑一次切号"
+                           % len(h["pending"]))
+    if h["marker"].get("exists"):
+        h["advice"].append("登录位旁边有登出标记残留，下次切号会被自动退役")
+    return h
+
+
+def startup_reconcile(auto=True, grace_sec=90):
+    """启动对账：把上次异常退出留下的垃圾收拾掉，只做「可判定安全」的动作。
+
+    上次进程被杀/断电最常见的三种残留：
+      1) 僵尸切号锁（持有者 pid 已死）——直接删，否则下次切号要先等 TTL 或接管；
+      2) 半截切号流水账（有 intent 没终态）——只报告 + 给建议，绝不自动切号，
+         因为「该回滚还是该补完」取决于 WB 当时把登录位改成了什么，误判会更糟；
+      3) 登出标记残留——报告，下次切号会自动退役。
+    auto=False 时纯只读。
+    """
+    out = {"stale_lock": False, "pending": [], "actions": [], "warnings": []}
+    try:
+        st = switch_lock_state()
+        if st.get("exists") and not st.get("alive"):
+            if auto:
+                try:
+                    os.remove(SWITCH_LOCK_FILE)
+                    out["stale_lock"] = True
+                    out["actions"].append("已清理僵尸切号锁（持有者进程 %s 已退出）"
+                                          % st.get("pid"))
+                except Exception as e:
+                    out["warnings"].append("僵尸切号锁清理失败：%s" % str(e)[:100])
+            else:
+                out["stale_lock"] = True
+                out["warnings"].append("存在僵尸切号锁，auto=False 未清理")
+    except Exception as e:
+        out["warnings"].append("切号锁检查失败：%s" % str(e)[:100])
+    try:
+        pend = journal_pending(max_age_s=6 * 3600)
+        for p in pend or []:
+            age = float(p.get("age_s") or 0)
+            item = {"uid": p.get("uid"), "last_phase": p.get("last_phase"),
+                    "age_s": int(age), "pid": p.get("pid"), "pid_alive": p.get("pid_alive")}
+            out["pending"].append(item)
+            if age >= grace_sec:
+                out["warnings"].append(
+                    "半截切号：目标 %s 停在 %s（%d 分钟前，进程%s）"
+                    % (str(item["uid"])[:8], item["last_phase"], age // 60,
+                       "还活着" if item["pid_alive"] else "已退出"))
+    except Exception as e:
+        out["warnings"].append("半截切号检查失败：%s" % str(e)[:100])
+    if out["actions"] or out["warnings"]:
+        for a in out["actions"]:
+            log("[startup] " + a)
+        for w in out["warnings"]:
+            log("[startup] !! " + w)
+    return out
+
+
+def accounts_acl_state():
+    """只读：data/accounts 当前的 ACL 摘要（安全体检用）。"""
+    out = {"dir": ACCOUNTS_DIR, "exists": os.path.isdir(ACCOUNTS_DIR), "aces": [], "wide": False}
+    if not out["exists"]:
+        return out
+    try:
+        p = subprocess.run(["icacls", ACCOUNTS_DIR], capture_output=True, text=True,
+                           timeout=15, encoding="mbcs", errors="replace")
+        lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+        out["raw"] = lines[:40]
+        wide = []
+        for ln in lines[1:]:
+            low = ln.lower()
+            for grp in ("everyone", "authenticated users", "users", "codex", "所有人",
+                        "经过身份验证的用户"):
+                if grp in low and not low.startswith("administrators"):
+                    wide.append(ln)
+                    break
+        out["wide_aces"] = wide
+        out["wide"] = bool(wide)
+    except Exception as e:
+        out["error"] = str(e)[:150]
+    return out
+
+
+def harden_accounts_acl(dry=True):
+    """把 data/accounts 的权限收紧成「只有当前用户 + SYSTEM + Administrators」。
+
+    账号备份里是 AES 加密的登录凭证，但目录本身若对 Users/Authenticated Users
+    可读，任何本机普通进程都能把 .info 拷走做离线爆破，加密只剩一层。
+    收紧后：去掉继承 ACL，只留当前用户完全控制。
+    dry=True 只报告要执行什么，不改系统状态（改权限属于变更类操作，先看后做）。
+    """
+    out = {"dir": ACCOUNTS_DIR, "dry": bool(dry), "cmds": [], "ok": False,
+           "before": accounts_acl_state()}
+    if not os.path.isdir(ACCOUNTS_DIR):
+        out["error"] = "accounts 目录不存在"
+        return out
+    user = os.environ.get("USERNAME") or ""
+    if not user:
+        out["error"] = "取不到当前用户名"
+        return out
+    cmds = [
+        ["icacls", ACCOUNTS_DIR, "/inheritance:r"],
+        ["icacls", ACCOUNTS_DIR, "/grant:r", "%s:(OI)(CI)F" % user],
+        ["icacls", ACCOUNTS_DIR, "/grant", "SYSTEM:(OI)(CI)F"],
+        ["icacls", ACCOUNTS_DIR, "/grant", "Administrators:(OI)(CI)F"],
+    ]
+    out["cmds"] = [" ".join(c) for c in cmds]
+    if dry:
+        return out
+    results = []
+    for c in cmds:
+        try:
+            p = subprocess.run(c, capture_output=True, text=True, timeout=30,
+                               encoding="mbcs", errors="replace")
+            results.append({"cmd": " ".join(c), "rc": p.returncode,
+                            "out": (p.stdout or "").strip()[:200],
+                            "err": (p.stderr or "").strip()[:200]})
+        except Exception as e:
+            results.append({"cmd": " ".join(c), "rc": -1, "err": str(e)[:150]})
+    out["results"] = results
+    out["after"] = accounts_acl_state()
+    out["ok"] = all(r.get("rc") == 0 for r in results if r.get("rc") != -1) and not out["after"].get("wide")
+    log("[sec] data/accounts ACL 收紧%s（之前是否有宽权限：%s）"
+        % ("成功" if out["ok"] else "未完全成功", bool(out["before"].get("wide"))))
+    return out
+
+
+
 def log(msg):
     ensure_dirs()
     line = "[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
@@ -430,10 +1018,28 @@ def _probe_bin(exe):
     return exe
 
 
+def _wb_fingerprint():
+    """WB 主体指纹：路径 + 大小 + mtime。变了说明可能轮换了 atRestSecretKey。"""
+    try:
+        exe = _probe_bin(cfg()["wb_exe"]) or ""
+        st = os.stat(exe)
+        return "%s|%d|%d" % (exe, st.st_size, int(st.st_mtime))
+    except Exception:
+        return ""
+
+
 def secret_key(force=False):
-    """取 AES-256 主密钥（32 字节）。失败缓存 60 秒，避免反复拉进程。"""
+    """取 AES-256 主密钥（32 字节）。失败缓存 60 秒，避免反复拉进程。
+
+    0.8.22：密钥缓存加 WB 指纹校验。WB 升级/重装会轮换 atRestSecretKey，
+    旧缓存解不开新信封；指纹一变就自动重取，避免常驻进程"永久解不开"。
+    """
     if KEY_CACHE["key"] and not force:
-        return KEY_CACHE["key"]
+        fp = _wb_fingerprint()
+        if not fp or not KEY_CACHE.get("fp") or fp == KEY_CACHE["fp"]:
+            return KEY_CACHE["key"]
+        log("[key] WB 指纹变化，重建主密钥缓存")
+        force = True
     if not force and KEY_CACHE["fail_at"] and time.time() - KEY_CACHE["fail_at"] < KEY_RETRY_SECONDS:
         raise RuntimeError(KEY_CACHE["reason"] or "取密钥暂不可用")
     exe = cfg()["wb_exe"]
@@ -467,6 +1073,7 @@ def secret_key(force=False):
                 break
             KEY_CACHE["key"] = key
             KEY_CACHE["fail_at"] = 0.0
+            KEY_CACHE["fp"] = _wb_fingerprint()
             return key
     KEY_CACHE["fail_at"] = time.time()
     KEY_CACHE["reason"] = "取密钥失败: %s %s" % ((r.stderr or "").strip()[:150], out.strip()[:80])
@@ -525,12 +1132,17 @@ def _is_env(node):
     return isinstance(node, dict) and node.get("$wbEncrypted") == 1 and isinstance(node.get("envelope"), str)
 
 
-def decrypt_tree(node, key=None, stats=None):
-    """原地语义解密：把所有 $wbEncrypted 信封替换成明文值；失败保留原值。"""
+def decrypt_tree(node, key=None, stats=None, _retry=True):
+    """原地语义解密：把所有 $wbEncrypted 信封替换成明文值；失败保留原值。
+
+    0.8.22：单次解密失败且未由调用方指定密钥时，强制重建主密钥后重试一次。
+    WB 升级或安全策略轮换 atRestSecretKey 后，旧缓存密钥会安静地全部解不开，
+    这里做一次自愈，避免"备份全部读不出、刷新全部失败"的静默雪崩。
+    """
     if stats is None:
         stats = {"ok": 0, "fail": 0}
     if isinstance(node, list):
-        return [decrypt_tree(x, key, stats) for x in node]
+        return [decrypt_tree(x, key, stats, _retry) for x in node]
     if isinstance(node, dict):
         if _is_env(node):
             try:
@@ -538,10 +1150,19 @@ def decrypt_tree(node, key=None, stats=None):
                 stats["ok"] += 1
                 return open_envelope(_parse_env(node), k)
             except Exception as e:
+                if _retry and not key:
+                    try:
+                        k2 = secret_key(force=True)
+                        v = open_envelope(_parse_env(node), k2)
+                        log("[key] 解密失败后重建主密钥成功（疑似 WB 轮换了密钥）")
+                        stats["ok"] += 1
+                        return v
+                    except Exception:
+                        pass
                 stats["fail"] += 1
                 log("解密失败: %s" % str(e)[:120])
                 return node
-        return {k2: decrypt_tree(v, key, stats) for k2, v in node.items()}
+        return {k2: decrypt_tree(v, key, stats, _retry) for k2, v in node.items()}
     return node
 
 
@@ -627,6 +1248,12 @@ def read_plain(path=None, use_cache=True):
     return plain
 
 
+_WIN_TRANSIENT_CODES = {1, 5, 32, 33, 145, 152, 1104}
+# 1=ERROR_INVALID_FUNCTION(Python 未知 errno 的兜底映射) 5=ACCESS_DENIED
+# 32=SHARING_VIOLATION 33=LOCK_VIOLATION 145=DIR_NOT_EMPTY 152=TOO_MANY_OPENED
+# 1104=NO_MORE_FILES —— 都按「等一下再来」处理，不当成硬失败
+
+
 def _atomic_write(path, data):
     """原子写文件。
 
@@ -644,16 +1271,31 @@ def _atomic_write(path, data):
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        delay = 0.05
-        for attempt in range(10):
+        # P0 硬化：Windows 上 rename 失败绝大多数不是「真没权限」，而是杀软实时扫描或
+        # 别的进程短暂持有句柄导致的瞬时错误（ERROR_ACCESS_DENIED / SHARING_VIOLATION /
+        # LOCK_VIOLATION）。WorkDaddy 的 atomic-file-write.js 为此重试到 80 次，
+        # 这里对齐；非 Windows 平台瞬时错误面小，只做少量重试。
+        delay = 0.02
+        attempts = 80 if os.name == "nt" else 6
+        for attempt in range(attempts):
             try:
                 os.replace(tmp, path)
                 return
-            except PermissionError:
-                if attempt == 9:
+            except OSError as e:
+                code = getattr(e, "winerror", None)
+                if code is not None:
+                    transient = code in _WIN_TRANSIENT_CODES
+                else:
+                    transient = isinstance(e, PermissionError)
+                if not transient or attempt == attempts - 1:
                     raise
+                if code == 5 and attempt == 0 and os.path.exists(path):
+                    try:
+                        os.chmod(path, 0o666)   # 只读位是 EPERM 的常见诱因，先摘掉再重试
+                    except Exception:
+                        pass
                 time.sleep(delay)
-                delay = min(delay * 2.0, 1.0)
+                delay = min(delay * 2.0, 0.25)
     finally:
         try:
             if os.path.exists(tmp):
@@ -738,8 +1380,172 @@ def backup_current():
         log("已备份账号 %s" % uid[:8])
     info = current_account()
     update_meta(uid, nickname=info.get("nickname"), phone=info.get("phone"),
-                uin=info.get("uin"), domain=info.get("domain"))
+                uin=info.get("uin"), domain=info.get("domain"),
+                authFileName=os.path.basename(src))
     return uid
+
+
+
+def _auth_exp_key(plain):
+    """取凭证里的「过期时间」，用于判断两份登录文件谁更新。
+
+    不同版本 WB 写法不一致（数字毫秒 / ISO 字符串），这里统一成可比较的键：
+    数字一律按毫秒归一，字符串按 ISO8601 字典序（天然有序）。取不出一致类型时返回 None。
+    """
+    a = (plain or {}).get("auth") or {}
+    for k in ("expiresAt", "expireAt", "expires_at", "exp"):
+        v = a.get(k)
+        if v in (None, "", 0, "0"):
+            continue
+        if isinstance(v, (int, float)):
+            return ("n", float(v) / 1000.0 if float(v) > 1e12 else float(v))
+        s = str(v).strip()
+        if s.isdigit():
+            f = float(s)
+            return ("n", f / 1000.0 if f > 1e12 else f)
+        return ("s", s)
+    return None
+
+
+_AUTH_WATCH = {"last_fp": "", "last_check": 0.0, "last_changed_at": 0.0, "last_reason": ""}
+AUTH_WATCH_FILE = os.path.join(DATA, "auth_watch.json")
+
+
+def _save_auth_watch(out):
+    """0.8.24：哨兵结果落盘，让别的进程也看得见。
+
+    修的真问题：_AUTH_WATCH 是进程内内存 dict。auth_watch_tick() 只在 workmom_guard.py
+    里被调用，而 /health 的 switch.auth_watch 是 server.py 读自己进程的内存 —— 两边不是
+    同一份；本机实测 guard 压根没在跑，于是这个字段永远是空的，等于能力写了但没上岗。
+    落盘 + 读盘兜底后：谁跑 tick 谁写盘，谁问 state 谁读盘。
+    """
+    ensure_dirs()
+    _atomic_write(AUTH_WATCH_FILE,
+                  json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def auth_watch_tick(stable_gap=0.4):
+    out = _auth_watch_tick_inner(stable_gap)
+    out["at"] = int(time.time())
+    try:
+        _save_auth_watch(out)
+    except Exception as e:
+        out["save_err"] = "%s: %s" % (type(e).__name__, str(e)[:80])
+    return out
+
+
+def _auth_watch_tick_inner(stable_gap=0.4):
+    """登录位漂移感知 + 备份自愈（对标 WorkDaddy 的 cdp-auth 自动备份，但不依赖 CDP 事件流）。
+
+    要解决的坑：WB 自己在后台轮换 accessToken、或重启/重登后重写了一整份登录文件，
+    而我们 accounts/<uid>.info 里的备份还是旧凭证 —— 切回来就用过期 token，
+    表现为「切过去立刻掉线 / 刷不出额度」。这里检测登录位指纹变化，把更新的那份同步成备份。
+
+    安全边界：
+      1. 只读登录位、只写 accounts/ 备份，绝不写登录位 → 不受 auth_write_disabled 硬闸影响；
+      2. 只在「备份缺失」或「登录位令牌比备份更新」时整份同步，避免把刚刷新的新 token 盖回旧的；
+      3. 与 token 刷新共用 token:<uid> 键控锁，防止整份覆盖和 CAS 回写互相踩；
+      4. 指纹变化后先做一次稳定性复采（文件可能正被写一半），不一致就下轮再说。
+    """
+    out = {"changed": False, "backed_up": False, "uid": "", "why": ""}
+    try:
+        cur = auth_file()
+        if not os.path.exists(cur):
+            out["why"] = "登录位不存在"
+            return out
+        fp = _file_fingerprint(cur)
+        uid = _auth_file_uid(cur)
+        if not uid:
+            out["why"] = "登录位读不到 uid"
+            return out
+        out["uid"] = uid
+        _AUTH_WATCH["last_check"] = time.time()
+        last = str((load_meta().get(uid) or {}).get("authFp") or "")
+        if not last:
+            update_meta(uid, authFp=fp)
+            out["why"] = "首次记录基线"
+            _AUTH_WATCH["last_fp"] = fp
+            return out
+        if last == fp:
+            _AUTH_WATCH["last_fp"] = fp
+            return out
+
+        # 指纹变了：先确认不是「正在写一半」
+        time.sleep(max(0.0, float(stable_gap)))
+        if _file_fingerprint(cur) != fp:
+            out["why"] = "登录文件正在被写，下轮再判"
+            return out
+        out["changed"] = True
+        _AUTH_WATCH["last_changed_at"] = time.time()
+
+        dst = backup_path(uid)
+        reason = ""
+        if not os.path.exists(dst):
+            reason = "备份缺失"
+        else:
+            try:
+                ke, kb = _auth_exp_key(read_plain(cur)), _auth_exp_key(read_plain(dst))
+                if ke and kb and ke[0] == kb[0] and ke[1] > kb[1]:
+                    reason = "登录位令牌更新"
+            except Exception as e:
+                reason = "备份解不开(%s)" % type(e).__name__
+
+        lk = _lock_key_path("token:%s" % uid[:8])
+        got, why = _acquire_file_lock(lk, "authwatch:%s" % uid[:8], wait=3.0, ttl=TOKEN_LOCK_TTL)
+        if not got:
+            out["why"] = "该号正在刷新/回写，本轮不同步"
+            _AUTH_WATCH["last_reason"] = out["why"]
+            return out
+        try:
+            if reason:
+                with open(cur, "rb") as f:
+                    raw = f.read()
+                _atomic_write(dst, raw)
+                out["backed_up"] = True
+                _AUTH_WATCH["last_reason"] = reason
+                log("登录位漂移已同步备份 %s（%s，%s）" % (uid[:8], reason, fp))
+                try:
+                    journal_append("note", uid, event="backup_synced", reason=reason, fp=fp)
+                except Exception:
+                    pass
+            else:
+                out["why"] = "备份不比登录位旧，只更新指纹"
+            update_meta(uid, authFp=fp, authFileName=os.path.basename(cur))
+            _AUTH_WATCH["last_fp"] = fp
+        finally:
+            _release_file_lock(lk)
+        return out
+    except Exception as e:
+        out["why"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+        return out
+
+
+def auth_watch_state():
+    """只读：漂移感知的最近一次结果，给面板/健康检查用。
+
+    0.8.24：本进程内存没有有效结果（本进程没跑过 tick）时，读 data/auth_watch.json 兜底 ——
+    tick 可能跑在 guard 或 server 的哪个进程里，谁写盘谁算数，别再给个恒空字段糊弄人。
+    """
+    st = dict(_AUTH_WATCH)
+    if not st.get("last_check"):
+        try:
+            with open(AUTH_WATCH_FILE, "r", encoding="utf-8") as f:
+                disk = json.load(f) or {}
+            if isinstance(disk, dict) and disk:
+                at = int(disk.get("at") or 0)
+                st["last_fp"] = str(disk.get("last_fp") or "")
+                st["last_reason"] = str(disk.get("last_reason") or "")
+                st["last_check"] = float(at or 0)
+                st["last_changed_at"] = float(disk.get("at") or 0) if disk.get("changed") else 0.0
+                st["last_result"] = disk
+                st["source"] = "disk"
+                st["age_s"] = int(time.time() - at) if at else -1
+                return st
+        except Exception:
+            pass
+    st["source"] = "mem"
+    st["age_s"] = int(time.time() - st["last_check"]) if st["last_check"] else -1
+    return st
 
 
 def import_external_backups():
@@ -842,6 +1648,20 @@ def _jwt_exp_ms(tok):
         return 0
 
 
+def _crypto_missing():
+    """0.8.25：本进程是否缺 cryptography。
+
+    WB 的凭证是信封密文（$wbEncrypted/envelope），没有 cryptography 就解不开。
+    缺了还不算崩 —— decrypt_tree 会降级保留原密文返回 —— 但后续把密文当 Bearer
+    发出去必然 401，于是「环境坏了」被误读成「号死了」。这里单独探一次，供上层区分。
+    """
+    try:
+        import importlib.util as _ilu
+        return _ilu.find_spec("cryptography") is None
+    except Exception:
+        return True
+
+
 def probe_backup_token(uid, timeout=None, use_network=None):
     """切号前体检：这份快照里的登录态，上游现在还认不认？
 
@@ -871,6 +1691,20 @@ def probe_backup_token(uid, timeout=None, use_network=None):
         plain = decrypt_tree(read_raw(src)) or {}
         auth = dict(plain.get("auth") or {})
     except Exception as e:
+        # 0.8.25：解不开 ≠ 号死了。
+        # 旧行为一律 alive=False，跑在缺 cryptography 的解释器上时（例如 Marvis 自带
+        # runtime python311）加密信封解不开，会把活号假判成「上游 401 死号」，还会让
+        # write_login_from_backup 抛 SnapshotStaleError 假拦切号 —— 查半天查不出因，
+        # 因为号是好的、环境是坏的。
+        # 现在按成因分开处理：
+        #   a) 本进程缺 cryptography → 纯环境问题，abstain（alive=None，说明不清），
+        #      让上层按原逻辑放行，同时在 msg 里点名真因，一眼看出是环境坏了；
+        #   b) 依赖齐全却仍解不开 → 快照文件真坏了，保守拦住（alive=False）。
+        if _crypto_missing():
+            return _done(None,
+                         "本进程解不开凭证信封（缺 cryptography，解释器=%s），"
+                         "体检无结论，按原逻辑放行: %s" % (sys.executable, str(e)[:100]),
+                         "skip")
         # 解密不出来就写回一个坏文件，同样要拦
         return _done(False, "快照解密失败: %s" % str(e)[:120], "local")
 
@@ -988,13 +1822,72 @@ def write_login_from_backup(uid, force=False, probe=None):
                 pass
             log("快照 %s 体检通过（%s，%sms）" % (uid[:8], r.get("msg"), r.get("ms")))
 
-    cur = auth_file()
+    # A2：写回目标必须动态解析出来，解析不出唯一目标就拒绝，绝不猜着写
+    target, target_why = resolve_auth_target(uid, strict=True, refresh=True)
+    if not target:
+        raise RuntimeError("没找到该账号对应的登录位文件：%s" % target_why)
+
+    # A4（0.8.25）：活跃登录位校正。
+    # 2026-12-10 实测事故：36c70d2d 的 meta.authFileName 指向历史遗留的
+    # Tencent-Cloud.coding-copilot.info，写回字节回读校验全过、reload 也跑满 45 秒，
+    # 但 WB 5.12.3 只读 workbuddy-desktop.info，现象就是「切完还是旧号、fp_after 与
+    # fp_before 一模一样」。单实例 WB 只认自己那一个活跃登录位，写别的文件必然白跑，
+    # 所以这里强制校正为活跃位；校正成功后下面的 update_meta 会把 meta 一并修好，
+    # 下次 A2 解析直接命中，不再绕路。
+    try:
+        live, live_why = resolve_auth_target("", strict=False)
+    except Exception:
+        live, live_why = "", ""
+    if live and os.path.abspath(live) != os.path.abspath(target):
+        live_ok = False
+        try:
+            with open(live, "rb") as f:
+                live_raw = f.read()
+            live_obj = json.loads(live_raw.decode("utf-8"))
+            lu = str(((live_obj or {}).get("account") or {}).get("uid") or "")
+            live_ok = bool(lu) and len(live_raw) >= 256
+        except Exception:
+            live_ok = False
+        if live_ok:
+            log("写回目标校正：%s → %s（活跃登录位；原依据：%s / %s）"
+                % (os.path.basename(target), os.path.basename(live),
+                   target_why, live_why))
+            try:
+                journal_append("write_target_corrected", uid,
+                               from_file=os.path.basename(target),
+                               to_file=os.path.basename(live),
+                               why=str(target_why)[:120])
+            except Exception:
+                pass
+            target, target_why = live, "活跃登录位校正（原 %s）" % target_why
+        else:
+            log("活跃登录位 %s 不可用，仍按解析结果写入 %s"
+                % (os.path.basename(live), os.path.basename(target)))
+    log("写回目标登录位 → %s（依据：%s）" % (os.path.basename(target), target_why))
+
+    cur = target
     try:
         if os.path.exists(cur):
             _atomic_write(cur + ".prev", open(cur, "rb").read())
     except Exception:
         pass
     _atomic_write(cur, raw)
+    # A3：写完回读复核字节，防「写了但没落盘 / 落了半截」被当成切号成功
+    try:
+        with open(cur, "rb") as f:
+            back = f.read()
+        if hashlib.sha1(back).hexdigest() != hashlib.sha1(raw).hexdigest():
+            raise RuntimeError("写回后回读校验不一致（目标 %s）" % os.path.basename(cur))
+    except RuntimeError:
+        raise
+    except Exception as e:
+        log("写回后回读校验跳过（%s: %s）" % (type(e).__name__, str(e)[:100]))
+    # 记下这个号实际用的是哪个登录位文件，下次 A2 解析时它就是最强证据
+    try:
+        update_meta(uid, authFileName=os.path.basename(cur))
+    except Exception:
+        pass
+
     # 写回完成后立刻退役登出标记（顺序不能反）：标记存在期间 WB 会忽略登录文件，
     # 先削减标记再写会出现「无标记 + 旧登录文件」的窗口，WB 若正好读就是登出态。
     try:
@@ -1005,6 +1898,25 @@ def write_login_from_backup(uid, force=False, probe=None):
             log("写回 %s 后清登出标记失败（%s），刷新大概率仍是旧号" % (uid[:8], why))
     except Exception as e:
         log("清登出标记异常（忽略，继续刷新）：%s: %s" % (type(e).__name__, str(e)[:120]))
+    # A5（0.8.25）：写完立刻核对「活跃登录位」的指纹，别等 reload 白跑 45 秒才发现写歪了。
+    # 判据：活跃位内容的 sha1 指纹必须等于刚写入的字节指纹；不等就说明要么写错文件，
+    # 要么 WB 已抢先覆盖（它自己刷新 token 时也会写），两种都必须留证据。
+    try:
+        want_fp = "%d:%s" % (len(raw), hashlib.sha1(raw).hexdigest()[:16])
+        got_fp = _file_fingerprint(auth_file())
+        if got_fp and got_fp != want_fp:
+            try:
+                journal_append("write_mismatch", uid, want=want_fp, got=got_fp,
+                               file=os.path.basename(auth_file()))
+            except Exception:
+                pass
+            log("写回后活跃登录位指纹不符（want=%s got=%s，活跃位=%s），"
+                "WB 可能已覆盖或写歪，reload 大概率白跑"
+                % (want_fp, got_fp, os.path.basename(auth_file())))
+        elif got_fp:
+            log("写回后活跃登录位指纹一致（%s）" % got_fp)
+    except Exception as e:
+        log("写回后指纹核对跳过（%s: %s）" % (type(e).__name__, str(e)[:80]))
     _RAW_CACHE.update({"path": None, "plain": None, "mtime": 0.0, "size": -1})
     return True
 
@@ -1091,29 +2003,87 @@ def wb_profile(timeout=12):
         c.close()
 
 
-def reload_wb_page(uid="", wait=45):
-    """清 URL accountSnapshot → Page.reload → 等 profile 变目标号。全程不重启 WB。"""
-    c = _Cdp(_page_ws())
+def _file_fingerprint(path):
+    """登录位文件的指纹（大小+sha1 前 16 位），用来发现「刷新期间 WB 又覆盖了登录位」。"""
     try:
-        c.call("Runtime.evaluate", {"expression": CLEAR_SNAPSHOT_JS, "returnByValue": True}, 10)
-        c.call("Page.reload", {"ignoreCache": False}, 15)
-    finally:
-        c.close()
+        with open(path, "rb") as f:
+            raw = f.read()
+        return "%d:%s" % (len(raw), hashlib.sha1(raw).hexdigest()[:16])
+    except Exception:
+        return ""
+
+
+def reload_wb_page(uid="", wait=45):
+    """让 WB 重新读登录位：预检 CDP → 前置闸登出标记 → 清 accountSnapshot → reload → 双采样确认。
+
+    A3 硬化（0.8.17）：
+      1) CDP 连不上就直接返回，不刷——「刷了根本没读新文件」比不刷更难排查；
+      2) 登出标记还在时先清，清不掉就中止刷新，因为此时刷出来只会是登出页；
+      3) 成功判据从「采到一次目标 uid」改成「连续两次采样一致」，排除刷新过渡态误判；
+      4) 记写回时的文件指纹，刷新期间文件被改写会在结果里标 auth_file_changed。
+    """
+    uid = str(uid or "")
+    # 1) CDP 预检
+    try:
+        ws = _page_ws()
+    except Exception as e:
+        return False, {"error": "CDP 不可用（%s），没做刷新：WB 还没机会读到新登录文件"
+                                % str(e)[:120], "cdp_down": True}
+    # 2) 登出标记前置闸
+    try:
+        st = logout_marker_state()
+    except Exception:
+        st = {}
+    if st.get("exists"):
+        done, why = retire_logout_marker()
+        if not done:
+            return False, {"error": "登出标记清不掉（%s），已放弃刷新：此时刷新只会刷出登出页"
+                                    % why, "marker_blocked": True}
+        log("刷新前发现登出标记，已清理（%s）" % why)
+    # 3) 记录目标登录位指纹
+    tgt = auth_file()
+    fp0 = _file_fingerprint(tgt)
+    try:
+        c = _Cdp(ws)
+        try:
+            c.call("Runtime.evaluate", {"expression": CLEAR_SNAPSHOT_JS, "returnByValue": True}, 10)
+            c.call("Page.reload", {"ignoreCache": False}, 15)
+        finally:
+            c.close()
+    except Exception as e:
+        return False, {"error": "CDP 刷新失败：%s: %s" % (type(e).__name__, str(e)[:120])}
     time.sleep(3)
     deadline = time.time() + wait
     err = "刷新后没读到目标账号 profile"
+    hit = 0
+    last_uid = ""
     while time.time() < deadline:
+        p = {}
         try:
             p = wb_profile()
-            if p.get("uid"):
-                if not uid or p["uid"] == uid:
-                    return True, {"uid": p["uid"], "nickname": p.get("nickname", ""),
-                                  "isPro": p.get("isPro")}
-                err = "刷新后仍是 %s" % str(p["uid"])[:8]
         except Exception as e:
             err = "%s: %s" % (type(e).__name__, str(e)[:120])
-        time.sleep(2)
-    return False, {"error": err}
+        pu = str((p or {}).get("uid") or "")
+        if pu:
+            last_uid = pu
+            if not uid or pu == uid:
+                hit += 1
+                if hit >= 2:      # 双采样：隔一次轮询再确认，躲开刷新过渡态
+                    info = {"uid": pu, "nickname": p.get("nickname", ""),
+                            "isPro": p.get("isPro"), "samples": hit}
+                    fp1 = _file_fingerprint(tgt)
+                    if fp0 and fp1 and fp0 != fp1:
+                        info["auth_file_changed"] = True
+                        log("注意：刷新期间登录位被改写（%s → %s），WB 可能回写了自己的登录态"
+                            % (fp0, fp1))
+                    return True, info
+                time.sleep(1.2)
+                continue
+            hit = 0
+            err = "刷新后仍是 %s（目标 %s）" % (pu[:8], uid[:8] or "-")
+        time.sleep(1.5)
+    return False, {"error": err, "last_uid": last_uid}
+
 
 
 def wd_api_switch(uid, timeout=180):
@@ -1160,25 +2130,262 @@ def wd_api_switch(uid, timeout=180):
 
 
 def seamless_switch(uid, reload=True, allow_restart=False, force=False):
+    """无感切号总入口（A1）：全程持有跨进程切号锁。
+
+    锁覆盖「备份当前 → 写回登录位 → 清登出标记 → CDP 刷新 → 收尾」整条链路，
+    面板点击、guard 自动换号、命令行调用三者并发时只有一个能进，其余拿到 busy 立刻返回。
+    """
+    uid = str(uid or "").strip()
+    with switch_guard("seamless_switch:%s" % (uid[:8] or "-")) as (got, why):
+        if not got:
+            return False, {"error": why, "busy": True}
+        return _seamless_switch_impl(uid, reload=reload,
+                                     allow_restart=allow_restart, force=force)
+
+
+# ---------------------------------------------------------------- 切号节律（风控对抗）
+# 上游风控对「同一出口 IP 短时间内连续登录多个账号」最敏感，判定特征就是
+# 切换间隔过短、一轮里连切多个不同号。这里把切号当成有成本的动作来治理：
+#   1) 最小间隔：两次真实切号之间至少 min_gap（再加 0~jitter 的随机抖动，
+#      避免出现机械等间隔这种更明显的机器特征）；
+#   2) 小时频次上限：窗口内切号次数超过 hourly_cap 直接熔断到下一个窗口；
+#   3) 连切惩罚：窗口内出现过多不同账号时，追加 burst_penalty 冷却，
+#      把「一轮扫 5 个号」这种最危险的行为按下去。
+# 状态落盘 data/switch_rhythm.json，面板与 guard 共用同一份，跨进程一致。
+RHYTHM_FILE = os.path.join(DATA, "switch_rhythm.json")
+_RHYTHM_LOCK = threading.Lock()
+RHYTHM_KEEP = 200
+
+
+def _rhythm_cfg():
+    c = cfg()
+    def _num(key, dft):
+        try:
+            v = float(c.get(key, dft))
+            return v if v >= 0 else dft
+        except Exception:
+            return dft
+    return {
+        "min_gap_sec": _num("switch_min_gap_sec", 20.0),
+        "jitter_sec": _num("switch_jitter_sec", 8.0),
+        "hourly_cap": int(_num("switch_hourly_cap", 12)),
+        "window_sec": _num("switch_rhythm_window_sec", 3600.0),
+        "burst_distinct": int(_num("switch_burst_distinct", 3)),
+        "burst_penalty_sec": _num("switch_burst_penalty_sec", 120.0),
+    }
+
+
+def _rhythm_load():
+    """读节律状态；坏了就当空的，绝不因为一个状态文件把切号卡死。"""
+    try:
+        with open(RHYTHM_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            if not isinstance(d.get("hist"), list):
+                d["hist"] = []
+            return d
+    except Exception:
+        pass
+    return {"last_at": 0, "last_uid": "", "hist": []}
+
+
+def _rhythm_save(st):
+    try:
+        os.makedirs(os.path.dirname(RHYTHM_FILE), exist_ok=True)
+        _atomic_write(RHYTHM_FILE, json.dumps(st, ensure_ascii=False).encode("utf-8"))
+        return True
+    except Exception as e:
+        log("!! 写切号节律状态失败（不影响本次切号）：%s" % str(e)[:120])
+        return False
+
+
+def _rhythm_window(st, win):
+    now = time.time()
+    hist = []
+    for row in st.get("hist") or []:
+        try:
+            ts = float(row[0])
+            u = str(row[1] or "")
+        except Exception:
+            continue
+        if now - ts <= win:
+            hist.append([ts, u])
+    return hist
+
+
+def switch_rhythm_state():
+    """只读：当前节律状态 + 下一次允许切号的时间（给面板/health 看）。"""
+    rc = _rhythm_cfg()
+    st = _rhythm_load()
+    win = _rhythm_window(st, rc["window_sec"])
+    now = time.time()
+    last_at = float(st.get("last_at") or 0)
+    gap_need = rc["min_gap_sec"] + rc["jitter_sec"] / 2.0
+    if len(set(u for _t, u in win)) >= rc["burst_distinct"]:
+        gap_need += rc["burst_penalty_sec"]
+    return {
+        "last_at": int(last_at) if last_at else 0,
+        "last_uid": st.get("last_uid") or "",
+        "since_last_sec": int(now - last_at) if last_at else -1,
+        "min_gap_sec": rc["min_gap_sec"],
+        "gap_need_sec": int(gap_need),
+        "next_ok_in_sec": max(0, int(gap_need - (now - last_at))) if last_at else 0,
+        "window_sec": int(rc["window_sec"]),
+        "window_count": len(win),
+        "window_distinct": len(set(u for _t, u in win)),
+        "hourly_cap": rc["hourly_cap"],
+        "advice": ("切太勤了，等 %ds 再切" % max(0, int(gap_need - (now - last_at))))
+                  if last_at and (now - last_at) < gap_need else "",
+    }
+
+
+def switch_rhythm_check(uid="", reason="", advance=False):
+    """切号节律闸。返回 {ok, wait_s, why, ...}；advance=True 时通过即记账。
+
+    advance 记录的是「尝试」，不是「成功」——被风控看见的是登录动作本身，
+    切失败也一样算一次登录，所以失败也要占额度。
+    """
+    rc = _rhythm_cfg()
+    uid = str(uid or "")
+    with _RHYTHM_LOCK:
+        st = _rhythm_load()
+        now = time.time()
+        win = _rhythm_window(st, rc["window_sec"])
+        last_at = float(st.get("last_at") or 0)
+        distinct = len(set(u for _t, u in win))
+        # 抖动：按 uid + 上次时间派生，同一目标同一时刻结果稳定，便于复现与测试
+        jit = 0.0
+        if rc["jitter_sec"] > 0:
+            seed = ("%s|%s" % (uid, int(last_at))).encode("utf-8")
+            jit = (int(hashlib.sha1(seed).hexdigest()[:8], 16) % 1000) / 1000.0 * rc["jitter_sec"]
+        need = rc["min_gap_sec"] + jit
+        burst = distinct >= rc["burst_distinct"]
+        if burst:
+            need += rc["burst_penalty_sec"]
+        out = {"ok": True, "wait_s": 0, "min_gap_sec": rc["min_gap_sec"],
+               "gap_need_sec": int(need), "window_count": len(win),
+               "window_distinct": distinct, "burst": burst}
+        if rc["hourly_cap"] > 0 and len(win) >= rc["hourly_cap"]:
+            out.update(ok=False, wait_s=max(1, int(rc["window_sec"] - (now - win[0][0]))),
+                       why="1 小时内已切 %d 次，到上限 %d 次，先停手" % (len(win), rc["hourly_cap"]))
+            return out
+        if last_at and (now - last_at) < need:
+            out.update(ok=False, wait_s=max(1, int(need - (now - last_at))),
+                       why="离上次切号才 %ds，至少隔 %ds（防连切被上游判批量登录）"
+                           % (int(now - last_at), int(need)))
+            return out
+        if advance:
+            win.append([now, uid])
+            st["last_at"] = now
+            st["last_uid"] = uid
+            st["hist"] = win[-RHYTHM_KEEP:]
+            st["last_reason"] = str(reason or "")[:40]
+            _rhythm_save(st)
+            journal_append("note", uid, event="rhythm_pass", reason=str(reason or "")[:40],
+                           gap=int(now - last_at) if last_at else -1, burst=burst)
+        return out
+
+
+SWITCH_ROLLBACK_PROBE_SECS = 3.0
+
+
+def post_switch_verify(uid, fp_before="", wait_s=None, extra_wait=0.0):
+    """切号成功后的「回落检测」：等几秒再回读，看 WB 有没有把我们写进去的登录位又改掉。
+
+    典型被回滚的场景：WB 自己那次 session 过期回写、或另一路动作（daemon / guard）
+    在我们后面又写了一次登录位。出现回落不等于「这次切号失败」（当下页面确实是新号），
+    但必须记账 + 告警 —— 否则后续所有判断都建立在一个已经不存在的前提上。
+    """
+    if wait_s is None:
+        try:
+            wait_s = float(cfg().get("switch_rollback_probe_secs", SWITCH_ROLLBACK_PROBE_SECS))
+        except Exception:
+            wait_s = SWITCH_ROLLBACK_PROBE_SECS
+    if wait_s <= 0:
+        return {"probed": False}
+    time.sleep(max(0.0, float(wait_s) + float(extra_wait or 0)))
+    out = {"probed": True, "uid": "", "rollback": False,
+           "fp": "", "fp_before": fp_before, "marker": {}}
+    try:
+        out["uid"] = str(current_uid() or "")
+    except Exception:
+        pass
+    try:
+        path, _why = resolve_auth_target(uid, strict=False)
+        out["fp"] = _file_fingerprint(path) if path else ""
+    except Exception:
+        pass
+    try:
+        out["marker"] = logout_marker_state()
+    except Exception:
+        pass
+    if out["uid"] and out["uid"] != uid:
+        out["rollback"] = True
+        log("切号回落检测：切到 %s 后 %.1fs 当前 uid 变成 %s（被 WB 或另一路动作覆盖）"
+            % (uid[:8], wait_s, out["uid"][:8]))
+        journal_append("rollback", uid, current=out["uid"],
+                       fp=out["fp"], fp_before=fp_before)
+    elif fp_before and out["fp"] and out["fp"] != fp_before and out["uid"] == uid:
+        # 登录位字节变了但号还是对的：多半是 WB 自己把令牌刷了，属于正常，仅记录
+        try:
+            journal_append("relogin_rewrite", uid, fp=out["fp"], fp_before=fp_before)
+        except Exception:
+            pass
+    return out
+
+
+def _seamless_switch_impl(uid, reload=True, allow_restart=False, force=False):
     """无感切号总入口：自研写文件 + 自研 CDP 刷新；daemon 退路；不默认重启。
 
     force=True 跳过写回前的快照体检（面板上二次确认过的强制切号走这里）。
     快照被判死时返回 need_relogin=True，调用方据此提示「去重登」，不要重试。
+    P0：全程写切号流水账，成功后再做一次回落检测。
     """
     uid = str(uid or "").strip()
     if not uid:
         return False, {"error": "缺少 uid"}
     if auth_write_disabled():
+        journal_append("abort", uid, stage="gate", error="auth_write_disabled")
         return False, {"error": "切号已被硬闸关闭（auth_write_disabled=true），"
                                 "WB 5.12.3 会因登录位被改写而强制登出，请人工登录",
                        "disabled": True}
-    if uid == current_uid():
+    try:
+        cur0 = str(current_uid() or "")
+    except Exception:
+        cur0 = ""
+    if uid == cur0:
+        journal_append("skipped", uid, why="already_current")
         return True, {"uid": uid, "skipped": True, "nickname": current_account().get("nickname", "")}
+    # 节律闸：强制切号（force，面板二次确认过）放行，其余一律按节律排队。
+    # 记账记的是「尝试」，切失败也算一次登录，别让连点把账号送进风控。
+    if not force:
+        rc = switch_rhythm_check(uid, reason="switch", advance=True)
+        if not rc.get("ok"):
+            journal_append("skipped", uid, why="rhythm", wait_s=rc.get("wait_s"))
+            log("切号节律拦下 %s：%s" % (uid[:8], rc.get("why")))
+            return False, {"uid": uid, "error": rc.get("why"), "rhythm": True,
+                           "wait_s": rc.get("wait_s"), "gap_need_sec": rc.get("gap_need_sec")}
     t0 = time.time()
+    fp_before = ""
+    try:
+        fp_before = _file_fingerprint(auth_file())
+    except Exception:
+        pass
+    journal_append("intent", uid, prev=cur0, force=bool(force),
+                   reload=bool(reload), fp_before=fp_before)
     try:
         backup_current()
+        journal_append("backup_done", uid)
+        journal_append("writing", uid)
         write_login_from_backup(uid, force=force)
+        fp_written = ""
+        try:
+            fp_written = _file_fingerprint(auth_file())
+        except Exception:
+            pass
+        journal_append("written", uid, fp_after=fp_written)
     except SnapshotStaleError as e:
+        journal_append("abort", uid, stage="snapshot", error=str(e)[:200])
         log("拒绝切号 %s：%s" % (uid[:8], e))
         nm = ""
         try:
@@ -1188,10 +2395,13 @@ def seamless_switch(uid, reload=True, allow_restart=False, force=False):
         return False, {"uid": uid, "error": str(e), "need_relogin": True,
                        "stale": True, "nickname": nm}
     except Exception as e:
+        journal_append("abort", uid, stage="write", error=("%s: %s" % (type(e).__name__, e))[:200])
         log("写登录文件失败: %s" % e)
         return False, {"error": "写登录文件失败: %s" % str(e)[:160]}
     if not reload:
+        journal_append("done", uid, reloaded=False, secs=round(time.time() - t0, 1))
         return True, {"uid": uid, "reloaded": False, "secs": round(time.time() - t0, 1)}
+    journal_append("reloading", uid)
     ok, info = reload_wb_page(uid)
     if not ok:
         # 兜底：刷完还是旧号，最常见原因是写回之后 WB 又落了一次登出标记
@@ -1207,19 +2417,33 @@ def seamless_switch(uid, reload=True, allow_restart=False, force=False):
             if retired2:
                 log("刷新后仍是 %s，清掉登出标记（%s）后再刷一轮"
                     % (str(cur_uid)[:8] or "未知", why2))
+                journal_append("retry_reload", uid, why=str(why2)[:120])
                 ok, info = reload_wb_page(uid)
     if ok:
         log("无感切号完成 → %s (%s) 用时 %.1fs" % (info.get("nickname"), uid[:8], time.time() - t0))
         update_meta(uid, nickname=info.get("nickname"))
-        return True, dict(info, reloaded=True, secs=round(time.time() - t0, 1))
+        pv = post_switch_verify(uid, fp_before)
+        journal_append("done", uid, fallback="self", rollback=bool(pv.get("rollback")),
+                       secs=round(time.time() - t0, 1))
+        out = dict(info, reloaded=True, secs=round(time.time() - t0, 1), post_verify=pv)
+        if pv.get("rollback"):
+            out["rollback"] = True
+            out["warn"] = ("切过去了但几秒后又被改回 %s，多半 WB 自己把登录位覆盖了，"
+                           "建议重登该号后再切" % str(pv.get("uid") or "")[:8])
+        return True, out
     log("自研 CDP 刷新未成（%s），试 WorkDaddy daemon 退路" % str(info.get("error"))[:120])
+    journal_append("reload_failed", uid, error=str(info.get("error"))[:200])
     ok2, info2 = wd_api_switch(uid)
     if ok2:
+        journal_append("done", uid, fallback="wd-api", secs=round(time.time() - t0, 1))
         return True, dict(info2, fallback="wd-api", secs=round(time.time() - t0, 1))
     if allow_restart:
         log("两条无感路都失败，兜底重启 WorkBuddy")
         if restart_wb():
+            journal_append("done", uid, fallback="restart-wb", secs=round(time.time() - t0, 1))
             return True, {"uid": uid, "mode": "restart-wb", "secs": round(time.time() - t0, 1)}
+    journal_append("abort", uid, stage="all_paths",
+                   error=str(info.get("error") or info2.get("error") or "切换失败")[:200])
     return False, {"error": info.get("error") or info2.get("error") or "切换失败", "fallback_tried": True}
 
 
@@ -1587,19 +2811,64 @@ def refresh_token_of(auth):
     return True, nxt, ""
 
 
-def update_backup_auth(uid, new_auth):
-    """把刷新后的 auth 密文回写进备份文件（用备份自身结构作模板）。"""
+class StaleBackupError(RuntimeError):
+    """备份文件在「读」和「写」之间被别人改过，本次回写必须作废重来。"""
+
+
+def update_backup_auth(uid, new_auth, expect_sha=None):
+    """把刷新后的 auth 密文回写进备份文件（用备份自身结构作模板）。
+
+    P0 CAS：expect_sha 是调用方读备份时记下的原始字节 sha1。写前复核，不一致说明
+    别的进程已经改过这份备份（多半也在刷 token），这时绝不能拿自己那份旧结构覆盖 ——
+    上游 refresh_token 是一次一换的，覆盖等于把别人刚换到的新凭证作废，直接把号踢下线。
+    """
     p = backup_path(uid)
-    raw = read_raw(p)
+    with open(p, "rb") as f:
+        raw_b = f.read()
+    cur_sha = hashlib.sha1(raw_b).hexdigest()
+    if expect_sha and str(expect_sha) != cur_sha:
+        raise StaleBackupError("备份已被其他进程更新（%s → %s），本次回写作废"
+                               % (str(expect_sha)[:8], cur_sha[:8]))
+    # read_raw() 返回的是已解析 dict，这里的 CAS 指纹必须基于原始字节，
+    # 因此本函数自己按二进制读，再单独解析出结构给解密/加密用。
+    try:
+        raw = json.loads(raw_b.decode("utf-8"))
+    except Exception as e:
+        raise RuntimeError("备份不是合法 JSON，拒绝回写: %s" % str(e)[:120])
     plain = decrypt_tree(raw)
+    if not isinstance(plain, dict):
+        raise RuntimeError("备份解密后结构异常（%s），拒绝回写" % type(plain).__name__)
     plain["auth"] = new_auth
     sealed = encrypt_tree(plain, raw)
-    _atomic_write(p, json.dumps(sealed, ensure_ascii=False, indent=2).encode("utf-8"))
+    body = json.dumps(sealed, ensure_ascii=False, indent=2).encode("utf-8")
+    _atomic_write(p, body)
+    # 写完回读校验：防「写了半截 / rename 假成功」被当成刷新成功
+    try:
+        with open(p, "rb") as f:
+            back = f.read()
+        if hashlib.sha1(back).hexdigest() != hashlib.sha1(body).hexdigest():
+            raise RuntimeError("回写后回读校验不一致（%s）" % os.path.basename(p))
+    except RuntimeError:
+        raise
+    except Exception as e:
+        log("备份回写后回读校验跳过（%s: %s）" % (type(e).__name__, str(e)[:100]))
+    _RAW_CACHE.update({"path": None, "plain": None, "mtime": 0.0, "size": -1})
     return True
 
 
-def ensure_fresh_token(uid, force=False, min_ttl_h=20):
-    """凭证保活：临期（默认 <20h）或 force 时刷新备份里的 accessToken。"""
+# ---- token 刷新单飞（P0）------------------------------------------------------
+# 事故模型：一批请求同时 401，wm_transport / guard / extras / 面板各调一次
+# ensure_fresh_token，几条线程拿同一个 refresh_token 并发去打 /token/refresh。
+# 上游刷新是「一次一换」，先回来的那条把 refresh_token 轮换掉，后面的全部失败，
+# 极端情况直接把账号踢成需要重登 —— 这正是那几个死号的成因之一。
+# 两道闸：进程内 single-flight（同 uid 只让一个线程真刷，其余等结果）
+#        + 跨进程键控锁（guard / server / 面板 三个进程之间也只让一个真刷）。
+_TOKEN_FLIGHT = {}
+_TOKEN_FLIGHT_LOCK = threading.Lock()
+
+
+def _token_now(uid, min_ttl_h=20):
+    """只读：取备份里当前的 accessToken（不刷新）。"""
     p = backup_path(uid)
     if not os.path.exists(p):
         return False, "", "备份不存在"
@@ -1610,18 +2879,98 @@ def ensure_fresh_token(uid, force=False, min_ttl_h=20):
     auth = dict(plain.get("auth") or {})
     at = _tv(auth, "accessToken", "access_token")
     exp = _norm_ts(auth.get("expiresAt") or auth.get("expires_at")) or 0
-    now = int(time.time() * 1000)
-    fresh = exp and (exp - now) > min_ttl_h * 3600 * 1000
+    fresh = bool(exp and (exp - int(time.time() * 1000)) > int(min_ttl_h) * 3600 * 1000)
+    if not at:
+        return False, "", "备份里没有 accessToken"
+    return True, at, ("" if fresh else "仍将到期")
+
+
+def _refresh_with_cas(uid, force=False, min_ttl_h=20):
+    """跨进程锁内真刷：双检 → 刷新 → CAS 回写。"""
+    p = backup_path(uid)
+    if not os.path.exists(p):
+        return False, "", "备份不存在"
+    with open(p, "rb") as f:
+        raw_b = f.read()
+    sha0 = hashlib.sha1(raw_b).hexdigest()
+    try:
+        plain = decrypt_tree(json.loads(raw_b.decode("utf-8")))
+    except Exception as e:
+        return False, "", "备份解密失败: %s" % str(e)[:120]
+    if not isinstance(plain, dict):
+        return False, "", "备份结构异常（%s），不做刷新" % type(plain).__name__
+    auth = dict(plain.get("auth") or {})
+    at = _tv(auth, "accessToken", "access_token")
+    exp = _norm_ts(auth.get("expiresAt") or auth.get("expires_at")) or 0
+    fresh = bool(exp and (exp - int(time.time() * 1000)) > int(min_ttl_h) * 3600 * 1000)
     if at and fresh and not force:
+        # 双检：等锁期间别人已经刷过了，直接用他的，别再刷一次把凭证轮换掉
         return True, at, ""
     ok, nxt, err = refresh_token_of(auth)
     if not ok:
         return (bool(at) and not force), at, err
     try:
-        update_backup_auth(uid, nxt)
+        update_backup_auth(uid, nxt, expect_sha=sha0)
+    except StaleBackupError as e:
+        # 别人抢先写了更新的凭证：以他写的为准，本次不覆盖
+        ok2, tok2, _e2 = _token_now(uid, min_ttl_h)
+        log("刷新 CAS 冲突，改用已落盘的新凭证（%s）" % str(e)[:140])
+        return (ok2, tok2, "")
     except Exception as e:
-        return True, nxt.get("accessToken", at), "回写备份失败: %s" % str(e)[:100]
+        return True, _tv(nxt, "accessToken", "access_token"), "回写备份失败: %s" % str(e)[:100]
     return True, _tv(nxt, "accessToken", "access_token"), ""
+
+
+def ensure_fresh_token(uid, force=False, min_ttl_h=20):
+    """凭证保活：临期（默认 <20h）或 force 时刷新备份里的 accessToken。
+
+    P0：进程内 single-flight + 跨进程键控锁，保证同一 uid 同一时刻只有一条线程真刷。
+    非 leader 线程等 leader 出结果后直接读盘，不做第二次刷新。
+    """
+    uid = str(uid or "").strip()
+    if not uid:
+        return False, "", "缺少 uid"
+    key = uid[:8]
+    with _TOKEN_FLIGHT_LOCK:
+        ev = _TOKEN_FLIGHT.get(key)
+        if ev is None:
+            ev = threading.Event()
+            _TOKEN_FLIGHT[key] = ev
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        try:
+            ev.wait(timeout=90)
+        except Exception:
+            pass
+        ok, tok, why = _token_now(uid, min_ttl_h)
+        return ok, tok, why
+    try:
+        try:
+            with keyed_guard("token:%s" % key, owner="refresh:%s" % key, wait=90) as (got, why):
+                if not got:
+                    log("拿不到 token 刷新锁（%s），本轮沿用现有 token：%s" % (key, why))
+                    ok, tok, w2 = _token_now(uid, min_ttl_h)
+                    return ok, tok, "" if ok else w2
+                return _refresh_with_cas(uid, force=force, min_ttl_h=min_ttl_h)
+        except Exception as e:
+            # 刷新层是凭证链路里最容易出岔子的一环（解密结构变化、CAS 冲突、
+            # 锁模块异常……）。这里的任何异常都不许把上层取数 / 保活整批带崩：
+            # 一律降级为「沿用现有 token」，把真实错误写进日志和返回值里。
+            log("刷新层异常，降级沿用现有 token（%s）：%s: %s"
+                % (key, type(e).__name__, str(e)[:120]))
+            ok, tok, w2 = _token_now(uid, min_ttl_h)
+            if ok:
+                return ok, tok, ""
+            return False, "", "刷新异常且无可用旧 token：%s" % (str(e)[:100] or w2)
+    finally:
+        with _TOKEN_FLIGHT_LOCK:
+            _TOKEN_FLIGHT.pop(key, None)
+        try:
+            ev.set()
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------------ 自动领积分
@@ -2856,8 +4205,247 @@ def save_credit_live(d):
     _atomic_write(CREDIT_LIVE_FILE, json.dumps(d, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
-def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL, save=True):
-    """实时查单个账号余额。返回 {credits, at, from, err}；ttl 秒内复用缓存。"""
+# ---------------------------------------------------------------- 账号侧弹性层
+# 0.8.20：实测「缓存过期 + 账号被上游判死」时一次手动刷新最长 121 秒。
+# 根因是 fetch_credits 里 endpoint × body 两层循环各 20 秒超时，一个死号能连撞好几次，
+# 4 个死号再并发也顶不住；面板 tk 主线程等着，表现出来就是点了刷新没反应。
+# 这一层做三件事：每个「账号 × 接口」一个熔断器、给整批取数一个超时预算、网络类失败立刻停手。
+# 原则：宁可给旧数据并标 stale，也不让刷新没有上限。
+CIRCUIT_FILE = os.path.join(DATA, "circuit.json")
+_CB = {}
+_CB_LOCK = threading.Lock()
+_CB_SAVE_AT = {"at": 0.0}
+CB_CREDIT = "credit"
+CB_BUDDY = "buddy"
+# 最近一次批量取数的统计（给 /health 用，不掺进返回值，免得当账号遍历）
+LAST_FETCH_META = {}
+
+
+def cb_cfg():
+    """熔断与预算参数，全部可在 config.json 覆盖。"""
+    c = cfg()
+
+    def _f(k, d):
+        try:
+            v = c.get(k)
+            return float(v) if v is not None else float(d)
+        except Exception:
+            return float(d)
+
+    return {
+        "threshold": max(1, int(_f("cb_fail_threshold", 3))),
+        "open_sec": max(5.0, _f("cb_open_sec", 45)),
+        "open_max_sec": max(30.0, _f("cb_open_max_sec", 900)),
+        "jitter": max(0.0, min(0.5, _f("cb_jitter", 0.2))),
+        "budget": max(3.0, _f("refresh_budget_sec", 25)),
+        "probe_hold_sec": max(1.0, _f("cb_probe_hold_sec", 60)),
+        # 0.8.22：401/403 是「凭证/权限不可用」，重试没有任何意义（业界共识：
+        # 认证类错误不重试，直接停手换凭证）。给它一个远长于普通退避的静默期，
+        # 既省掉无意义的连续撞墙，也避免对上游形成"死号反复打"的异常指纹。
+        "auth_sec": max(60.0, _f("cb_auth_sec", 1800)),
+        # 单号单轮最多可占用的时间份额，防止一个慢号吃光整批预算
+        "per_account_sec": max(3.0, _f("cb_per_account_sec", 6)),
+        # 单次 HTTP 请求超时上限（实测正常响应 0.03~0.04s，没必要等 20s）
+        "req_timeout": max(3.0, _f("cb_req_timeout", 8)),
+    }
+
+
+def _cb_key(uid, key):
+    return "%s|%s" % (str(uid or "")[:8], key)
+
+
+def _cb_load():
+    if _CB:
+        return
+    try:
+        with open(CIRCUIT_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            _CB.update(d)
+    except Exception:
+        pass
+
+
+def _cb_save(force=False):
+    """节流落盘，最多 5 秒写一次，失败只当没写，绝不影响取数。"""
+    now = time.time()
+    if not force and (now - float(_CB_SAVE_AT.get("at") or 0)) < 5.0:
+        return
+    _CB_SAVE_AT["at"] = now
+    try:
+        with _CB_LOCK:
+            if len(_CB) > 200:
+                items = sorted(_CB.items(),
+                               key=lambda kv: float((kv[1] or {}).get("last_fail_at") or 0),
+                               reverse=True)[:200]
+                _CB.clear()
+                _CB.update(dict(items))
+            payload = json.dumps(_CB, ensure_ascii=False, indent=1).encode("utf-8")
+        _atomic_write(CIRCUIT_FILE, payload)
+    except Exception:
+        pass
+
+
+def cb_state(uid, key=CB_CREDIT):
+    """只读：某账号某接口的熔断状态（open 到期就显示 half_open，等探针）。"""
+    _cb_load()
+    k = _cb_key(uid, key)
+    ent = dict(_CB.get(k) or {})
+    now = time.time()
+    state = ent.get("state") or "closed"
+    open_until = float(ent.get("open_until") or 0)
+    if state == "open" and now >= open_until:
+        state = "half_open"
+    return {
+        "uid": str(uid or ""),
+        "key": key,
+        "state": state,
+        "fail_streak": int(ent.get("fail_streak") or 0),
+        "opens": int(ent.get("opens") or 0),
+        "open_until": open_until,
+        "open_for_sec": max(0, int(open_until - now)) if state == "open" else 0,
+        "last_err": str(ent.get("last_err") or "")[:120],
+        "last_ok_at": float(ent.get("last_ok_at") or 0),
+        "last_fail_at": float(ent.get("last_fail_at") or 0),
+    }
+
+
+def cb_allow(uid, key=CB_CREDIT, probe=False):
+    """这一枪能不能打。返回 (ok, why)。probe=True 表示半开时可以放一个探针出去。
+
+    注意 half_open 也必须受探针占位约束：否则 open 到期后所有并发线程会同时冲上去，
+    等于「熔断失效 + 惊群」，比不熔断更糟糕。
+    """
+    _cb_load()
+    k = _cb_key(uid, key)
+    c = cb_cfg()
+    now = time.time()
+    with _CB_LOCK:
+        ent = dict(_CB.get(k) or {})
+    state = ent.get("state") or "closed"
+    if state == "closed":
+        return True, "closed"
+    open_until = float(ent.get("open_until") or 0)
+    if state == "open" and now < open_until:
+        return False, "熔断中，还有 %.0fs" % (open_until - now)
+    # 已到期，或本来就处于 half_open：允许试探，但同一时刻只放一个探针
+    hold = float(ent.get("probe_at") or 0)
+    if hold and (now - hold) < c["probe_hold_sec"]:
+        if probe:
+            return False, "半开探针还在路上"
+        return True, "half_open"
+    with _CB_LOCK:
+        e = dict(_CB.get(k) or {})
+        e["probe_at"] = now
+        e["state"] = "half_open"
+        _CB[k] = e
+    _cb_save()
+    return True, "half_open"
+
+
+def cb_report(uid, key=CB_CREDIT, ok=False, err="", fatal=False):
+    """把一次真实请求结果记进熔断器。连续失败到阈值就开闸，时长指数退避 + 抖动。
+
+    fatal=True 用于 401/403 这类"重试无意义"的硬错误：不等凑满阈值，立刻开闸，
+    并按 cb_auth_sec 给一个长静默期（0.8.22）。
+    """
+    _cb_load()
+    k = _cb_key(uid, key)
+    c = cb_cfg()
+    now = time.time()
+    opened = False
+    with _CB_LOCK:
+        ent = dict(_CB.get(k) or {})
+        if ok:
+            ent.update({"state": "closed", "fail_streak": 0, "open_until": 0.0,
+                        "last_ok_at": now, "probe_at": 0.0, "last_err": ""})
+        else:
+            streak = int(ent.get("fail_streak") or 0) + 1
+            ent["fail_streak"] = streak
+            ent["last_fail_at"] = now
+            ent["last_err"] = str(err or "")[:120]
+            if fatal:
+                opens = int(ent.get("opens") or 0) + 1
+                ent["state"] = "open"
+                ent["opens"] = opens
+                ent["open_until"] = now + c["auth_sec"]
+                ent["probe_at"] = 0.0
+                ent["fatal_at"] = now
+                opened = True
+            else:
+                ent["state"] = "open" if streak >= c["threshold"] else (ent.get("state") or "closed")
+                if streak >= c["threshold"]:
+                    opens = int(ent.get("opens") or 0) + 1
+                    base = min(c["open_max_sec"], c["open_sec"] * (2 ** min(opens - 1, 6)))
+                    # 抖动用确定性哈希，别为了一个随机数引入新依赖
+                    h = int(hashlib.sha1(("%s%d" % (k, opens)).encode("utf-8")).hexdigest()[:8], 16)
+                    jit = 1.0 + ((h % 1000) / 500.0 - 1.0) * c["jitter"]
+                    ent["state"] = "open"
+                    ent["opens"] = opens
+                    ent["open_until"] = now + max(5.0, base * jit)
+                    ent["probe_at"] = 0.0
+                    opened = True
+        _CB[k] = ent
+    if opened:
+        try:
+            log("[cb] %s/%s %s，熔断 %.0fs（第 %d 次开闸）：%s"
+                % (str(uid or "")[:8], key,
+                   "凭证类硬失败(%s)" % (err or "401/403") if fatal
+                   else "连续失败 %d 次" % (ent.get("fail_streak") or 0),
+                   max(0.0, float(ent.get("open_until") or 0) - now),
+                   int(ent.get("opens") or 0), str(err or "")[:80]))
+        except Exception:
+            pass
+    _cb_save(force=True)
+    return dict(ent)
+
+
+def cb_reset(uid="", key=""):
+    """手动复位熔断（运维用）：uid 为空则全清。"""
+    _cb_load()
+    n = 0
+    with _CB_LOCK:
+        if not uid:
+            n = len(_CB)
+            _CB.clear()
+        else:
+            for kk in list(_CB.keys()):
+                if kk.startswith(str(uid or "")[:8] + "|") and (not key or kk.endswith("|" + key)):
+                    _CB.pop(kk, None)
+                    n += 1
+    _cb_save(force=True)
+    return n
+
+
+def cb_snapshot():
+    """只读汇总：/health 与面板都用这个。"""
+    _cb_load()
+    out = {"open": [], "half_open": [], "closed_count": 0, "stale": False}
+    with _CB_LOCK:
+        items = list(_CB.items())
+    for k, ent in items:
+        if not isinstance(ent, dict):
+            continue
+        uid, _sep, key = k.partition("|")
+        st = cb_state(uid, key)
+        if st["state"] == "open":
+            out["open"].append({"uid": uid, "key": key, "for_sec": st["open_for_sec"],
+                                "err": st["last_err"]})
+        elif st["state"] == "half_open":
+            out["half_open"].append({"uid": uid, "key": key, "err": st["last_err"]})
+        else:
+            out["closed_count"] += 1
+    out["open_count"] = len(out["open"])
+    out["budget_sec"] = cb_cfg()["budget"]
+    return out
+
+
+def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL, save=True, deadline=0.0):
+    """实时查单个账号余额。返回 {credits, at, from, err}；ttl 秒内复用缓存。
+
+    deadline：整批取数的截止时刻（time.time() 口径）。到了就别再打了，直接把失败交上去，
+    让上层用旧缓存兜底。0 表示不限。
+    """
     now = int(time.time())
     store = load_credit_live()
     ent = dict(store.get(uid) or {})
@@ -2865,12 +4453,30 @@ def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL, save=True):
             and ent.get("credits") is not None and "segments" in ent):
         ent["from"] = "cache"
         return ent
+    ok_allow, cb_why = cb_allow(uid, CB_CREDIT)
+    if not ok_allow:
+        ent.update({"from": "short_circuit", "err": cb_why, "open": True,
+                    "short_circuit": cb_state(uid, CB_CREDIT)})
+        return ent
     ok, tok, err = ensure_fresh_token(uid)
     if not ok or not tok:
         ent.update({"err": err or "无可用凭证", "from": "token"})
         return ent
     last = ""
+    net_fail = False
+    fatal = False
+    _cfg = cb_cfg()
     for url in credit_endpoints(tok):
+        if net_fail or fatal:
+            break
+        if deadline and time.time() >= deadline:
+            last = last or "超出本次刷新时间预算"
+            break
+        # 单次请求超时也跟着预算收；0.8.22 起默认上限从 20s 压到 cb_req_timeout(8s)，
+        # 因为实测正常响应 0.03~0.04s，等 20 秒纯属把预算送给死号。
+        _to = float(_cfg.get("req_timeout") or 8.0)
+        if deadline:
+            _to = max(2.0, min(_to, deadline - time.time()))
         origin = "/".join(url.split("/")[:3])
         headers = {
             "accept": "application/json, text/plain, */*",
@@ -2887,15 +4493,22 @@ def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL, save=True):
         for raw_body in _credit_bodies():
             req = urllib.request.Request(url, data=raw_body, method="POST", headers=headers)
             try:
-                with _OPENER.open(req, timeout=20) as r:
+                with _OPENER.open(req, timeout=_to) as r:
                     body = r.read().decode("utf-8", "replace")
                     status = r.status
             except urllib.error.HTTPError as e:
                 last = "HTTP %s" % e.code
+                # 0.8.22：401/403 属凭证/权限硬失败，换 endpoint、换 body 都不会好，
+                # 继续试只会给上游刷一串死号请求；立刻停手并进长静默。
+                if int(getattr(e, "code", 0) or 0) in (401, 403):
+                    fatal = True
+                    break
                 continue
             except Exception as e:
+                # 连不上 / 超时 / TLS 被断，这类错换 endpoint 也没用，直接停手交给上层兜旧值
                 last = "%s: %s" % (type(e).__name__, str(e)[:80])
-                continue
+                net_fail = True
+                break
             try:
                 o = json.loads(body or "{}")
             except Exception:
@@ -2935,8 +4548,10 @@ def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL, save=True):
                     save_credit_live(store)
                 except Exception:
                     pass
+            cb_report(uid, CB_CREDIT, True)
             return dict(res)
-    ent.update({"from": "fail", "err": last or "查询失败"})
+    cb_report(uid, CB_CREDIT, False, last or "查询失败", fatal=fatal)
+    ent.update({"from": "fail", "err": last or "查询失败", "stale": True})
     return ent
 
 
@@ -2958,14 +4573,18 @@ def _auth_times(uid):
     return out
 
 
-def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL, concurrency=None):
+def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL, concurrency=None, budget=None):
     """批量取余额：一次读缓存、一次落盘，只有过期项才真正打接口。
 
     0.8.13：过期项改并发请求（credit_concurrency，默认 4）。
     实测单号 0.49s、9 号串行 5.28s（面板自动刷新慢的主因），3 并发 2.0s、6 并发 1.2s。
     并发只压缩等待时间，不改任何取数语义；并发期间子线程不落盘（save=False），
     由本函数最后统一写一次，避免多线程抢写同一个 credit-live.json 互相覆盖。
+
+    0.8.20：整批加超时预算（refresh_budget_sec，默认 25s），熔断中的号直接跳过。
+    死号再也不会把一次刷新拖成两分钟，最坏情况就是少几个号的实时值、其余照常。
     """
+    global LAST_FETCH_META
     now = int(time.time())
     store = load_credit_live()
     out = {}
@@ -2981,9 +4600,35 @@ def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL, concurrency=None)
     if not todo:
         return out
 
-    def _one_credit(u):
+    _b = float(budget if budget is not None else cb_cfg()["budget"])
+    deadline = time.time() + _b
+    ready = []
+    blocked = []
+    for uid in todo:
+        okk, why = cb_allow(uid, CB_CREDIT, probe=True)
+        if okk:
+            ready.append(uid)
+        else:
+            blocked.append(uid)
+            ent = dict(store.get(uid) or {})
+            ent.update({"from": "short_circuit", "err": why, "open": True, "stale": True})
+            out[uid] = ent
+    todo = ready
+    _t0 = time.time()
+    if not todo:
+        LAST_FETCH_META = {"at": int(time.time()), "budget_sec": _b, "took_sec": 0.0,
+                           "short_circuit": blocked, "asked": len(uids)}
+        return out
+
+    _per = float(cb_cfg().get("per_account_sec") or 6)
+    # 0.8.22：公平份额。并发时每个账号只拿 2 倍单号份额当自己的硬截止，
+    # 一个慢号最多吃掉 12 秒，剩下的预算留给别的号，而不是被它一个人吃掉 25 秒。
+    _fair = max(4.0, _per * 2)
+
+    def _one_credit(u, cap=None):
         try:
-            return u, fetch_credits(u, force=True, ttl=0, save=False)
+            _d = min(deadline, time.time() + cap) if cap else deadline
+            return u, fetch_credits(u, force=True, ttl=0, save=False, deadline=_d)
         except Exception as e:
             return u, {"uid": u, "from": "fail",
                        "err": "%s: %s" % (type(e).__name__, str(e)[:80])}
@@ -2994,14 +4639,42 @@ def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL, concurrency=None)
         res = [_one_credit(u) for u in todo]
     else:
         try:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=n) as ex:
-                res = list(ex.map(_one_credit, todo))
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            ex = ThreadPoolExecutor(max_workers=n)
+            done = {}
+            try:
+                futs = {ex.submit(_one_credit, u, _fair): u for u in todo}
+                try:
+                    for f in as_completed(list(futs.keys()),
+                                          timeout=max(1.0, deadline - time.time())):
+                        u = futs[f]
+                        try:
+                            # f.result() 是 (uid, payload)，这里只留 payload，
+                            # 否则下面 res.append((u, got)) 会变成双层 tuple
+                            done[u] = f.result()[1]
+                        except Exception:
+                            pass
+                except Exception as _te:
+                    # 到预算就收手，别把超时当异常再串行重跑一遍（那等于预算失效）
+                    if type(_te).__name__ != "TimeoutError":
+                        print("[cb] 取余额并发异常：%s" % _te)
+            finally:
+                # 到预算就不等了，剩下的标 stale 交旧值兜底
+                ex.shutdown(wait=False)
+            res = []
+            for u in todo:
+                got = done.get(u)
+                if got is None:
+                    got = {"uid": u, "from": "timeout", "err": "超出本次刷新时间预算",
+                           "stale": True}
+                res.append((u, got))
         except Exception:
             res = [_one_credit(u) for u in todo]
 
     dirty = False
     for u, one in res:
+        if not isinstance(one, dict):
+            one = {"uid": u, "from": "fail", "err": "返回结构异常：%s" % type(one).__name__}
         out[u] = one
         if one.get("credits") is not None:
             store[u] = dict(one)
@@ -3011,6 +4684,11 @@ def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL, concurrency=None)
             save_credit_live(store)
         except Exception:
             pass
+    LAST_FETCH_META = {"at": int(time.time()), "budget_sec": _b,
+                       "took_sec": round(time.time() - _t0, 2),
+                       "asked": len(uids), "fetched": len(todo),
+                       "short_circuit": blocked,
+                       "over_budget": (time.time() - _t0) >= (_b - 0.5)}
     return out
 
 
@@ -3267,42 +4945,65 @@ def buddy_snapshot(uid, force=False, ttl=None):
     if (not force) and ent.get("at") and (int(time.time()) - int(ent["at"])) < ttl and ent.get("state"):
         ent["from"] = "cache"
         return ent
+    ok_allow, cb_why = cb_allow(uid, CB_BUDDY)
+    if not ok_allow:
+        ent.update({"uid": uid, "from": "short_circuit", "ok": False, "msg": cb_why,
+                    "open": True, "state": ent.get("state") or "",
+                    "at": ent.get("at") or int(time.time())})
+        return ent
     snap = buddy_probe(uid)
     snap["from"] = "live"
     store[uid] = snap
     _buddy_write(store)
+    cb_report(uid, CB_BUDDY, bool(snap.get("state")) or bool(snap.get("hasBuddy")),
+              snap.get("err") or "")
     return snap
 
 
-def _buddy_pool(uids, fn, concurrency=None):
+def _buddy_pool(uids, fn, concurrency=None, budget=None):
+    """并发取 Buddy 状态。0.8.20：加整批预算，到点就不再等慢号，缺的补 pending 占位。"""
     uids = [u for u in (uids or []) if u]
     n = int(concurrency or cfg().get("buddy_concurrency") or 3)
     n = max(1, min(n, max(1, len(uids))))
     out = {}
     if not uids:
         return out
+    _b = float(budget if budget is not None else cb_cfg()["budget"])
     try:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=n) as ex:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        ex = ThreadPoolExecutor(max_workers=n)
+        try:
             futs = {ex.submit(fn, u): u for u in uids}
-            for f, u in futs.items():
-                try:
-                    out[u] = f.result()
-                except Exception as e:
-                    out[u] = {"uid": u, "state": "unknown", "ok": False,
-                              "msg": "%s: %s" % (type(e).__name__, e), "at": int(time.time())}
+            try:
+                for f in as_completed(list(futs.keys()), timeout=_b):
+                    u = futs[f]
+                    try:
+                        out[u] = f.result()
+                    except Exception as e:
+                        out[u] = {"uid": u, "state": "", "ok": False,
+                                  "msg": "%s: %s" % (type(e).__name__, e), "at": int(time.time())}
+            except Exception as _te:
+                if type(_te).__name__ != "TimeoutError":
+                    print("[cb] 取 Buddy 并发异常：%s" % _te)
+        finally:
+            # 预算用完也不等剩下的慢号，交给下一轮；线程自己会收尾
+            ex.shutdown(wait=False)
     except Exception:
         for u in uids:
             try:
                 out[u] = fn(u)
             except Exception as e:
-                out[u] = {"uid": u, "state": "unknown", "ok": False,
+                out[u] = {"uid": u, "state": "", "ok": False,
                           "msg": "%s: %s" % (type(e).__name__, e), "at": int(time.time())}
+    for u in uids:
+        if u not in out:
+            out[u] = {"uid": u, "state": "", "ok": False, "pending": True,
+                      "msg": "超出本次刷新时间预算，下轮再取", "at": int(time.time())}
     return out
 
 
-def buddy_snapshot_many(uids, force=False, concurrency=None):
-    return _buddy_pool(uids, lambda u: buddy_snapshot(u, force=force), concurrency)
+def buddy_snapshot_many(uids, force=False, concurrency=None, budget=None):
+    return _buddy_pool(uids, lambda u: buddy_snapshot(u, force=force), concurrency, budget)
 
 
 def buddy_claim(uid):
@@ -3388,6 +5089,156 @@ def buddy_run_many(uids, mode="depart", concurrency=None):
             return {"uid": u, "ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
 
     return _buddy_pool(uids, work, concurrency)
+
+
+# ---------------------------------------------------------------- 自维护（0.8.22）
+MAINT_STATE = os.path.join(DATA, "maintenance.json")
+
+
+def maintenance(verbose=False, log_max_mb=8.0, log_keep_mb=2.0,
+                stale_lock_hours=6, bak_keep=3, obs_keep_hours=24):
+    """定期自维护：清残留、截日志、给目录瘦身。
+
+    为什么需要它：这套东西是长期常驻跑的，日志/备份/陈旧锁一旦没人管，
+    半年后就会出现「1.7GB 的 usage.jsonl」「半年没人删的 .logged-out 归档」
+    「进程早死了但锁还在」这种慢性病，最后表现成面板卡、切号报错、启动变慢。
+    原则：只删自己造的可再生文件，不碰 accounts/*.info 主备份和登录位。
+
+    返回一份动作清单，供 /health 或面板查看。
+    """
+    actions = []
+    now = time.time()
+
+    # 1) 清切号锁残留（持有进程已死 / 文件太老）
+    try:
+        for name in os.listdir(DATA):
+            if not name.startswith("switch.lock"):
+                continue
+            p = os.path.join(DATA, name)
+            try:
+                age_h = (now - os.path.getmtime(p)) / 3600.0
+            except Exception:
+                continue
+            if age_h >= stale_lock_hours:
+                try:
+                    os.remove(p)
+                    actions.append({"act": "remove_stale_lock", "file": name,
+                                    "age_h": round(age_h, 1)})
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # 2) 账号备份只留最近几份 .bak-*（主 .info 绝不动）
+    try:
+        baks = []
+        for name in os.listdir(ACCOUNTS_DIR):
+            if ".bak-" in name or name.endswith(".prev"):
+                p = os.path.join(ACCOUNTS_DIR, name)
+                try:
+                    baks.append((os.path.getmtime(p), name, p))
+                except Exception:
+                    continue
+        baks.sort(reverse=True)
+        for _mt, name, p in baks[bak_keep:]:
+            try:
+                os.remove(p)
+                actions.append({"act": "prune_account_bak", "file": name})
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 3) 认证目录里的观察文件（WB 自己写的诊断残留），过老就清
+    try:
+        adir = os.path.dirname(auth_file())
+        for name in os.listdir(adir):
+            if not (name.endswith(".observation.json") or name.endswith(".retired")):
+                continue
+            p = os.path.join(adir, name)
+            try:
+                age_h = (now - os.path.getmtime(p)) / 3600.0
+            except Exception:
+                continue
+            if age_h >= obs_keep_hours:
+                try:
+                    os.remove(p)
+                    actions.append({"act": "prune_auth_obs", "file": name,
+                                    "age_h": round(age_h, 1)})
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # 4) 日志截断：超阈值就只留尾部，避免一个 log 吃满磁盘
+    try:
+        cap = int(log_max_mb * 1024 * 1024)
+        keep = int(log_keep_mb * 1024 * 1024)
+        for d in (LOGS_DIR, os.path.join(BASE, "logs")):
+            if not os.path.isdir(d):
+                continue
+            for name in os.listdir(d):
+                if not (name.endswith(".log") or name.endswith(".jsonl")):
+                    continue
+                p = os.path.join(d, name)
+                try:
+                    sz = os.path.getsize(p)
+                except Exception:
+                    continue
+                if sz <= cap:
+                    continue
+                try:
+                    with open(p, "rb") as f:
+                        f.seek(max(0, sz - keep))
+                        tail = f.read()
+                    cut = tail.find(b"\n")
+                    if cut >= 0:
+                        tail = tail[cut + 1:]
+                    _atomic_write(p, b"# [truncated by workmom maintenance @ %s]\n"
+                                  % time.strftime("%Y-%m-%d %H:%M:%S").encode("utf-8") + tail)
+                    actions.append({"act": "truncate_log", "file": name,
+                                    "was_mb": round(sz / 1048576.0, 2)})
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # 5) 熔断表清死条目：早已 closed 且很久没动的直接删
+    try:
+        _cb_load()
+        dropped = []
+        with _CB_LOCK:
+            for k in list(_CB.keys()):
+                ent = _CB.get(k) or {}
+                last = float(ent.get("last_ok_at") or ent.get("last_fail_at") or 0)
+                if ent.get("state") == "closed" and last and (now - last) > 7 * 86400:
+                    _CB.pop(k, None)
+                    dropped.append(k)
+        if dropped:
+            _cb_save(force=True)
+            actions.append({"act": "prune_circuit", "count": len(dropped)})
+    except Exception:
+        pass
+
+    out = {"at": int(now), "actions": actions, "count": len(actions)}
+    try:
+        ensure_dirs()
+        _atomic_write(MAINT_STATE, json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8"))
+    except Exception:
+        pass
+    if verbose:
+        for a in actions:
+            log("[maint] %s" % json.dumps(a, ensure_ascii=False))
+        log("[maint] 共 %d 项" % len(actions))
+    return out
+
+
+def maintenance_state():
+    try:
+        with open(MAINT_STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
 
 if __name__ == "__main__":

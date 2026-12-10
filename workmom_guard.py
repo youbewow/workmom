@@ -500,8 +500,23 @@ def wb_profile(cfg, timeout=12):
 
 
 def reload_wb_page(cfg, uid="", wait=45):
-    """自研无感刷新：清 URL 的 accountSnapshot → Page.reload → 等 profile 变成目标号。"""
-    c = _Cdp(_wb_page_ws(cfg))
+    """A3 硬化：CDP 预检 → 登出标记前置闸 → 清 snapshot + reload → 双采样确认。"""
+    try:
+        ws = _wb_page_ws(cfg)
+    except Exception as e:
+        return False, {"mode": "self-cdp", "cdp_down": True,
+                       "error": "CDP 不可用（%s），没做刷新" % str(e)[:120]}
+    try:
+        mst = WM.logout_marker_state()
+    except Exception:
+        mst = {}
+    if mst.get("exists"):
+        done, why = WM.retire_logout_marker()
+        if not done:
+            return False, {"mode": "self-cdp", "marker_blocked": True,
+                           "error": "登出标记清不掉（%s），放弃刷新" % why}
+        log("   刷新前发现登出标记，已清理（%s）" % why)
+    c = _Cdp(ws)
     try:
         c.call("Runtime.evaluate", {"expression": CLEAR_SNAPSHOT_JS, "returnByValue": True}, 10)
         c.call("Page.reload", {"ignoreCache": False}, 15)
@@ -510,18 +525,27 @@ def reload_wb_page(cfg, uid="", wait=45):
     time.sleep(3)
     deadline = time.time() + wait
     err = "页面刷新后没读到目标账号 profile"
+    hit = 0
     while time.time() < deadline:
         try:
             p = wb_profile(cfg)
-            if p.get("uid"):
-                if not uid or p["uid"] == uid:
-                    return True, {"mode": "self-cdp", "uid": p["uid"],
-                                  "nickname": p.get("nickname", ""), "isPro": p.get("isPro")}
-                err = "刷新后仍是 %s" % p["uid"][:8]
+            pu = str(p.get("uid") or "")
+            if pu:
+                if not uid or pu == uid:
+                    hit += 1
+                    if hit >= 2:      # 双采样，躲开刷新过渡态
+                        return True, {"mode": "self-cdp", "uid": pu,
+                                      "nickname": p.get("nickname", ""),
+                                      "isPro": p.get("isPro"), "samples": hit}
+                    time.sleep(1.2)
+                    continue
+                hit = 0
+                err = "刷新后仍是 %s" % pu[:8]
         except Exception as e:
             err = "%s: %s" % (type(e).__name__, str(e)[:120])
-        time.sleep(2)
+        time.sleep(1.5)
     return False, {"mode": "self-cdp", "error": err}
+
 
 
 def do_switch_headless(cfg, uid, dry=False, allow_restart=False):
@@ -659,7 +683,22 @@ def try_one(cfg, uid, dry=False):
         log("   跳过：本地限流记录显示锁到 %s" %
             time.strftime("%m-%d %H:%M:%S", time.localtime(until)))
         return False, {"skip": "rate_limited", "until": until}
-    ok, info = do_switch_headless(cfg, uid, dry=dry, allow_restart=True)
+    if dry:
+        ok, info = do_switch_headless(cfg, uid, dry=True, allow_restart=True)
+    else:
+        # 节律闸（与面板共用同一份状态）：自动换号最容易一轮连扫多个号，
+        # 那正是上游判「批量登录」的头号特征，先按最小间隔 + 小时上限拦住。
+        rc = WM.switch_rhythm_check(uid, reason="guard", advance=True)
+        if not rc.get("ok"):
+            log("   跳过：切号节律 —— %s" % rc.get("why"))
+            return False, {"skip": "rhythm", "wait_s": rc.get("wait_s"),
+                           "why": rc.get("why"), "rhythm": True}
+        # A1：guard 自动换号也必须持有与面板同一把切号锁，否则两边会交叉写登录位
+        with WM.switch_guard("guard_switch:%s" % (uid[:8] or "-")) as (got, why):
+            if not got:
+                log("   跳过：%s" % why)
+                return False, {"skip": "switch_busy", "error": why, "busy": True}
+            ok, info = do_switch_headless(cfg, uid, dry=False, allow_restart=True)
     if not ok:
         return False, info
     if dry:
@@ -709,14 +748,31 @@ def switch_next(cfg, st, reason="6004", dry=False):
             return True
         st["tried_this_round"] = sorted(tried)
         save_state(st)
+        if info.get("skip") == "rhythm":
+            # 节律到顶就收手：接着试下一个号，等于继续连环登录，反而更容易被风控盯上
+            log("!! 切号节律触顶（%s），本轮停止连切，等 %ss 后再试"
+                % (str(info.get("why"))[:80], info.get("wait_s")))
+            st["history"] = (st.get("history") or [])[-30:] + [{
+                "at": int(time.time()), "to": None, "reason": reason, "ok": False,
+                "note": "rhythm_hold"}]
+            save_state(st)
+            return False
         log("✘ %s 不可用（%s），继续下一个" % (uid, info.get("skip") or info.get("fail") or "probe_failed"))
 
     st["tried_this_round"] = []
-    st["backoff_until"] = time.time() + cfg["backoff"]
+    # 整队退避加抖动：固定 900s 会让每次「全爆-重试」落在完全相同的节律上，
+    # 上游做行为分析时这种等间隔重试本身就是个显眼特征。抖动 0.85~1.15，
+    # 按当前时间戳稳定取值（同一轮算出来一样，方便排查），并保住 60s 下限。
+    _bk = float(cfg["backoff"] or 0)
+    _jit = 0.85 + (((int(time.time()) * 37) % 300) / 1000.0)
+    _bk_real = max(60.0, _bk * _jit)
+    st["backoff_until"] = time.time() + _bk_real
     st["history"] = (st.get("history") or [])[-30:] + [{
-        "at": int(time.time()), "to": None, "reason": reason, "ok": False, "note": "整队全爆"}]
+        "at": int(time.time()), "to": None, "reason": reason, "ok": False,
+        "note": "整队全爆", "backoff_sec": int(_bk_real)}]
     save_state(st)
-    log("!! 队列里所有账号都不可用，退避 %d 分钟" % (cfg["backoff"] // 60))
+    log("!! 队列里所有账号都不可用，退避 %d 分钟（基准 %d 分钟 ×%.2f 抖动）"
+        % (int(_bk_real) // 60, int(_bk) // 60, _jit))
     return False
 
 
@@ -1538,6 +1594,18 @@ def main():
                 log("!! 凭证保活异常: %s" % str(e)[:120])
             if "--once" in args:
                 pass
+
+            # 0.5) 登录位漂移感知：WB 内部轮换 token / 用户手动重登 / 重启后重写登录文件时，
+            #      把更新的那份同步成 accounts/<uid>.info，避免「切回来用的是过期凭证」。
+            #      只读登录位、只写备份，不动登录位，也不受 auth_write_disabled 硬闸影响。
+            if not dry:
+                try:
+                    aw = WM.auth_watch_tick()
+                    if aw.get("backed_up"):
+                        log("登录位漂移：已把 %s 的最新凭证同步进备份（%s）"
+                            % ((aw.get("uid") or "")[:8], WM.auth_watch_state().get("last_reason") or ""))
+                except Exception as e:
+                    log("!! 登录位漂移检查异常: %s" % str(e)[:120])
 
             # 1) 反代在不在
             rs = relay_state(cfg)

@@ -25,6 +25,7 @@ import os
 import sys
 import threading
 import time
+import subprocess
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -47,6 +48,160 @@ try:
 except Exception as _e:                # pragma: no cover
     RS = None
     _RS_IMPORT_ERR = str(_e)
+
+# ---------------------------------------------------------------------------
+# 0.8.25 解释器自举（interpreter bootstrap）
+#
+# 背景：workmom 的「凭证解密 + 上游体检 + 切号」这条链需要 cryptography / requests。
+# workmom_core.py 顶层只用标准库，所以哪怕跑在缺依赖的解释器上 server 照样能起来、
+# 反代照样能转发 —— 但一旦走切号体检，加密信封解不开，密文被当 Bearer 发出去，
+# 活号会被稳定假判成 401 死号（实测：Marvis 自带 runtime python311 缺这两个包，
+# 同一份 token 在系统 Python 3.11.9 下是 HTTP 200，在它下面就是 HTTP 401）。
+#
+# 这种「坏得静默、错得合理」最要命：面板显示一切正常，实际切号能力已经废了。
+# 而 server.py 可能被 guard / wm_watch / panel / vbs / 手工以任意解释器拉起，
+# 单靠改某一条启动命令治不了根 —— 所以把自愈放在进程自己的第一道门上：
+# 启动即自检依赖，不满足就自动换成装了依赖的解释器重新执行自己。
+# 这样无论谁拉起、谁自愈重启，最终都落在健康解释器上。
+_BOOT_ENV_FLAG = "WORKMOM_PY_BOOTSTRAPPED"
+_BOOT_REQUIRED = ("cryptography", "requests")
+
+
+def _boot_deps_ok(exe=None):
+    """本进程（或指定解释器）是否集齐切号链路依赖。"""
+    if exe is None:
+        import importlib.util as _ilu
+        for m in _BOOT_REQUIRED:
+            try:
+                if _ilu.find_spec(m) is None:
+                    return False
+            except Exception:
+                return False
+        return True
+    try:
+        p = subprocess.run([exe, "-c", "import cryptography,requests"],
+                           timeout=15, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def _boot_candidates():
+    """候选解释器：环境变量指定 > 系统 Python 3.11 > 当前解释器同目录兄弟。"""
+    out = []
+    env_py = os.environ.get("WORKMOM_PYTHON")
+    if env_py:
+        out.append(env_py)
+    cur_dir = os.path.dirname(sys.executable or "")
+    cur_is_w = os.path.basename(sys.executable or "").lower().startswith("pythonw")
+    siblings = []
+    for base in (r"C:\Users\Admin\AppData\Local\Programs\Python\Python311", cur_dir):
+        if not base:
+            continue
+        # 与当前进程同款（有无控制台）优先，避免日志被吞
+        if cur_is_w:
+            siblings += [os.path.join(base, "pythonw.exe"), os.path.join(base, "python.exe")]
+        else:
+            siblings += [os.path.join(base, "python.exe"), os.path.join(base, "pythonw.exe")]
+    out += siblings
+    out.append(sys.executable)
+    seen, uniq = set(), []
+    for c in out:
+        if not c:
+            continue
+        k = os.path.normcase(os.path.abspath(c))
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(c)
+    return uniq
+
+
+def _boot_reinterpret():
+    """缺依赖就换解释器重跑自己。任何异常都不致命 —— 宁可降级也不许起不来。
+
+    为什么用 Popen 交棒而不是 os.execve：Windows 上 execve 是「spawn 后立刻 _exit」，
+    实测新进程没起来、父进程已经退出，端口直接空着，还没法在同一处拿到失败原因。
+    改成显式 Popen + 存活确认：
+      1. 拉起健康解释器的新实例；
+      2. 等 1.5s，若新实例还活着 → 交棒，本进程退出；
+      3. 若新实例秒退（解释器坏了/被杀） → 本进程继续以降级模式启动。
+    这样最差情况也还有反代能用，绝不会出现「自愈把服务自愈没了」。
+    """
+    try:
+        if _boot_deps_ok():
+            return
+        if os.environ.get(_BOOT_ENV_FLAG) == "1":
+            # 已经交棒过还不行：认命，以降级模式继续跑（反代仍可用）
+            sys.stderr.write("[boot] 已交棒一次仍缺依赖，降级运行: %s\n" % (sys.executable,))
+            return
+        cur = os.path.normcase(os.path.abspath(sys.executable or ""))
+        here = os.path.dirname(os.path.abspath(__file__))
+        for exe in _boot_candidates():
+            if not os.path.exists(exe):
+                continue
+            if os.path.normcase(os.path.abspath(exe)) == cur:
+                continue
+            if not _boot_deps_ok(exe):
+                continue
+            argv = [exe, os.path.abspath(__file__)] + sys.argv[1:]
+            env = dict(os.environ)
+            env[_BOOT_ENV_FLAG] = "1"
+            sys.stderr.write("[boot] 当前解释器缺 %s：%s → 自愈交棒 %s\n"
+                             % ("/".join(_BOOT_REQUIRED), sys.executable, exe))
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            detach = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            try:
+                p = subprocess.Popen(argv, cwd=here, env=env,
+                                     creationflags=detach, close_fds=True,
+                                     stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            except Exception as _pe:
+                sys.stderr.write("[boot] 交棒启动失败（%s），降级以当前解释器继续\n" % (_pe,))
+                return
+            time.sleep(1.5)
+            if p.poll() is None:
+                # 新实例活着：本进程让位，别再抢端口
+                sys.stderr.write("[boot] 交棒成功 pid=%s，本进程退出\n" % (p.pid,))
+                try:
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                os._exit(0)
+            sys.stderr.write("[boot] 交棒进程秒退 code=%s，降级以当前解释器继续\n"
+                             % (p.returncode,))
+            return
+        sys.stderr.write("[boot] 没找到装了 %s 的解释器，降级运行: %s\n"
+                         % ("/".join(_BOOT_REQUIRED), sys.executable))
+    except Exception as _e:
+        try:
+            sys.stderr.write("[boot] 自举异常（忽略，继续启动）: %s\n" % (_e,))
+        except Exception:
+            pass
+
+
+def _deps_report():
+    """给 /health 用：一眼看出跑的是不是残废解释器。"""
+    rep = {}
+    try:
+        import importlib.util as _ilu
+        for m in _BOOT_REQUIRED:
+            try:
+                rep[m] = _ilu.find_spec(m) is not None
+            except Exception:
+                rep[m] = False
+    except Exception:
+        for m in _BOOT_REQUIRED:
+            rep[m] = False
+    rep["ok"] = all(rep.get(m) for m in _BOOT_REQUIRED)
+    rep["bootstrapped"] = os.environ.get(_BOOT_ENV_FLAG) == "1"
+    return rep
+
 
 # pythonw.exe 下 sys.stdout 为 None，print 会崩，兜底重定向到日志
 if sys.stdout is None or sys.stderr is None:
@@ -1417,6 +1572,12 @@ def _openai_completion_body(res, model, client_model=None):
 
 _USAGE_LOCK = threading.Lock()
 _USAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "usage.jsonl")
+_USAGE_ROLLUP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "usage-rollup.json")
+# 0.8.22：usage.jsonl 曾经一路涨到 1.73GB，启动时逐行 json.loads 会把反代
+# 卡成"起不来"。改成「读尾部 + 滚动归档」：单文件超过 32MB 就把内存里的
+# 汇总快照落成 rollup 基线，然后把流水改名归档，之后从零继续追加。
+_USAGE_MAX_BYTES = 32 * 1024 * 1024
+_USAGE_TAIL_BYTES = 8 * 1024 * 1024
 _USAGE = {"req": 0, "prompt_tokens": 0, "completion_tokens": 0,
           "by_model": {}, "by_kind": {}, "by_day": {}, "since": int(time.time())}
 
@@ -1441,12 +1602,91 @@ def _usage_add(rec):
     d["out"] += pout
 
 
-def _load_usage():
-    """启动时把历史账本读回来，重启不归零。"""
+def _usage_merge(dst, src):
+    """把一份汇总（rollup 基线或流水统计）累加进 dst。"""
+    if not isinstance(src, dict):
+        return
+    dst["req"] += int(src.get("req") or 0)
+    dst["prompt_tokens"] += int(src.get("prompt_tokens") or 0)
+    dst["completion_tokens"] += int(src.get("completion_tokens") or 0)
+    for key in ("by_model", "by_day"):
+        for k, v in (src.get(key) or {}).items():
+            if not isinstance(v, dict):
+                continue
+            cur = dst[key].setdefault(k, {"req": 0, "in": 0, "out": 0})
+            cur["req"] += int(v.get("req") or 0)
+            cur["in"] += int(v.get("in") or 0)
+            cur["out"] += int(v.get("out") or 0)
+    for k, v in (src.get("by_kind") or {}).items():
+        dst["by_kind"][k] = dst["by_kind"].get(k, 0) + int(v or 0)
+
+
+def _usage_rollup_write():
+    """把当前内存汇总落成基线，供下次启动恢复（调用方持锁）。"""
     try:
-        with open(_USAGE_FILE, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
+        os.makedirs(os.path.dirname(_USAGE_ROLLUP), exist_ok=True)
+        base = {"at": int(time.time()), "req": _USAGE["req"],
+                "prompt_tokens": _USAGE["prompt_tokens"],
+                "completion_tokens": _USAGE["completion_tokens"],
+                "by_model": _USAGE["by_model"], "by_kind": _USAGE["by_kind"],
+                "by_day": _USAGE["by_day"]}
+        tmp = _USAGE_ROLLUP + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(base, f, ensure_ascii=False)
+        os.replace(tmp, _USAGE_ROLLUP)
+        return True
+    except Exception:
+        return False
+
+
+def _usage_maybe_roll():
+    """流水文件超限就归档：写基线 → 改名 → 留一份 .old 备查（更旧的删掉）。"""
+    try:
+        if not os.path.exists(_USAGE_FILE):
+            return False
+        if os.path.getsize(_USAGE_FILE) < _USAGE_MAX_BYTES:
+            return False
+    except Exception:
+        return False
+    with _USAGE_LOCK:
+        _usage_rollup_write()
+    try:
+        old = _USAGE_FILE + ".old"
+        try:
+            if os.path.exists(old):
+                os.remove(old)
+        except Exception:
+            pass
+        os.replace(_USAGE_FILE, old)
+        return True
+    except Exception:
+        return False
+
+
+def _load_usage():
+    """启动时把历史账本读回来，重启不归零。
+
+    0.8.22：先恢复 rollup 基线，再只读流水文件尾部（8MB 上限）。原实现是
+    「整文件逐行 json.loads」，文件涨到 GB 级后启动会被拖死，且历史累计只
+    用于展示，读尾部足够了。
+    """
+    try:
+        with open(_USAGE_ROLLUP, encoding="utf-8") as f:
+            _usage_merge(_USAGE, json.load(f))
+    except Exception:
+        pass
+    try:
+        size = os.path.getsize(_USAGE_FILE)
+    except Exception:
+        return
+    offset = max(0, size - _USAGE_TAIL_BYTES)
+    try:
+        with open(_USAGE_FILE, "rb") as f:
+            if offset:
+                f.seek(offset)
+                f.readline()  # 丢掉截断的半行
+            for raw in f:
+                line = raw.decode("utf-8", "replace").strip()
                 if not line:
                     continue
                 try:
@@ -1468,6 +1708,7 @@ def _note_usage(model, usage, kind="chat"):
         _usage_add(rec)
     try:
         os.makedirs(os.path.dirname(_USAGE_FILE), exist_ok=True)
+        _usage_maybe_roll()
         with open(_USAGE_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
@@ -1695,12 +1936,90 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[relay] " + msg + "\n")
         _maybe_rotate_stderr()
 
+    # ------------------------------------------------------------------
+    # 0.8.23 本地围栏（Local Fence）
+    #   病因：0.8.22 及之前 /health、/relay_state、/v1/*、/admin/* 全部带
+    #         Access-Control-Allow-Origin: *，且不校验 Host、不校验 Origin。
+    #         任何网页（含 DNS rebinding 后的"同源"页面）都能读走 uid、
+    #         账号余额、配置绝对路径，甚至 POST /v1/* 烧第三方额度、开审计落盘。
+    #   治法：Host 必须是自己（挡 DNS rebinding），Origin 必须同源或不存在
+    #         （挡跨站读取），ACAO 只回显同源，永不再发 "*"。
+    #   兼容：面板走 pywebview.api 桥、不走 HTTP；DSH / Claude Code 等客户端
+    #         直接发请求不带 Origin，一律放行，行为零变化。
+    # ------------------------------------------------------------------
+    def _allow_origins(self):
+        port = self.server.server_address[1]
+        return ("http://127.0.0.1:%d" % port, "http://localhost:%d" % port)
+
+    def _req_origin(self):
+        return (self.headers.get("Origin") or "").strip()
+
+    def _fence_deny(self, why, detail):
+        """围栏拒绝：明确不带任何 ACAO，让浏览器读不到内容。"""
+        body = json.dumps({"error": {"type": "local_fence", "reason": why,
+                                     "message": detail}},
+                          ensure_ascii=False).encode("utf-8")
+        try:
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            pass
+        try:
+            sys.stderr.write("[fence] 拒绝 %s %s（%s）\n"
+                             % (getattr(self, "command", "?"), self.path, why))
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _guard(self):
+        """返回 True = 已拒绝并结束，调用方必须 return。"""
+        port = self.server.server_address[1]
+        host = (self.headers.get("Host") or "").strip().lower()
+        # Host 缺失（HTTP/1.0 老客户端或本地 raw socket）放行；有就必须是自己
+        if host and host not in ("127.0.0.1:%d" % port, "localhost:%d" % port,
+                                "[::1]:%d" % port):
+            self._fence_deny("host_not_allowed",
+                             "Host 头不是本机回环地址，疑似 DNS rebinding")
+            return True
+        org = self._req_origin()
+        if org and org not in self._allow_origins():
+            self._fence_deny("origin_not_allowed",
+                             "跨站来源 %s 被拒绝" % org[:120])
+            return True
+        # 可选本地口令：config.json 里 local_token 非空才生效，默认关闭
+        try:
+            need = str(_cfgval("local_token", "") or "").strip()
+        except Exception:
+            need = ""
+        if need:
+            got = (self.headers.get("X-WM-Token") or "").strip()
+            if not got:
+                auth = (self.headers.get("Authorization") or "").strip()
+                if auth.lower().startswith("bearer "):
+                    got = auth[7:].strip()
+            if got != need:
+                self._fence_deny("token_required", "缺少或错误的本地口令")
+                return True
+        return False
+
+    def _acao(self):
+        """只回显同源 Origin；跨站一律不发（浏览器因此读不到响应体）。"""
+        org = self._req_origin()
+        return org if org in self._allow_origins() else ""
+
     def _json(self, code, obj, extra_headers=None):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        _o = self._acao()
+        if _o:
+            self.send_header("Access-Control-Allow-Origin", _o)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Expose-Headers",
                          "X-WM-Quota-Percent,X-WM-Quota-Reset,X-WM-Quota-Model,X-WM-Quota-Near-Limit,"
                          "X-WM-Model-Used,X-WM-Model-Fallback")
@@ -1743,7 +2062,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        _o = self._acao()
+        if _o:
+            self.send_header("Access-Control-Allow-Origin", _o)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Expose-Headers",
                          "X-WM-Quota-Percent,X-WM-Quota-Reset,X-WM-Quota-Model,X-WM-Quota-Near-Limit,"
                          "X-WM-Model-Used,X-WM-Model-Fallback")
@@ -1753,14 +2075,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_OPTIONS(self):
+        if self._guard():
+            return
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+        _o = self._acao()
+        if _o:
+            self.send_header("Access-Control-Allow-Origin", _o)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self):
+        if self._guard():
+            return
         path = self.path.split("?")[0].rstrip("/")
         # 输入 token 审计开关：GET /admin/audit?n=3 抓接下来 3 次请求的输入构成
         # 不加参数只查询剩余次数，不重启反代就能改，省得为了抓一次样本动服务
@@ -1832,6 +2161,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "wb_exe": _wb,
                                     "wb_exe_exists": bool(_wb) and os.path.exists(_wb),
                                     "python": sys.version.split()[0],
+                                    "python_exe": sys.executable,
+                                    "deps": _deps_report(),
                                     "uptime_sec": int(time.time() - _START_AT[0]),
                                     "default_model": _active_model(),
                                     "model": _active_model(),
@@ -1901,6 +2232,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": {"message": "not found: " + path, "type": "invalid_request_error"}})
 
     def do_POST(self):
+        if self._guard():
+            return
         path = self.path.split("?")[0].rstrip("/")
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -2278,6 +2611,31 @@ def _watchdog():
         time.sleep(45)
 
 
+AUTH_WATCH_INTERVAL = 120
+
+
+def _auth_watch_loop():
+    """0.8.24：登录位哨兵常驻（不依赖 auto_heal，也不依赖 guard 进程）。
+
+    之前 auth_watch_tick 只在 workmom_guard.py 里被调用，而本机实测 guard 根本没跑，
+    于是「WB 自己改写登录位 → 备份还是旧 token → 切过去立刻掉线」这条链路没人守，
+    /health 的 switch.auth_watch 也恒空。这里让反代进程自己每 120 秒巡一次：
+      - 只读登录位、只写 accounts/ 备份，不碰登录位，硬闸关着也能跑；
+      - 结果由 workmom_core 落盘 data/auth_watch.json，跨进程可见；
+      - 有漂移/自愈才记日志，安静时不刷屏。
+    """
+    time.sleep(20)
+    while True:
+        try:
+            if WM is not None and hasattr(WM, "auth_watch_tick"):
+                out = WM.auth_watch_tick() or {}
+                if out.get("changed") or out.get("backed_up"):
+                    _boot_log("[authwatch] %s" % json.dumps(out, ensure_ascii=False)[:300])
+        except Exception as e:
+            _boot_log("[authwatch] !! %s: %s" % (type(e).__name__, str(e)[:150]))
+        time.sleep(AUTH_WATCH_INTERVAL)
+
+
 def _reset_ts_human(txt):
     """把 "2026-11-14 17:54:41" / "11-14 22:56" 解析成本地时间戳，失败返回 None。"""
     s = str(txt or "").strip()
@@ -2409,7 +2767,53 @@ def _health_extra():
         "model_health": _model_health_summary(),
         "usage": usage,
         "wb_restart": _wb_restart_state(),
+        "switch": _switch_state(),
     }
+
+
+def _switch_state():
+    """切号侧健康块：锁 / 半截切号 / 登出标记残留 / 登录位解析 / 漂移感知。
+
+    只读，不触发任何写操作；任何异常都降级成 error 字段，绝不让 /health 因为体检失败而 500。
+    """
+    out = {}
+    if WM is None:
+        return {"error": "workmom_core 未加载"}
+    try:
+        out["health"] = WM.switch_health()
+    except Exception as e:
+        out["health"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    try:
+        out["auth_watch"] = WM.auth_watch_state()
+    except Exception as e:
+        out["auth_watch"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    try:
+        out["auth_write_disabled"] = bool(WM.auth_write_disabled())
+    except Exception:
+        pass
+    try:
+        acl = WM.accounts_acl_state()
+        out["accounts_acl"] = {"wide": acl.get("wide"), "dir": acl.get("dir"),
+                              "wide_aces": (acl.get("wide_aces") or [])[:5],
+                              "error": acl.get("error")}
+    except Exception as e:
+        out["accounts_acl"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    try:
+        mt = WM.maintenance_state()
+        out["maintenance"] = {"at": mt.get("at") or 0,
+                              "count": mt.get("count") or 0,
+                              "actions": (mt.get("actions") or [])[:10]}
+    except Exception as e:
+        out["maintenance"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    try:
+        out["circuit"] = WM.cb_snapshot()
+    except Exception as e:
+        out["circuit"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    try:
+        out["fetch"] = dict(getattr(WM, "LAST_FETCH_META", None) or {})
+    except Exception:
+        out["fetch"] = {}
+    return out
 
 
 def _wb_restart_state():
@@ -2585,6 +2989,10 @@ def _port_taken(port, host="127.0.0.1", timeout=1.0):
 
 
 def main():
+    # 0.8.25：第一道门就是解释器自举 —— 缺 cryptography/requests 就换成健康解释器
+    # 重跑自己。必须放在端口检查之前：一旦发现端口被占会 SystemExit(2)，那时候再
+    # 想重跳就晚了。
+    _boot_reinterpret()
     # 端口优先级：命令行参数 > config.json 的 relay_port > 18793
     # 之前只认 argv，run_relay.vbs 又写死 18793，导致 config.json 里改了 relay_port 不生效
     if len(sys.argv) > 1:
@@ -2620,8 +3028,32 @@ def main():
               % AUTO_HEAL)
     if AUTO_HEAL != "off":
         threading.Thread(target=_watchdog, name="wm-watchdog", daemon=True).start()
+    # 0.8.24：登录位哨兵无条件启动 —— 它只读登录位、只写账号备份，与 auto_heal 无关。
+    threading.Thread(target=_auth_watch_loop, name="wm-authwatch", daemon=True).start()
     _boot_log("[relay] state: http://127.0.0.1:%d/health  http://127.0.0.1:%d/relay_state"
               % (port, port))
+    # 启动对账：清僵尸切号锁、报告半截切号（只做可判定安全的动作）
+    try:
+        rc = WM.startup_reconcile(auto=True)
+        for a in rc.get("actions") or []:
+            _boot_log("[boot] " + a)
+        for w in rc.get("warnings") or []:
+            _boot_log("[boot] !! " + w)
+    except Exception as e:
+        _boot_log("[boot] !! 启动对账异常（不影响反代）：%s" % str(e)[:150])
+    try:
+        _boot_log("[boot] 账号备份目录 ACL 宽权限=%s（详情走 /health 的 switch.accounts_acl）"
+                  % bool(WM.accounts_acl_state().get("wide")))
+    except Exception:
+        pass
+    # 自维护：清陈旧锁/旧备份、截超限日志。只在启动时做一次，运行期不打扰。
+    try:
+        mt = WM.maintenance()
+        for a in (mt.get("actions") or [])[:20]:
+            _boot_log("[maint] " + json.dumps(a, ensure_ascii=False))
+        _boot_log("[maint] 本次处理 %d 项（详见 data/maintenance.json）" % int(mt.get("count") or 0))
+    except Exception as e:
+        _boot_log("[maint] !! 自维护异常（不影响反代）：%s" % str(e)[:150])
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

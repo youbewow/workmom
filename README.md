@@ -45,6 +45,7 @@ workmom 把这两件事拆开，并且把 WorkBuddy 已经登录好的渲染进�
 | 5 | 检查 CDP 调试端口，不通会先问你 | 给出手动启动命令 |
 | 6 | 拉起反代跑一次 `/health` 自检 | 告诉你去哪个日志里找 |
 | 7 | 在桌面建 `workmom` 快捷方式 | 提示直接双击 `start_all.vbs` |
+| 8 | **注册自愈守护计划任务**（每 5 分钟体检 + 登录即跑一次） | 打印失败原因和手工注册命令；`--no-watch` 可跳过 |
 
 两个以前最劝退的点，现在都不用管了：
 
@@ -76,6 +77,7 @@ python setup.py                # 交互式，等同双击 setup.bat
 python setup.py -y             # 全用默认值；关 WorkBuddy 这类动作仍然默认不执行
 python setup.py --no-selftest  # 跳过第 6 步反代自检
 python setup.py --no-shortcut  # 不建桌面快捷方式
+python setup.py --no-watch     # 不注册自愈守护计划任务
 ```
 
 脚本是幂等的，重复跑不会破坏已有配置，随时可以再来一次。
@@ -94,9 +96,54 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
 `shell:startup` 做开机静默自启。
 
 **pythonw 从哪来**：几个 `run_*.vbs` 按顺序找解释器——同目录 `pythonw.txt`（一行，写 pythonw.exe 的完整路径）
-→ 同目录 `.venv\Scripts\pythonw.exe` → 系统 `PATH`。都没有时不会弹窗，而是把原因写进
+→ 同目录 `.venv\Scripts\pythonw.exe` → 系统 `PATH` → 再扫一遍常见安装位（`%LOCALAPPDATA%\Programs\Python`、
+`%ProgramFiles%`、系统盘 `Python3*`，取版本号最高的那个）。都没有时不会弹窗，而是把原因写进
 `logs/launch_error.log`。`setup.bat` 会自动把 `pythonw.txt` 写好；装了 Marvis 之类自带 Python 的客户端，
 想换成它的 `pythonw.exe`，改这一个文件就行。
+
+### 自愈守护：崩了会自己起来
+
+反代或面板哪次挂了、被别的程序顶了端口、重启后忘了双击快捷方式，不用你管——`wm_watch.py` 会定期做一次
+**幂等体检**：探反代 `/health`（要它自己答 `app == "workmom"`，端口被别人占着就不去抢）、看有没有
+workmom 面板窗口，缺哪个拉哪个，结果写进 `data/watch.json`。同一时刻只跑一份（`data/watch.lock`）。
+
+`setup.bat` 第 8 步会把它注册成 Windows 计划任务，两个任务，**缺一不可**：
+
+| 任务名 | 触发 | 作用 |
+| --- | --- | --- |
+| `workmom-watch-5m` | 每 5 分钟 | 机器开着就一直盯着 |
+| `workmom-watch-onlogon` | 登录/开机 | 开机后立刻体检一次，不必等第一个 5 分钟 |
+
+任务名必须不同：老版本 `--print-task` 打的两条命令用的是同一个名字 `workmom-watch`，照着建第二条会把
+第一条覆盖掉，结果只剩登录触发、每 5 分钟那条悄悄没了。0.8.26 起由 `--install` 一次性建两个不同名任务。
+
+```powershell
+python wm_watch.py --check      # 只体检，不动手（排障先跑这个）
+python wm_watch.py --ensure     # 体检并自愈
+python wm_watch.py --install    # 注册/重建两个计划任务（幂等，自带回读校验）
+python wm_watch.py --status     # 查两个任务在不在、下次几时跑
+python wm_watch.py --uninstall  # 卸载
+python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
+```
+
+几个装机时容易踩的点，脚本已经替你处理：
+
+- **解释器不写死。** 按当前解释器 → `WORKMOM_PYTHON` 环境变量 → `PATH` → 常见安装位依次找，还要求选中的
+  解释器真能 `import cryptography, requests`，否则继续找下一个。所以换台机器、换个用户名、装在别的盘都认。
+- **用 `pythonw.exe` 跑。** 每 5 分钟闪一次黑框谁都受不了。
+- **顺手校正 `pythonw.txt`。** 守护注册好了但双击快捷方式起不来，通常就是这里指了条不存在的路径。
+- **优先以最高权限注册，拿不到就自动降级。** 计划任务默认用非提升令牌，一旦 Python 安装目录的 ACL 继承
+  被破坏（本机 `Python311\Lib` 下就有 12 个子目录中过招，只剩 `BUILTIN\Administrators` 一条显式规则），
+  非提升进程连 `encodings` 都 import 不了，pythonw 静默 `exit 1`，`schtasks` 的 Last Result 只显示 `1`，
+  查不出任何原因。所以先试 `/RL HIGHEST`，非管理员账户注册失败会自动退回普通权限。
+- **无控制台时不丢输出。** `pythonw.exe` 下 `sys.stdout` 是 `None`，直接 `print` 会抛异常让进程以 exit 1
+  收场，看着像守护坏了。0.8.26 起输出改写到 `data/watch_run.log`。
+- **同一台机器放两份 workmom。** 设环境变量 `WORKMOM_TASK_SUFFIX=xxx`，任务名会变成
+  `workmom-watch-5m-xxx`，互不覆盖。
+
+排障看三处：`data/watch.json`（最近一次体检结论）、`data/watch_run.log`（无控制台时的输出）、
+`data/watch.lock`（谁在跑）；`schtasks /Query /TN workmom-watch-5m /FO LIST /V` 看 `Last Result`
+是不是 `0`。
 
 ## 一·五、别人 clone 下来能直接用吗
 
@@ -108,6 +155,7 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
 | 自己退出 WB，再用命令行带 `--remote-debugging-port=9226` 重启 | 检测端口，不通会问你要不要重启，并自带等待就绪（最多 120 秒） |
 | 自己 `pip install -r requirements.txt` | 自动检查缺哪个装哪个，失败给换源命令 |
 | 自己 `copy config.example.json config.json` 再逐项改 | 自动生成，保留已改过的值；解析失败的文件改名 `.broken` 留证，不删 |
+| 自己写计划任务让反代/面板挂了能自动起来 | 第 8 步自动注册 `workmom-watch-5m` + `workmom-watch-onlogon`，解释器、权限、无控制台输出都按本机实际情况适配 |
 
 剩下真正属于「这台机器自己」的、脚本没法替你解决的：
 
@@ -137,6 +185,7 @@ python setup.py --no-shortcut  # 不建桌面快捷方式
 | `server.py` | 反代（默认 listen `127.0.0.1:18793`），经 CDP 复用 WorkBuddy 登录态转发到上游 |
 | `dashboard.py` | 总控面板（Tkinter），账号表 + 模型表，双击即切 |
 | `workmom_guard.py` | 自动切号守护：盯反代 `/relay_state`，遇 6004 限流自动换号 |
+| `wm_watch.py` | 进程级自愈体检器：探反代 `/health` 与面板窗口，缺了拉起；`--install` 注册每 5 分钟 + 登录触发的两个计划任务 |
 | `config.json` | 配置：WB 路径、CDP 端口、反代端口、默认模型 |
 | `data/accounts/*.info` | 各账号登录态备份（与 WorkBuddy 登录文件同格式，密文原样） |
 | `data/current_model.json` | **当前模型**（与账号完全解耦，唯一权威来源） |

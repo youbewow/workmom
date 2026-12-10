@@ -11,6 +11,7 @@
   5) 检查 WorkBuddy 的 CDP 调试端口（不通会先问你，不擅自杀进程）
   6) 拉起本地反代做一次端到端自检
   7) 建桌面快捷方式
+  8) 注册自愈守护计划任务（每 5 分钟幂等体检 + 登录即跑一次）
 
 用法:
     setup.bat                            双击就是交互式
@@ -18,6 +19,7 @@
     python setup.py -y                   全部按默认走（无人值守，危险操作仍默认不执行）
     python setup.py --no-shortcut        不建快捷方式
     python setup.py --no-selftest        跳过反代自检
+    python setup.py --no-watch           不注册自愈守护计划任务
 
 设计原则:
   * 只做幂等操作，重复跑不会破坏已有配置
@@ -46,9 +48,10 @@ DETACHED = 0x00000008 | 0x00000200
 AUTO = False
 SKIP_SHORTCUT = False
 SKIP_SELFTEST = False
+SKIP_WATCH = False
 
 _STEP = [0]
-TOTAL_STEPS = 7
+TOTAL_STEPS = 8
 FAILS = []
 WARNS = []
 WB_EXE = ""
@@ -667,17 +670,67 @@ def finish(cfgdata=None):
     return 0 if not FAILS else 1
 
 
+# --------------------------------------------------------------------------- 步骤 8
+def install_watch():
+    """注册自愈守护：每 5 分钟幂等体检 + 登录/开机即跑一次。
+
+    为什么要放进 setup：只有服务能自愈，用户才不会遇到「面板打不开、
+    反代 502、账号掉线，然后手工重开」这种反复。这一步对别人下载同样
+    必须默认成立，而不是作者本机独有的手工操作。
+    """
+    step("注册自愈守护（每 5 分钟体检 + 登录即跑）")
+    if SKIP_WATCH:
+        info("已按参数跳过守护注册")
+        return True
+    wp = os.path.join(HERE, "wm_watch.py")
+    if not os.path.isfile(wp):
+        warn("wm_watch.py 不存在，跳过守护注册（不影响手工启动）")
+        return False
+
+    res = None
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import wm_watch as W
+        # 先校正 pythonw.txt：各 vbs 启动器第一顺位读它
+        wrote, target = W._write_pythonw_txt()
+        if wrote:
+            ok("pythonw.txt -> " + target)
+        else:
+            info("pythonw.txt 已指向可用解释器：" + target)
+        res = W.install(run_verify=False)
+    except Exception as ex:
+        fail("守护注册异常：%s" % ex)
+        return False
+
+    if not res or not res.get("ok"):
+        for e in (res or {}).get("errors") or ["未知错误"]:
+            fail(e)
+        return False
+
+    for t in (res.get("tasks") or []):
+        if t.get("ok"):
+            ok("计划任务: %s" % t["name"])
+    info("守护解释器: %s" % (res.get("python") or "?"))
+    info("守护命令: %s" % (res.get("task_command") or "?"))
+    info("守护未跑起来时手工执行: python wm_watch.py --ensure")
+    info("卸载守护: python wm_watch.py --uninstall")
+    return True
+
+
 # --------------------------------------------------------------------------- main
 def main():
-    global AUTO, SKIP_SHORTCUT, SKIP_SELFTEST
+    global AUTO, SKIP_SHORTCUT, SKIP_SELFTEST, SKIP_WATCH
     ap = argparse.ArgumentParser(add_help=True, description="workmom 一键初始化")
     ap.add_argument("-y", "--yes", action="store_true", help="全部按默认值，无人值守")
     ap.add_argument("--no-shortcut", action="store_true", help="不创建桌面快捷方式")
     ap.add_argument("--no-selftest", action="store_true", help="跳过反代自检")
+    ap.add_argument("--no-watch", action="store_true", help="不注册自愈守护计划任务")
     args = ap.parse_args()
     AUTO = args.yes
     SKIP_SHORTCUT = args.no_shortcut
     SKIP_SELFTEST = args.no_selftest
+    SKIP_WATCH = args.no_watch
 
     _fix_console()
     print("=" * 70)
@@ -696,6 +749,7 @@ def main():
     cfgdata = write_config()
     check_cdp(cfgdata)
     selftest(cfgdata)
+    install_watch()
     return finish(cfgdata)
 
 

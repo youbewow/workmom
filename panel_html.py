@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """workmom HTML 面板（0.8.0 批1）—— pywebview + WebView2 自渲染，不注入 WorkBuddy。
 
 设计要点
@@ -33,7 +33,7 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
-VERSION = "0.8.16"
+VERSION = "0.8.26"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -375,7 +375,17 @@ def build_snapshot(light=False):
     """
     t0 = time.time()
     D.sync_accounts()
-    credits = D.load_credits()
+    try:
+        # 0.8.22 修：cb_cfg() 内部键名是 budget（数据源 refresh_budget_sec），
+        # 原来读 "refresh_budget_sec" 永远拿 None，导致面板一直用硬编码 25s，
+        # config.json 改预算对面板无效。
+        _bud = float(WM.cb_cfg().get("budget") or 25)
+    except Exception:
+        _bud = 25.0
+    if light:
+        # 自动刷新要快：给整批一个更紧的硬预算，宁可少几个实时值也不让面板转圈
+        _bud = max(6.0, _bud * 0.4)
+    credits = D.load_credits(budget=_bud)
     buddy = None
     if light:
         try:
@@ -385,7 +395,7 @@ def build_snapshot(light=False):
         if D.BUDDY_INFO and age < 600:
             buddy = dict(D.BUDDY_INFO)
     if buddy is None:
-        buddy = D.load_buddy()
+        buddy = D.load_buddy(budget=_bud)
     usage = D.load_usage()
     ledger = D.read_json(D.LEDGER, {})
     relay = D.load_relay(max_age=1.0)
@@ -483,8 +493,11 @@ def build_snapshot(light=False):
             "limited": st_txt in ("限流中", "额度耗尽"),
             "credits_txt": D.fmt_credits(cr) + ("*" if uid in stale_set else ""),
             "credits_tip": cr_tip,
-            "cr_exp_txt": D.cr_exp_cell(ci),
-            "cr_exp_tag": D.cr_exp_tag(ci) or "",
+            # 0.8.24：stale 账号的到期日是旧缓存算的，不能当成现在的到期日上色/报警，
+            # 否则 401 死号拿着几天前的快照排到最前面、红着脸喊「已过期」，
+            # 用户看到的就是「几个账号都要过期了」，一刷新又「好了」——纯属自己吓自己。
+            "cr_exp_txt": (D.cr_exp_cell(ci) + "~") if uid in stale_set else D.cr_exp_cell(ci),
+            "cr_exp_tag": "" if uid in stale_set else (D.cr_exp_tag(ci) or ""),
             "_exp": (None if ci.get("unlimited") else ci.get("nearestExpiry")),
             "unlimited": bool(ci.get("unlimited")),
             "segs": credit_segments(uid, ci),
@@ -618,6 +631,22 @@ def build_snapshot(light=False):
         cur_quota_txt = "额度已用 %.0f%%%s" % (
             cur_pct, ("（%s 重置）" % cur_reset) if cur_reset else "")
 
+    # 0.8.24：stale_note 以前恒为空串 —— 前端 app.js 里那段 toast 逻辑等于死代码，
+    # 用户只能看到日期自己变来变去，没有任何解释。这里把它填实：谁失效、快照是哪一刻的。
+    if stale_set:
+        _parts = []
+        for _u in sorted(stale_set)[:6]:
+            _nm = plain_str((meta.get(_u) or {}).get("nickname")) or nick_of(_u, meta)
+            _at = (D.CREDIT_INFO.get(_u) or {}).get("at") or 0
+            _tm = time.strftime("%m-%d %H:%M", time.localtime(_at)) if _at else "时间未知"
+            _parts.append("%s(快照 %s)" % (_nm or _u[:8], _tm))
+        stale_note = ("%d 个账号凭证已失效，带 ~ 的积分/到期是旧缓存快照、不代表现在：%s"
+                      % (len(stale_set), "、".join(_parts)))
+        if len(stale_set) > 6:
+            stale_note += " 等"
+    else:
+        stale_note = ""
+
     foot = ("反代 127.0.0.1:%d · 账号库 %s（%d 个）· 模型状态 %s · 更新于 %s · 面板 %s"
             % (D.PORT, WM.ACCOUNTS_DIR, len(D.ACCOUNTS), WM.MODEL_FILE,
                time.strftime("%H:%M:%S"), VERSION))
@@ -637,7 +666,7 @@ def build_snapshot(light=False):
         "models": model_rows,
         "dist": build_dist(credit_info),
         "foot": foot,
-        "stale_note": "",
+        "stale_note": stale_note,
         "buddy_note": "在途%d 待领%d" % (n_trav, n_arr),
     }
     return snap
@@ -885,7 +914,14 @@ class Api(object):
             if not ok:
                 info = info if isinstance(info, dict) else {}
                 tgt = plain_str(info.get("nickname")) or name
-                if info.get("need_relogin"):
+                if info.get("busy"):
+                    msg = ("✘ 没切：%s 正在被别的动作切（或守护正在自动换号），"
+                           "同时写登录位会互相踩，已拦下。等它跑完再点。" % tgt)
+                elif info.get("rhythm"):
+                    msg = ("✘ 没切：切太勤了，%ds 后再切。连续快速登录多个号会被上游"
+                           "判成批量登录，节律闸先替你挡住（真急着切可以长按强制切号）。"
+                           % int(info.get("wait_s") or 0))
+                elif info.get("need_relogin"):
                     msg = ("✘ 没切：%s 的快照登录态已被服务端注销，写回去你现在就掉线，已拦住。"
                            "要切它，先在 WorkBuddy 里重新登录这个号。" % tgt)
                 else:
@@ -1228,17 +1264,29 @@ def _stamp_assets():
 
     pywebview 会把 web/ 当静态站点伺服，style.css / app.js 会被 WebView2 缓存；
     以前改完前端重启面板看不到变化，就是被旧缓存顶掉了。每次发版 bump VERSION 即可。
+
+    0.8.19 起改成纯字节处理：历史上有过 index.html 被写坏（个别 UTF-8 字符丢尾字节），
+    整体按 utf-8 解码直接抛 UnicodeDecodeError，打戳静默失败、前端继续吃旧缓存，
+    顺带把 DOM 结构也搞坏（闭合标签被吃 → render 拿不到元素）。打戳只碰 href/src 的
+    ASCII 片段，跟文件编码无关，所以这里按 bytes 正则处理，同时做一次编码体检。
     """
     try:
-        with open(INDEX_HTML, encoding="utf-8") as f:
-            html = f.read()
-        new = re.sub(r'(href="style\.css)(\?v=[0-9A-Za-z.\-]+)?"',
-                     r'\1?v=%s"' % VERSION, html)
-        new = re.sub(r'(src="app\.js)(\?v=[0-9A-Za-z.\-]+)?"',
-                     r'\1?v=%s"' % VERSION, new)
-        if new != html:
-            with open(INDEX_HTML, "w", encoding="utf-8") as f:
+        with open(INDEX_HTML, "rb") as f:
+            raw = f.read()
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError as _e:
+            log("[boot] !! index.html 编码不合法（%s）— 已按字节继续打戳，建议从 git 恢复该文件" % _e)
+        rep = b'\\1?v=' + VERSION.encode("ascii", "ignore") + b'"'
+        new = re.sub(rb'(href="style\.css)(\?v=[0-9A-Za-z.\-]+)?"', rep, raw)
+        new = re.sub(rb'(src="app\.js)(\?v=[0-9A-Za-z.\-]+)?"', rep, new)
+        if new != raw:
+            tmp = INDEX_HTML + ".stamp.tmp"
+            with open(tmp, "wb") as f:
                 f.write(new)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, INDEX_HTML)
             log("[boot] 前端资源版本戳 -> v%s" % VERSION)
         else:
             log("[boot] 前端资源版本戳已是 v%s" % VERSION)

@@ -10,6 +10,297 @@ AIGC:
 ---
 
 ﻿# 更新记录
+## 0.8.26 — 2026-12-10
+
+**自愈守护可注册、可分发：一条 `--install` 带走，换台机器照样一个水平**
+
+一、为什么要做（先有病因诊断）
+- **能力写了却从没上岗**：`wm_watch.py` 0.8.23 就有了，本机却一个计划任务、一个启动项都没注册。反代或面板被判死，只有人手动双击才活。
+- **`--print-task` 的两条命令互相踩**：都是 `schtasks /Create /TN "workmom-watch"`，照着建第二条会覆盖第一条，最后只剩登录触发，每 5 分钟那条无声消失。
+- **注册了也不跑，只给一个 `Last Result=1`**：手工把任务建好、手动 `/Run`，调度器显示跑过，`data/watch.json` 的 mtime 却纹丝不动。没有任何日志、没有报错文本。
+- **根因不是 wm_watch 的 bug，是解释器在非提升令牌下起不来**：抓 `cmd /c python.exe wm_watch.py 1>dbg.txt 2>&1` 才看到真话 —— `Fatal Python error: init_fs_encoding` / `ImportError: cannot import name 'aliases' from partially initialized module 'encodings'`。查 ACL：`Python311\Lib` 下 12 个子目录（`encodings`、`collections`、`importlib`、`unittest`、`zoneinfo` 等）的继承链被破坏，只剩 `BUILTIN\Administrators` 一条显式 ACE。计划任务默认非提升令牌里 Administrators 是 deny-only，于是 python 连 stdlib 都读不到，`pythonw.exe` 静默 `exit 1`。
+- **`pythonw.exe` 下 `print` 本身就是个雷**：`sys.stdout` 是 `None`，15 处 `print` 任何一处执行都会抛 `AttributeError` 让进程以 exit 1 收场 —— 就算权限正常也是这个结果。
+
+二、改了什么
+- `wm_watch.py`
+  - 新增 `--install` / `--status` / `--uninstall`。`--install` 幂等，建两个**不同名**任务：`workmom-watch-5m`（`/SC MINUTE /MO 5`）与 `workmom-watch-onlogon`（`/SC ONLOGON`），建完回读校验 `registered_count`，写没写进去由状态说话。
+  - 解释器动态发现：当前解释器 → `WORKMOM_PYTHON` → `PATH` → 常见安装位（`%LOCALAPPDATA%\Programs\Python`、`%ProgramFiles%`、`Python3*` 取最高版本），并要求候选真能 `import cryptography, requests`，否则继续找下一个；优先 `pythonw.exe`，顺手校正同目录 `pythonw.txt`。
+  - 计划任务优先 `/RL HIGHEST` 注册；非管理员账户或策略拒绝时自动回退普通权限，不影响别人用。`tasks[]` 里逐条回写 `level`。
+  - 输出改成 `_emit()`：有 stdout 就打印，没有（`pythonw.exe` 场景）就追加到 `data/watch_run.log`；`__main__` 包 `BaseException` + `traceback` 兜底，异常不再无声吞掉。
+  - 多开隔离：`WORKMOM_TASK_SUFFIX` 追加到任务名后，同机两份 workmom 互不覆盖。
+- `setup.py`
+  - 新增第 8 步：注册自愈守护计划任务，失败只告警不中断；`--no-watch` 可跳过。
+- `panel_html.py` / `web/index.html`
+  - 版本号 `0.8.26`，静态资源 `?v=0.8.26`。
+
+三、验证（全部为实机结果）
+- `wm_watch.py --install` → `ok: true`，两个任务 `level: HIGHEST`，`registered_count: 2`。
+- `schtasks /Run /TN workmom-watch-5m` → `Last Result=0`，`data/watch.json` 的 mtime 从 22:19:13 前进到 22:22:05。
+- `watch.json` 内容：`ok: true`、`errors: []`、`relay: 健康（uptime 959s）`、`panel: 健康`。
+- 结束旧面板进程后 `--ensure` → `拉起 panel_html.py pid=34468`，窗口标题变为 `workmom · 账号面板 0.8.26`。
+- 清理调试用的临时任务 `wm-debug-run` 与 `dbg_out.txt`，`schtasks /Query` 只剩两个正式任务。
+
+四、给后来人留的两条
+- 计划任务 `Last Result=1` 且目标文件毫无变化时，别猜，先把任务命令换成 `cmd /c ... > log 2>&1` 抓 stdout，`pythonw.exe` 会把所有错误吞掉。
+- `Lib` 下子目录 ACL 只剩 Administrators 一条显式规则 = 继承被破坏，不是正常状态。本机这批（12 个）与 Edge、Temp 那次批量 ACL 破坏同源，未做全盘修复，只在本仓库侧用 HIGHEST 绕开；要根治得单独 `icacls <Python目录> /inheritance:e /T`。
+
+## 0.8.24 — 2026-12-10
+
+**登录位哨兵真正上岗（跨进程落盘） + 修「几个账号快过期了→又好了」的假警报**
+
+一、为什么要做（先有病因诊断）
+- **哨兵写了但没上岗**：`auth_watch_tick()` 只在 `workmom_guard.py` 里被调用，而本机实测进程表里**根本没有 guard 进程**，只有 `pythonw.exe server.py`。于是「WB 自己轮换 token / 重登后重写整份登录文件 → accounts 备份还是旧凭证 → 下次切过去立刻掉线」这条链路全程无人看守。
+- **状态字段恒空**：`_AUTH_WATCH` 是进程内内存 dict，`/health` 的 `switch.auth_watch` 由 server 进程读自己的内存；tick 就算跑了也在别的进程里，两边不是同一份。结果是这个健康字段永远为空，等于「能力写在代码里、报表上却看不见」。
+- **面板自己吓自己**：401 死号（`26b5e57d 红叶`、`d79ed892 和盛汽保设备厂`）的积分到期日是**几天前的旧缓存**（12-09），但仍带着 `nearestExpiry` 参与 `_exp_key` 排序与 `cr_exp_tag` 七档上色，被排到最前面红着脸喊「已过期」；用户看到的正是「有几个账号7日就过期了」，等刷新回填新数据后排序一变又「好了」。同源的 `stale_note` 字段从上线起恒为 `""`，`app.js` 里那段 toast 逻辑是死代码，用户拿不到任何解释。
+
+二、改了什么
+- `workmom_core.py`
+  - 新增 `AUTH_WATCH_FILE = data/auth_watch.json` 与 `_save_auth_watch()`，走既有 `_atomic_write()` 原子落盘。
+  - `auth_watch_tick()` 拆成「包装 + `_auth_watch_tick_inner()` 原逻辑」，tick 完自动落盘并附 `at` 时间戳；落盘失败只记 `save_err`，不影响主流程。
+  - `auth_watch_state()` 增加**读盘兜底**：本进程内存无有效结果时读 `data/auth_watch.json`，返回 `source: "disk"` 与真实 `age_s`。谁跑 tick 谁写盘，谁问 state 谁读盘。
+- `server.py`
+  - 新增 `_auth_watch_loop()` 后台线程（`wm-authwatch`，间隔 `AUTH_WATCH_INTERVAL = 120` 秒，启动后先等 20 秒避开开机高峰）。
+  - 在 `main()` 里**无条件启动**，不受 `AUTO_HEAL=off` 影响 —— 它只读登录位、只写 `accounts/` 备份，硬闸开着也能安全运行。
+  - 仅在 `changed` / `backed_up` 时记日志，安静时不刷屏。
+- `panel_html.py`（0.8.24，已同步 `web/index.html` 的 `?v=`）
+  - stale 账号的到期单元格加 `~` 后缀，`cr_exp_tag` 置空 —— 旧快照不再参与紧迫度着色。
+  - `stale_note` 填实：列出失效账号 + 各自快照时刻（超 6 个截断），前端 toast 终于有内容可显示。
+
+三、验证
+- `py_compile` 三个文件全部通过。
+- 实调 `auth_watch_tick()` → `{"changed": false, "backed_up": false, "uid": "3a90084f-...", "at": 1796896672}`，`data/auth_watch.json` 落盘成功。
+- 清空内存 `_AUTH_WATCH` 后调 `auth_watch_state()` → `source: "disk"`、`age_s: 0`，跨进程读取生效。
+- `workmom_guard.py` 仍调用包装版 `auth_watch_tick()`，签名兼容，无递归。
+
+四、未做（需人工决策）
+- `harden_accounts_acl(dry=False)` 未执行 —— 属可回滚的权限收紧（仅当前用户 + SYSTEM + Administrators），但会改 `data/accounts` 的 ACL，等确认。
+- 积分段"7日快过期"是否要在 UI 上单独加图例，待定；本次只做「旧数据不再冒充现在」。
+
+---
+
+## 0.8.23 — 2026-12-10
+
+**本地围栏（Host/Origin 硬校验，彻底去掉 ACAO:\*） + 幂等自愈体检器 wm_watch.py**
+
+一、为什么要做（先有病因诊断）
+- **任意网页都能读走本机状态**：0.8.22 及之前 `/health`、`/relay_state`、`/v1/*`、`/admin/*` 一律回 `Access-Control-Allow-Origin: *`，还不校验 `Host`、不校验 `Origin`。实测后果是：用户随便打开一个网页（或 DNS rebinding 把攻击域解析到 127.0.0.1 后变成"同源"），页面脚本就能 `fetch('http://127.0.0.1:18793/health')` 读走当前 uid、账号余额、配置绝对路径、WB 可执行文件路径；更进一步 `POST /v1/chat/completions` 直接白烧第三方额度，或 `GET /admin/audit?n=999` 把审计打开、往 `logs` 灌满抓包文件。这是本项目当前**收益/代价比最高的安全缺口**：没有鉴权、没有来源校验、端口固定 18793 且人人皆知。
+- **重启/崩溃后没人管**：整套服务一直靠 `run_relay.vbs` / 面板手动拉起，机器重启、崩溃、被误杀之后不会自己回来。调研得到的结论是不要写常驻守护进程（守护自己会成为新的单点故障），而应该用"登录触发 + 定时轮询 + 幂等健康检查 + 单实例锁"的三层结构，跑完就退。
+
+二、改了什么
+
+1. `server.py` — 新增本地围栏（`_guard()` / `_fence_deny()` / `_acao()` / `_allow_origins()`）
+   - `Host` 头必须是自己：`127.0.0.1:<port>` / `localhost:<port>` / `[::1]:<port>`，否则 403 `host_not_allowed`（挡 DNS rebinding）。Host 缺失（HTTP/1.0 老客户端、本地 raw socket）仍放行，不误伤。
+   - `Origin` 头必须是同源，否则 403 `origin_not_allowed`（挡跨站读取）。**不带 Origin 的请求一律放行**——DSH、Claude Code、curl、`workmom_guard.py` 都是这一类，行为零变化。
+   - `Access-Control-Allow-Origin` 由 `*` 改为**只回显同源**，并补 `Vary: Origin`；跨站请求拿不到 ACAO，浏览器即使收到 200 也读不到响应体。全文件已无任何 `ACAO: *`。
+   - `do_GET` / `do_POST` / `do_OPTIONS` 入口统一过围栏；`_json()` 与 SSE 流式响应头同步改造。
+   - 顺带留了一个**默认关闭**的本地口令位：`config.json` 加 `"local_token": "<随机串>"` 后才生效，客户端带 `X-WM-Token` 或 `Authorization: Bearer` 才放行。默认空值 = 完全不改变现状，谁想再上一层自己开。
+
+2. 新增 `wm_watch.py` — 幂等自愈体检器（不是常驻守护）
+   - 单实例锁 `data/watch.lock`（带存活 PID 校验 + 6 小时僵尸锁自清），多开直接退出，不叠加。
+   - 反代：探 `http://127.0.0.1:<relay_port>/health` 并校验 `app == "workmom"`。活着什么都不做；端口空 → 拉起 `server.py`；端口被人占着但不是 workmom → **不抢占**，只记冲突报警。
+   - 面板：用 Win32 `EnumWindows` 枚举可见顶层窗口、标题含 `workmom` 即视为活着，没有则拉起 `panel_html.py`。
+   - 状态写 `data/watch.json`，流水写 `logs/watch.log`。
+   - 刻意不做：不启动/重启 WorkBuddy（会和 CDP 端口打架）、不动 `config.json`、不动硬闸、不碰认证目录任何文件。
+   - 支持 `--check`（只体检不起进程）、`--ensure`、`--print-task`（打印计划任务注册命令，不执行）。
+
+三、真实验证（本机实测，非推断）
+- 围栏四场景：正常本机 GET `/health` → `200`、无 ACAO；伪造 `Origin: https://evil.example.com` → `403`；伪造 `Host: evil.example.com` → `403`；同源 `OPTIONS` 预检 → `204` 且 `ACAO=http://127.0.0.1:18793`。
+- 业务链路未被破坏：`GET /v1/models` → `200`，21 个模型全部正常返回。
+- 自愈脚本：`--check` 在服务健康时输出 `relay: 健康（uptime 684s）` + `panel: 健康（workmom · 账号面板 0.8.22）`，不做任何动作。
+- 自愈实测（主动杀进程）：先 `Stop-Process` 杀掉反代 PID 29032，确认 18793 端口监听数归 0；再跑 `python wm_watch.py --ensure`，脚本判定"端口空着"→ 拉起 `server.py` pid=19316 → 约 3 秒后 `/health` 返回 `alive=true`、`uid` 回到 `3a90084f`、`uptime=2`，全程 `ok=true`、无 errors。即**误杀后 4 秒内自愈**。
+- 版本收尾：`panel_html.py` `VERSION` 与 `web/index.html` 的 `?v=` 同步升到 `0.8.23`，重启面板后窗口标题为 `workmom · 账号面板 0.8.23`。
+
+四、说明
+- 硬闸 `auth_write_disabled=true` 全程未打开，未触碰任何登录位文件。
+- 重启反代期间正在进行的请求会断一次（本次实测为主动验证，已确认恢复）。
+
+## 0.8.22 — 2026-12-10
+
+**密钥自愈 + 凭证类硬失败长熔断 + 单号公平预算 + 用量流水生命周期 + 自维护**
+
+一、为什么要做（先有病因诊断）
+- **密钥轮换后静默解不开**：`secret_key()` 只按时间缓存，WB 升级/重装会换 `atRestSecretKey`，旧 key 一直命中缓存，表现为备份能读、字段却解不出来，面板显示空、切号写回的是残缺数据。实测本机 WB 主体指纹 `D:\Nworkbuddy\versions\5.12.3\WorkBuddy-app.exe|204590360|1796234242`。
+- **死号把预算吃干**：401/403 是凭证/权限不可用的硬错误，重试与换 endpoint 毫无意义。0.8.21 实测一次手动刷新 **27 秒**，`temp/prof2.py` 定位到 25s 预算被 `load_credits` 打满，元凶就是 4 个已死账号在反复重试。
+- **单号拖垮整批**：并发批次里一个慢号能吃完整批预算，其他账号一起陪跑。
+- **面板预算配置不生效**：`panel_html.py` 读 `cb_cfg().get("refresh_budget_sec")`，而 `cb_cfg()` 内部键名是 `budget`，导致 `config.json` 改了也没用，一直用 25s。
+- **慢性病**：`logs/usage.jsonl` 曾涨到 1.73GB，启动时逐行 `json.loads` 会拖死启动；陈旧 `switch.lock`、旧 `.bak`、WB 自己的 `*.observation.json` 长期无人回收。
+
+二、改动
+1. **密钥自愈（P0）**
+   - `KEY_CACHE` 增加 `fp` 字段；新增 `_wb_fingerprint()`，用 WB 主体路径+大小+mtime 生成指纹。缓存命中后比对指纹，变化即强制重建主密钥并打 `[key] WB 指纹变化，重建主密钥缓存`。
+   - `decrypt_tree()` 增加 `_retry` 参数：解密失败且调用方未指定密钥时，`secret_key(force=True)` 后**重试一次**，仍失败计入 `stats["fail"]` 并保留原节点（不静默吞掉）。
+2. **凭证类硬错误分级 + 长熔断**
+   - `cb_cfg()` 新增 `auth_sec`（默认 1800s）、`per_account_sec`（默认 6s）、`req_timeout`（默认 8s，原 20s）。
+   - `cb_report()` 增加 `fatal` 参数：`fatal=True` 不等普通失败阈值，**一次即开闸**，时长取 `auth_sec`。
+   - `fetch_credits()` 遇 401/403 立即 `fatal=True` 并 break，不再换 endpoint/body 重试。
+3. **单号公平预算**：`fetch_credits_many()` 每个账号单轮最多约 `per_account_sec*2=12s` 硬截止，慢号不再吃完整批预算。
+4. **面板预算键名修正**：改为 `float(WM.cb_cfg().get("budget") or 25)`，`config.json` 的 `refresh_budget_sec` 从此真正生效。
+5. **用量流水生命周期**：新增 `usage-rollup.json` 汇总基线、32MB 滚动阈值、启动只读尾部 8MB（丢弃截断半行）。`_note_usage()` 写入前触发滚动检查。
+6. **自维护 `maintenance()`**：清 6 小时以上的陈旧 `switch.lock*`、账号备份只留最近 3 份 `.bak-*`/`.prev`（主 `.info` 绝不动）、认证目录 24 小时以上的 `*.observation.json`/`*.retired`、日志超 8MB 截断保留尾部 2MB、熔断表 7 天无动静的 closed 条目清理。结果写 `data/maintenance.json`，`/health` 的 `switch.maintenance` 可查。
+
+三、验证（真实本机，非模拟）
+- `py_compile` 五个文件全过。
+- 自测 22 项断言全绿（配置键、密钥指纹、`decrypt_tree` 签名、fatal 一次开闸 1800s、普通失败不立刻开闸、批量返回结构、维护动作与超大日志截断、硬闸仍 True、账号 9 个、无 `.logged-out`）。
+- **401 实测**：4 个死号各 **0.23~0.33s** 失败并进 **1800s** 长熔断（日志 `凭证类硬失败(HTTP 401)，熔断 1800s`）。
+- **耗时对比**：全量 9 号取数 **27s → 1.16s**（两轮稳定，4 死号 short_circuit / 5 活号 live）。
+- **用量归档**：1987 行、136098 in / 96437 out 汇总成 `usage-rollup.json`（1.3KB），原流水改名 `usage.jsonl.20261210.bak` 留档，未删数据。
+- `/health` 复核：`hard_gate=True`、`maintenance.count=0`、熔断表 4 open / 14 closed。
+
+四、说明
+- 硬闸 `auth_write_disabled=true` 全程未被打开，登录位与账号备份未做任何写入。
+- 误伤：停进程时按 `server.py` 关键字匹配，连带杀掉了 `E:\workbuddy\tools\wb-mcp...` 的 MCP 桥接 python 进程（PID 16736），需由框架重新拉起。
+
+## 0.8.21 — 2026-12-10
+**修 P0 CAS 改造引入的结构性回归：刷新链路全断（余额全 0 / 保活全失效 / 活号被误判成死号）**
+
+一、根因
+- `update_backup_auth()` 里 `read_raw()` 返回的是**已解析 dict**，却被拿去算 `hashlib.sha1(raw)`，必然 `TypeError`；`_refresh_with_cas()` 反过来把 `open(p,'rb').read()` 的**原始字节**直接丢进 `decrypt_tree()`，而 `decrypt_tree()` 对非 dict/list 是**原样直通**，于是 `plain` 变成 bytes，下一步 `plain.get("auth")` 抛 `AttributeError: 'bytes' object has no attribute 'get'`。
+- 该异常沿 `_refresh_with_cas → ensure_fresh_token → fetch_credits` 一路上抛，`_one_credit` 兜住后把每个账号都标成失败。实测**9/9 全失败、耗时 0.14s（请求根本没发出去）**，面板余额全空、保活不起作用，4 个活号被误判为死号。
+
+二、修复
+- `update_backup_auth()`：自己按二进制读 `raw_b` 算 CAS 指纹，再 `json.loads` 出结构供 `decrypt_tree` / `encrypt_tree` 使用；解密结果不是 dict 直接拒绝回写。
+- `_refresh_with_cas()`：`sha0` 基于 `raw_b`，解密前先 `json.loads(raw_b)`；解密结果不是 dict 时返回可见错误而不是崩。
+- `ensure_fresh_token()`：给刷新段整体加异常兜底 —— 刷新层任何异常（解密结构变化 / CAS 冲突 / 锁模块异常）一律**降级沿用现有 token**，只写日志与返回值，绝不把上层取数、保活整批带崩。
+- `fetch_credits_many()`：修并发分支 `done[u] = f.result()` 导致的**双层 tuple**（`(uid, (uid, payload))`），解包后 `one` 为 tuple 再次触发 `AttributeError`；并给结果循环加 `isinstance(one, dict)` 防御。
+
+三、验证（`temp/test_reg_0821.py`，只读真实接口，不写登录位）
+- 12 项断言全绿：刷新返回三元组、解密链路 dict、单号/整批余额均为 dict、`LAST_FETCH_META` 可读、Buddy 批量无双层 tuple、硬闸仍 True、登录位指纹未变。
+- 真实路径体检：余额 9 个号 **1.61s 内 9/9 返回**，紧预算 6s 下同样 1.51s 完成；Buddy 8s 预算 3.97s 完成、无 pending。
+- 死号口径校正：`0a36fa63` / `669399fb` / `d79ed892` / `26b5e57d` 为真死（HTTP 401，刷新成功但 access 无效），其余 5 个正常。之前"4 死 5 活"的结论成立，但**成因不再是刷新层崩溃**。
+
+## 0.8.20 — 2026-12-10
+**韧性层：账号级熔断 + 整批硬预算 + 快速失败（治"一次刷新卡两分钟"）**
+
+一、账号级熔断（`workmom_core.py::cb_*`）
+- 状态机 closed → open → half_open → closed，按 `uid|能力`（`credit` / `buddy`）独立记账，一个死号不会拖累其他号，也不会连坐整批。
+- 连续失败 `cb_fail_threshold`(3) 次后开闸 `cb_open_sec`(45s)，反复开闸指数递增至 `cb_open_max_sec`(900s)，叠加 `cb_jitter`(0.2) 确定性哈希抖动（不用 random，同输入可复现），避免多号同时解冻形成脉冲。
+- **半开严格单探针**：`half_open` 也会占用 `probe_at`，`cb_probe_hold_sec`(60s) 内同一 `uid|能力` 只放一枪。早期实现漏了这条，open 到期后并发线程会一起冲上去，等于熔断失效 + 惊群，已修正。
+- 状态落 `data/circuit.json`（原子写），写不进去只降级不影响取数。
+
+二、快速失败（死号不再耗满超时）
+- `fetch_credits()`：熔断中直接返回 `from=short_circuit` + `stale=True`，**不取 token、不发请求**；网络类异常（URLError / 超时 / 连接重置）判定为不可换端点恢复，立即停手，不再把剩余端点一个个试一遍。
+- 单请求超时改为随剩余预算收缩（2~20s），不再固定 20s 硬等。
+
+三、整批硬预算（`fetch_credits_many` / `_buddy_pool`）
+- 新增 `budget` 参数（默认 `refresh_budget_sec`=25s），整批共享一个 deadline。
+- 并发取数改用 `as_completed(list, timeout=deadline)` + `shutdown(wait=False)`：到点就返回，慢号标 `timeout/stale`（余额）或 `pending`（Buddy），下一轮再补。**绝不再串行重跑超时分支** —— 早期写法把 `TimeoutError` 当普通异常落到 fallback，会把 1.5s 的预算变成 20s 的串行等待，已修正。
+- 面板自动刷新（`build_snapshot(light=True)`）用更紧的预算（`max(6, 预算×0.4)`），宁可少几个实时值也不让面板转圈；手动刷新用完整预算。
+
+四、可观测性
+- `LAST_FETCH_META`：最近一次批量取数的 `budget_sec / took_sec / asked / fetched / short_circuit / over_budget`，挂到 `/health` 的 `switch.fetch`。
+- `/health` 的 `switch.circuit` 暴露熔断快照（open 列表、for_sec、last_err、half_open、closed_count）。
+- `config.json` 新增 6 个参数：`cb_fail_threshold` / `cb_open_sec` / `cb_open_max_sec` / `cb_jitter` / `refresh_budget_sec` / `cb_probe_hold_sec`。
+
+自测（`temp/test_fr_0820.py`，真实登录位零写入、硬闸仍为 True、登录位指纹 `10449:ec8367dd1ad95ef8` 前后一致）：
+- 熔断 6 项：初始允许 → 3 次失败 open(44s) → open 拒绝并给中文剩余时间 → 到期放半开 → **半开探针未回前拒绝第二枪** → 成功复位 closed；反复开闸 44s→381s 递增。
+- 快速失败 2 项：熔断号 `fetch_credits` 返回 `short_circuit`，且**零网络请求**（替换 `_OPENER` 计数为 0）。
+- 预算 2 项：4 个 5s 慢号 + `budget=1.5`，**1.5s 内返回**，全部标 `timeout`；`LAST_FETCH_META.over_budget=True`。
+- Buddy 池 3 项：`budget=1.0` 内返回，缺的号补 `pending`，每个 uid 都有值不丢 key。
+- 批量跳过 2 项：熔断号在批量里被跳过并计入 `LAST_FETCH_META.short_circuit`。
+- 收尾 3 项：登录位指纹未变、硬闸 True、`switch_health()` 可读。
+
+## 0.8.19 — 2026-12-10
+**纵深防御第二轮：切号节律闸（对抗针对性风控）、启动对账自愈、账号备份 ACL 体检与收紧**
+
+一、切号节律闸 —— 对抗"批量登录"判定（`workmom_core.py::switch_rhythm_check`）
+- 状态文件 `data/switch_rhythm.json`，保留最近 200 条切号记录；状态文件写坏不影响切号（按空历史处理）。
+- 四层节律：①最小间隔 `switch_min_gap_sec`(20s)；②稳定抖动 `switch_jitter_sec`(8s)，按 `uid + 上次切号时刻` 取哈希 —— 同一目标同一时刻算出来一致、可复现，但不同目标/时刻不等间隔；③1 小时窗口频次上限 `switch_hourly_cap`(12)；④连切惩罚：窗口内出现 `switch_burst_distinct`(3) 个以上不同账号时，间隔要求追加 `switch_burst_penalty_sec`(120s)。
+- 拦截时返回 `rhythm=True` + `wait_s` + `gap_need_sec`，并写流水账 `skipped/why=rhythm`；面板 `force` 二次确认可绕过（人工现场判断优先）。
+- 接入点：`_seamless_switch_impl`（硬闸与 same-uid 判定之后、写登录位之前）、`workmom_guard.try_one()`（自动换号）；`switch_next()` 遇到节律拦截直接**停止本轮连切**，不再硬试下一个号 —— 连续多号登录是风控最敏感的形状。
+- `workmom_guard.py` 整队全爆的退避（原固定 900s）改为基准 ×0.85~1.15 抖动，避免机械等间隔重试；history 里记 `backoff_sec` 实际值。
+
+二、启动对账自愈（`workmom_core.py::startup_reconcile`）
+- 启动只做可判定安全的动作：僵尸切号锁（pid 已死）自动清理；半截切号流水账、登出标记残留**只报告不自动切号**（切号是人工决策，不做无人值守补救）。
+- `auto=False` 为纯只读体检；`server.py::main()` 启动即跑一次，输出落 `[boot]` 日志，异常不影响反代启动。
+
+三、账号备份目录 ACL 体检与收紧（`accounts_acl_state` / `harden_accounts_acl`）
+- 只读体检 `data/accounts` 的 icacls，识别 Everyone / Authenticated Users / Users 等宽权限（当前实测 `wide=True`，凭证备份对普通用户可读）。
+- `harden_accounts_acl(dry=True)` 默认只出命令清单；真执行时 `/inheritance:r` 后只保留当前用户、SYSTEM、Administrators 完全控制，执行后复核 ACL 并写 `[sec]` 日志。**需人工确认才执行**。
+- `/health` 的 `switch` 块新增 `accounts_acl`（wide / dir / wide_aces），异常降级不 500。
+
+四、可观测性
+- `switch_health()` 新增 `rhythm` 块（last_at / since_last_sec / window_count / window_distinct / hourly_cap / next_ok_in_sec / advice），`/health` 的 `switch.health.rhythm` 可直接看"还要等多久才能切"。
+- `config.json` 落 7 个新参数默认值（切号节律 6 个 + 回落探测 `switch_rollback_probe_secs`），以后调策略不用改代码。
+
+自测（`temp/test_s10.py`，真实登录位零写入、硬闸仍为 True）：
+- 最小间隔：首次放行 → 记账 → 立刻再切被拦，`wait_s=25`；
+- 抖动：同构造下 `gap_need` 出现 21/22/27 三种取值；
+- 小时上限：窗口内 3 次后拦下，`why` 命中"上限"，`state.window_count=3`；
+- 连切惩罚：3 个不同号后 `gap_need=10+100=110`，`burst=True`；
+- 状态文件损坏 → 按空历史放行（不影响可用性）；
+- 静态断言：节律闸确实位于硬闸(360) 与 same-uid(792) 之后、写登录位(1809) 之前；
+- 启动对账：只读模式识别僵尸锁不动手，auto 模式清掉；结构含 pending/warnings；
+- ACL：dry-run 出 4 条 icacls 命令、不执行、ACL 未变；
+- 收尾：`auth_write_disabled=True`，登录位指纹仍为 `10449:ec8367dd1ad95ef8`。
+
+`VERSION` 0.8.18→0.8.19，`web/index.html` 版本戳同步。
+
+## 0.8.18 — 2026-12-10
+**P0/P1 硬化：跨进程锁与令牌单飞、切号流水账与回落检测、登录位漂移自愈**
+
+一、原子写对齐 WorkDaddy 的 Windows 语义（`workmom_core.py::_atomic_write`）
+- `os.replace` 的失败不再只当 `PermissionError`：新增 `_WIN_TRANSIENT_CODES = {1,5,32,33,145,152,1104}`（ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION / TOO_MANY_OPENED 等）。
+- Windows 下重试 80 次、指数退避 0.02→0.25s；`winerror=5` 首次尝试顺手摘掉只读位再重试；非 Windows 只做 6 次。
+- 解决场景：杀软实时扫描、Explorer 缩略图、别的进程短暂持有句柄导致的「明明能写却报拒绝」。
+
+二、文件锁泛化 + 键控锁（原来是单文件 `switch.lock` 专用）
+- `_lock_state(path)` / `_acquire_file_lock(path)` / `_release_file_lock(path)` / `_file_guard(path)` 通用化；`switch_lock_state()` / `switch_guard()` 保留原签名兼容老调用。
+- 新增 `LOCKS_DIR = data/locks`、`TOKEN_LOCK_TTL`、`_lock_key_path(key)`、`keyed_guard(key)`，按业务键互斥（如 `token:<uid>`）。
+- 进程内锁 token 记在 `_LOCAL_LOCKS`，读写加 `_LOCAL_LOCKS_GUARD`（首版漏定义导致并发下 0 个线程抢到锁，已修）。
+
+三、切号流水账（WAL）与只读体检
+- `data/switch_journal.jsonl`：`journal_append(phase, uid, **kw)` 只追加 + fsync，超 512KB 滚动到 `.1`，失败只记日志不影响主流程。
+- `_seamless_switch_impl` 全链路埋点：`intent → backup_done → writing → written → reloading → done/abort/rollback`，硬闸拦截记 `abort(stage=gate)`、同号跳过记 `skipped`、各失败分支都带 stage。
+- `journal_pending()` 能捞出「有 intent 没终态」的半截切号（含 pid 存活判定），`journal_tail()` 看最近轨迹。
+- `switch_health()` 只读汇总：锁状态 / 半截切号 / 登出标记 / 当前登录位解析与指纹，并给 advice。
+
+四、token 刷新 single-flight + CAS 回写（`ensure_fresh_token` 重写）
+- 跨进程：`keyed_guard("token:<uid>")`，锁内双检备份，避免两个进程同时刷新把 refresh_token 轮换成废票。
+- 进程内：`_TOKEN_FLIGHT` 单飞，同一 uid 并发只有一个 leader 真刷，其余等事件后读盘。
+- CAS：`update_backup_auth(uid, new_auth, expect_sha=...)`，读到的 sha1 与实际不一致抛 `StaleBackupError` → 本次回写作废、改用已落盘的新凭证，不覆盖别人刚写的好数据。
+- 回写后回读 sha1 复核；刷新失败仍按原策略用旧 token 兜底但带错误说明。
+
+五、切号后回落检测（`post_switch_verify`）
+- 切完等 `switch_rollback_probe_secs`（默认 3s）再回读：uid 变回旧号 → 判 `rollback`（WB 把登录位覆盖回去了）；uid 对但登录位指纹变了 → 判 `relogin_rewrite`。两者都写进流水账，`done` 事件带 `rollback` 字段。
+
+六、登录位漂移感知 + 备份自愈（`auth_watch_tick`，对标 WorkDaddy 的 cdp-auth 自动备份）
+- 解决的真问题：WB 自己在后台轮换 accessToken / 手动重登 / 重启重写登录文件后，`accounts/<uid>.info` 还是旧凭证，切回来就用过期 token（表现为切过去立刻掉线）。
+- 做法：比对登录位指纹与 `meta[uid].authFp`；变化后 0.4s 复采确认不是写一半；只在「备份缺失」或「登录位令牌比备份更新」时整份同步，绝不把刚刷新的新 token 盖回旧的。
+- 只读登录位、只写 `accounts/` 备份 → 不动登录位，**不受 `auth_write_disabled` 硬闸影响**；与刷新共用 `token:<uid>` 锁，防整份覆盖与 CAS 回写互相踩。
+- 接入 `workmom_guard` 主循环（dry 模式跳过），`auth_watch_state()` 给面板/健康检查看。
+
+七、可观测性
+- `server.py::_health_extra()` 新增 `switch` 块：`health`（锁/半截切号/标记/登录位）、`auth_watch`、`auth_write_disabled`；全部只读且异常降级，`/health` 不会因为体检失败 500。
+
+自测：键控锁异 key 并存、同 key 6 线程仅 1 个成功；WAL 半截可捞、补终态后消失；CAS 冲突被拦、正常回写落盘含新值；8 线程刷新真刷次数 = 1；`auth_watch_tick` 六分支（基线/备份缺失/指纹未变/备份损坏/锁被占/真实只读）全部符合预期；硬闸下 `seamless_switch` 仍被拒且真实登录位指纹（`10449:ec8367dd1ad95ef8`）未变。
+`VERSION` 0.8.17→0.8.18（同步 `web/index.html` 的 `?v=`）。
+
+
+## 0.8.17 — 2026-12-10
+**A 组：切号加锁、登录位动态解析、刷新判据硬化（对着 WorkDaddy 源码逐条补齐）**
+
+A1 切号全局互斥（`workmom_core.py`）：
+- 新增 `SWITCH_LOCK_FILE = data/switch.lock`、`SWITCH_LOCK_TTL`、`_pid_alive()`、`switch_lock_state()`、`_acquire_switch_lock()`、`_release_switch_lock()`、`switch_guard()`。
+- 抢锁用 `O_CREAT|O_EXCL` 原子创建，锁内容写 pid/owner/token/at/host 并 fsync；释放前校验 token，避免误删别人的锁。
+- 僵尸锁（pid 已死）与超时锁（`age > ttl`，age 取锁内容里的 `at` 而不是文件 mtime，防止被 touch 续命）改名为 `.stale.*` 后接管，归档随即丢弃不堆积。
+- 接入点：`seamless_switch()` 全程持锁，拿不到直接返回 `busy=True`，不做半截；`workmom_guard.try_one()` 自动换号只在非 dry 时持同一把锁，dry 预演不占锁；面板补 `busy` 分支提示（原来会误报成「无感切号没成」）。
+
+A2 登录位动态解析（`workmom_core.py`）：
+- 新增 `auth_dir()`、`auth_candidates()`、`_auth_file_uid()`、`resolve_auth_target()`、`auth_file_why()`；`auth_file()` 改为走解析，不再硬编码单文件。
+- 优先级：`config.auth_file_name` → `meta[uid].authFileName` → 候选里 uid 唯一匹配 → 默认 `workbuddy-desktop.info` → 目录唯一候选；`strict=True`（写回侧）解析不出唯一目标就拒绝，不再猜文件。
+- `write_login_from_backup()` 写回目标改 strict 解析，日志写清依据；写后 sha1 回读复核，不一致即报错；成功后把实际文件名回写 `meta.authFileName`，让下次解析拿到 WB 自己的证据。`backup_current()` 同步补记 `authFileName`。
+
+A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
+- 刷新前 CDP 预检，不通直接返回 `cdp_down`，不再空刷 45 秒。
+- 刷新前检查登出标记，能清则清，清不掉直接返回 `marker_blocked`（带标记刷新只会刷出登出页）。
+- 成功判据从「读到一次目标 uid」改为「连续两次采到目标 uid」（间隔 1.2s），躲开刷新过渡态误判。
+- 刷新期间比对登录位文件指纹，变化则标 `auth_file_changed` 记日志，方便事后倒查是谁在动文件。
+- guard 侧 `reload_wb_page()` 按同一套策略重写，自动换号不再用旧的一次采样判据。
+
+自测（未碰真实登录位、未解硬闸）：`resolve_auth_target` 四个分支结果符合预期；锁 6 线程并发仅 1 个抢到、僵尸锁与 TTL 过期锁均被接管、释放后无残留；硬闸下 `seamless_switch` 被拒且登录位指纹未变。
+`VERSION` 0.8.16→0.8.17（同步 `web/index.html` 的 `?v=`）。
+
+
 ## 0.8.16 — 2026-12-10
 **补上 WorkDaddy 的收尾动作：写回登录位后退役 .logged-out 标记（切号链路真正闭环）**
 事故后我们一直按「WB 5.12.3 检测到登录位被外部改写即强制登出」理解，把写回/切号/保活全闸了。对照 WorkDaddy `switchTo()` 才看清真实语义：WB 是**标记优先冻结**——`<auth>.logged-out` 存在期间它一律忽略登录文件，标记退役后才重新读。事故里我们是人工清了标记，却没把「清标记」写进切号链路，所以切完看着还停在旧号。

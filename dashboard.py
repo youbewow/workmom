@@ -156,15 +156,19 @@ BUDDY_INFO = {}      # uid -> buddy_probe 结果（0.6.0：喵喵旅行状态）
 BUDDY_AT = {"at": 0}
 
 
-def load_credits():
+def load_credits(budget=None):
     """实时余额优先（官方 get-user-resource），取不到才回落 WorkDaddy 旧缓存。
 
     0.6.0 起同时把每个账号的积分段（余量 + 到期时间）带出来，写进 CREDIT_INFO，
     面板据此展示「最近到期」列与到期分布，口径对齐 WorkDaddy credit-segments.js。
+    0.8.20：budget 秒是整批硬预算，到点未回的号直接按 stale 处理，用旧值顶上。
     """
     out = {}; stale = set(); asof = {}; info = {}
     try:
-        many = WM.fetch_credits_many([u for u, _n in ACCOUNTS])
+        if budget is None:
+            many = WM.fetch_credits_many([u for u, _n in ACCOUNTS])
+        else:
+            many = WM.fetch_credits_many([u for u, _n in ACCOUNTS], budget=budget)
     except Exception:
         many = {}
     for uid, _n in ACCOUNTS:
@@ -219,10 +223,11 @@ def load_credits():
     return out
 
 
-def load_buddy(force=False):
+def load_buddy(force=False, budget=None):
     """批量拉喵喵旅行状态（TTL 由 cfg.buddy_ttl 控制），写 BUDDY_INFO。
 
     失败不抛错：面板宁可显示"未知"，也不能因为一个号接口抽风把整个刷新卡死。
+    0.8.20：budget 秒为整批硬预算，超时的号标 pending，等下一轮再补。
     """
     now = time.time()
     if (not force) and BUDDY_INFO and (now - BUDDY_AT["at"]) < int(WM.cfg().get("buddy_ttl") or 90):
@@ -231,7 +236,10 @@ def load_buddy(force=False):
     if not uids:
         return BUDDY_INFO
     try:
-        snap = WM.buddy_snapshot_many(uids)
+        if budget is None:
+            snap = WM.buddy_snapshot_many(uids)
+        else:
+            snap = WM.buddy_snapshot_many(uids, budget=budget)
     except Exception:
         snap = {}
     if snap:
