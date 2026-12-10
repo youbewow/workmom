@@ -271,7 +271,7 @@ def _has_deps(exe):
     try:
         p = subprocess.run([exe, "-c", "import " + ",".join(_PICK_DEPS)],
                            timeout=15, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
         ok = p.returncode == 0
     except Exception:
         ok = False
@@ -342,7 +342,7 @@ def _discover_python_dirs():
 
     try:
         p = subprocess.run(["py", "-0p"], timeout=8, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=0x08000000)
         txt = (p.stdout or b"").decode("utf-8", "replace")
         for line in txt.splitlines():
             line = line.strip().strip("*").strip()
@@ -619,7 +619,7 @@ def _sch(args, timeout=40):
     try:
         p = subprocess.run(["schtasks"] + args, timeout=timeout,
                            stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=0x08000000)
         return p.returncode, _decode(p.stdout)
     except Exception as ex:
         return -1, "%s" % ex

@@ -81,7 +81,7 @@ def _boot_deps_ok(exe=None):
     try:
         p = subprocess.run([exe, "-c", "import cryptography,requests"],
                            timeout=15, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
         return p.returncode == 0
     except Exception:
         return False

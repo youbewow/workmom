@@ -225,7 +225,7 @@ def already_running():
         return False
     try:
         out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout or ""
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, creationflags=0x08000000).stdout or ""
         return str(pid) in out
     except Exception:
         return False
@@ -306,7 +306,7 @@ def do_switch(cfg, uid, dry=False):
         log("[dry-run] 将执行: %s" % " ".join(cmd))
         return True
     try:
-        r = subprocess.run(cmd, cwd=cfg["wd_dir"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        r = subprocess.run(cmd, cwd=cfg["wd_dir"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=0x08000000)
     except Exception as e:
         log("!! 执行 switch.js 异常: %s" % e)
         return False

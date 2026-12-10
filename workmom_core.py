@@ -885,7 +885,7 @@ def accounts_acl_state():
         return out
     try:
         p = subprocess.run(["icacls", ACCOUNTS_DIR], capture_output=True, text=True,
-                           timeout=15, encoding="mbcs", errors="replace")
+                           timeout=15, encoding="mbcs", errors="replace", creationflags=0x08000000)
         lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
         out["raw"] = lines[:40]
         wide = []
@@ -933,7 +933,7 @@ def harden_accounts_acl(dry=True):
     for c in cmds:
         try:
             p = subprocess.run(c, capture_output=True, text=True, timeout=30,
-                               encoding="mbcs", errors="replace")
+                               encoding="mbcs", errors="replace", creationflags=0x08000000)
             results.append({"cmd": " ".join(c), "rc": p.returncode,
                             "out": (p.stdout or "").strip()[:200],
                             "err": (p.stderr or "").strip()[:200]})
@@ -1058,7 +1058,7 @@ def secret_key(force=False):
         # 探针进程的 stderr 可能混入非 UTF-8 字节，一律按 bytes 取回再自己解码，
         # 避免 subprocess 在 reader 线程里抛 UnicodeDecodeError
         r = subprocess.run([probe_exe, KEY_PROBE_JS], env=env, capture_output=True,
-                           text=False, timeout=25)
+                           text=False, timeout=25, creationflags=0x08000000)
         r.stdout = (r.stdout or b"").decode("utf-8", "replace")
         r.stderr = (r.stderr or b"").decode("utf-8", "replace")
     except Exception as e:
@@ -2469,7 +2469,7 @@ def _wb_processes():
     raw = ""
     try:
         r = subprocess.run(_WB_PS_ARGS + [ps], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=30)
+                           encoding="utf-8", errors="replace", timeout=30, creationflags=0x08000000)
         raw = (r.stdout or "").strip()
     except Exception:
         raw = ""
@@ -2507,7 +2507,7 @@ def _wb_processes():
         try:
             r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % img, "/NH"],
                                capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=15)
+                               errors="replace", timeout=15, creationflags=0x08000000)
             for ln in (r.stdout or "").splitlines():
                 ln = ln.strip()
                 if not ln.lower().startswith(img.lower()):
@@ -2622,7 +2622,7 @@ def kill_workbuddy(port=None, kill_foreign=None, kill_portless=None, wait=25):
         try:
             r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(p["pid"])],
                                capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=30)
+                               errors="replace", timeout=30, creationflags=0x08000000)
             out = ((r.stdout or "") + (r.stderr or "")).strip()
             if r.returncode != 0 and "not found" not in out.lower() \
                     and "找不到" not in out and "没有" not in out:

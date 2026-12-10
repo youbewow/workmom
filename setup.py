@@ -575,7 +575,7 @@ def selftest(cfgdata):
         try:
             subprocess.Popen(["wscript.exe", vbs], cwd=HERE, close_fds=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+                             stderr=subprocess.DEVNULL, creationflags=0x08000000)
             started = True
         except Exception as e:
             fail("启动反代失败: %s" % e)

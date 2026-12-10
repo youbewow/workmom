@@ -10,6 +10,36 @@ AIGC:
 ---
 
 ﻿# 更新记录
+## 0.8.27 — 2026-12-10
+
+**后台每 5 分钟闪一次黑框：根因是 pythonw 下起的 console 子进程全都新建了可见控制台**
+
+一、为什么要做（先纠正上一版错在哪）
+- 上一版收尾时给的结论是「任务动作用的是 `pythonw.exe`，无窗口；自动触发 `Last Result=0`」——两句都是真的，可用户还是看见黑框在闪。错在**只核了任务的直接动作，没核它的孙进程**。
+- 机制：`pythonw.exe` 自己没有控制台。当它（或它拉起的 `server.py`）去调用任意 **console 子系统程序**（`py.exe`、`python.exe`、`powershell.exe`、`tasklist.exe`、`taskkill.exe`、`icacls.exe`、`schtasks.exe`、`node.exe`）而又没传 `CREATE_NO_WINDOW` 时，Windows 会为这个子进程**新建一个控制台窗口**——哪怕 stdout/stderr 已经重定向到管道也照样弹。
+- 量化：`wm_watch.py` 每 5 分钟一次 ensure，光是「`py -0p` 找解释器」+「`python.exe -c "import cryptography,requests"` 探依赖」就是**两个黑框**，另外 `schtasks` 回读、`tasklist`/`taskkill` 判活与杀进程、`icacls` 查 ACL、`powershell` 查 WorkBuddy 进程各有一份。加起来就是用户说的「时不时闪一个命令行」。
+
+二、改了什么
+- 统一注入 `creationflags=0x08000000`（`CREATE_NO_WINDOW`），共 11 处：
+  - `workmom_core.py`：`icacls` 查 ACL、`icacls` 加固、`node` 密钥探针、`powershell` 查 WorkBuddy 进程、`tasklist` 判活、`taskkill` 结束进程
+  - `wm_watch.py`：`py -0p` 解释器发现、依赖探测 `python -c`、`schtasks` 回读
+  - `workmom_guard.py`：`tasklist` 判活、`node switch.js` 切号
+  - `server.py`：启动前依赖自检 `python -c`
+  - `setup.py`：`wscript` 起面板（补齐一致性）
+- 刻意**不动**的：
+  - `DETACHED_PROCESS`（`0x00000008`，用于拉起 server / panel / relay bat）本身就不新建控制台，保留原样，不叠加 `CREATE_NO_WINDOW`。
+  - `setup.py` 里交互式 `pip install` 保留可见输出——那是用户手动装依赖时要看进度的，藏起来反而添乱。
+
+三、验证（实机抓窗口，不是靠"看起来没问题"）
+- 写了窗口监听器：`EnumWindows` 每 30ms 扫一遍可见顶层窗口，命中 `ConsoleWindowClass` 或进程名属于 `cmd/powershell/py/python/tasklist/taskkill/icacls/schtasks/node/conhost` 即记录。
+- **修复后**：`schtasks /Run /TN workmom-watch-5m` 触发，监听 25 秒 → `hits: []`，零命中；同时 `data/watch.json` `at_text: 2026-12-10 23:53:01`、`ok: true`、`errors: []`、`relay: 健康`、`panel: 健康`。
+- **对照实验**（证明监听器不是瞎的）：故意用不带标志的 `subprocess.run(["cmd","/c","ping -n 3 127.0.0.1"])` → 2.212s 即被捕获，`exe: cmd.exe`、`cls: ConsoleWindowClass`、标题 `C:\Windows\SYSTEM32\cmd.exe`。这正是用户看到的那一闪。
+- 顺带纠正：重启后 `panel_html.py` 由 `python.exe` 换成 `pythonw.exe` 运行（PID 42924），`server.py` PID 46540，两者标题与 `pythonw.txt` 一致。
+
+四、给后来人留的两条
+- 判断「后台到底有没有窗口」不能只看计划任务的动作写的是不是 `pythonw.exe`。`pythonw` 自己没窗口，但它十有八九要调 console 程序干活，**那些孙子进程没 `CREATE_NO_WINDOW` 就会闪**。
+- 自检姿势：写个 `EnumWindows` 轮询器（30ms 一次，筛 `ConsoleWindowClass`），一边触发任务一边抓，比盯着屏幕靠谱；抓完一定跑一次**故意不带标志**的对照组，否则分不清"真没窗口"和"监听器失效"。
+
 ## 0.8.26 — 2026-12-10
 
 **自愈守护可注册、可分发：一条 `--install` 带走，换台机器照样一个水平**
