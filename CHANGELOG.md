@@ -10,6 +10,40 @@ AIGC:
 ---
 
 ﻿# 更新记录
+## 0.8.28 — 2026-12-11
+
+**测试地基：先把「跑一次就烧额度」的雷排掉，再把围栏行为固化成断言**
+
+一、为什么先做这个
+- 旧 `pytest.ini` 里 `addopts = --ignore=tests` 和一段口语化说明被写进同一行注释，等于没生效；`testpaths` 又指向 `tools`。实际结果是 **pytest 收集 0 个用例**，而 `tests/` 下三个脚本保持「一碰就真打上游」的状态——谁想加测试，第一步就先烧钱。
+- 没有测试的地基，后面做策略回放、故障矩阵、性能基准全是盲改。
+
+二、改了什么
+- `pytest.ini` 重写：三层 marker（`offline` / `local` / `network`），默认 `addopts = -m "not network and not local"`，**裸跑永不联网**；加 `--strict-markers`，防止 marker 写错后静默失效。
+- `tests/conftest.py`：
+  - `collect_ignore` 排除 `test_relay.py` / `test_e2e_slim.py` / `test_slim_real.py` 三个手动真请求脚本，pytest 不再收集它们
+  - autouse 的 `guard_real_accounts`：整个 session 前后对 `data/accounts/*.info` 算 sha256，**任何文件被改动即失败**；`WM_ACCOUNT_GUARD=warn` 可降级为告警
+  - `server_source` fixture 统一用 `utf-8-sig` 读 `server.py`（该文件带 BOM，否则 `ast.parse` 直接 SyntaxError）
+- `tests/fixtures/fake_wb/`：假登录位工厂 + HTTP/CDP 桩骨架
+  - 按本机 **9 个真实账号**实测建模：account 段 **21 个必需键 + 4 个可选键**（`loginMethod` / `avatarUrl` / `wechatOpenId` / `mpOpenId`，随登录方式增减），auth 段固定 10 键，敏感字段用 `{"$wbEncrypted":1,"envelope":<base64>}` 形态模拟
+  - 初版按单个样本写死 21 键，跑 `-m local` 当场被真实微信登录号打回（多出 3 键）——这个坑已写进 README
+  - `server_stub.py` 只到骨架，未接线，留给下一批
+- 新增离线用例 23 条：
+  - `test_security_fence.py` 固化 0.8.23 本地围栏：Host 只允许回环、Origin 只允许同源、`_fence_deny` 不带 ACAO、全文件禁止 `ACAO: *`。纯 AST 静态分析，不启服务、不花钱
+  - `test_config_schema.py` 配置合法性 + 示例文件凭证扫描，键漂移只报告不失败
+  - `test_fake_wb_sandbox.py` 沙盒自检 + `-m local` 时遍历全部真实 `.info` 比对键集
+
+三、验证（跑过的数，不是"应该能过"）
+- `pytest` 裸跑：**23 passed**
+- `pytest -m local`：**1 passed**（9 个真实账号结构全部匹配）
+- 变异测试 **5/5**：分别拆掉 `_acao` 收紧、`_allow_origins` 白名单、`host_not_allowed` 分支、`_fence_deny` 纯净性、全文件禁通配，每条断言都当场报红——证明断言不是摆设
+- 确认三个真请求脚本已被 `collect_ignore` 排除，默认档不会碰网络
+
+四、顺手清理（均未被 git 跟踪、无代码引用）
+- 根目录 9 个垃圾：6 个 `config.json.bak_*`、`workmom_core.py.bak_0825b`、`pythonw.txt`、`.guard.lock`（内含 PID 43144，进程已不存在，是残留锁）
+- `tests/` 下因重名产生的 README 副本一并删除
+
+---
 ## 0.8.27 — 2026-12-10
 
 **后台每 5 分钟闪一次黑框：根因是 pythonw 下起的 console 子进程全都新建了可见控制台**
