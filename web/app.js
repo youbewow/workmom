@@ -1222,3 +1222,307 @@ whenReady(function () {
   setTimeout(loadFlags, 1200);
   setTimeout(logLayout, 2600);
 });
+
+/* ==================== 0.9.0 布局可调：分区高度拖动 + 列宽拖动 ====================
+   状态全部留在前端 localStorage，不碰 Python 侧：
+     wm.layout.v2 -> {model: px, stab: px}                     两个下分区的高度
+     wm.cols.v1   -> {"acct-table": {w: [...], f: true}, ...}   三张表的列宽
+   交互约定：拖分隔条改高度 / 拖表头右边界改列宽 / 双击任一拖拽点恢复默认。 */
+(function () {
+  "use strict";
+
+  var LAYOUT_KEY = "wm.layout.v2", COLS_KEY = "wm.cols.v1";
+  var DEF_MODEL = 172, DEF_STAB = 112;      /* 与 CSS 的 --h-model / --h-stab 保持一致 */
+  var MIN_ACCT = 132, MIN_HALF = 92, MIN_COL = 42, MAX_COL = 900;
+  var doc = document;
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function rd(v) { return Math.round(v); }
+  function rect(el) { return el ? el.getBoundingClientRect() : { width: 0, height: 0 }; }
+  function lsGet(k) {
+    try {
+      var v = JSON.parse(localStorage.getItem(k) || "{}");
+      return (v && typeof v === "object") ? v : {};
+    } catch (e) { return {}; }
+  }
+  function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+
+  var panel = {
+    acct: doc.querySelector('[data-panel="acct"]'),
+    model: doc.querySelector('[data-panel="model"]'),
+    stab: doc.querySelector('[data-panel="stab"]')
+  };
+  if (!panel.acct || !panel.model || !panel.stab) return;
+
+  /* ---------------------------------------------------------- 数值气泡 */
+  var tipEl = null;
+  function tipShow(x, y, text) {
+    if (!tipEl) {
+      tipEl = doc.createElement("div");
+      tipEl.className = "resize-tip";
+      doc.body.appendChild(tipEl);
+    }
+    tipEl.textContent = text;
+    tipEl.classList.add("on");
+    tipShow.move(x, y);
+  }
+  tipShow.move = function (x, y) {
+    if (!tipEl) return;
+    tipEl.style.left = rd(x + 14) + "px";
+    tipEl.style.top = rd(y + 12) + "px";
+  };
+  function tipHide() { if (tipEl) tipEl.classList.remove("on"); }
+
+  /* ---------------------------------------------------------- 分区高度 */
+  var layout = lsGet(LAYOUT_KEY);
+
+  function setH(name, h) { panel[name].style.height = rd(h) + "px"; }
+  function clearH(name) { panel[name].style.height = ""; }
+
+  /* 三个分区加起来能用的高度（不含顶栏/状态栏/分隔条） */
+  function availH() {
+    var top = rect(doc.querySelector(".topbar")).height + rect(doc.getElementById("stats")).height;
+    var foot = rect(doc.querySelector("footer.foot")).height;
+    var sp = 0;
+    [].forEach.call(doc.querySelectorAll(".splitter"), function (e) { sp += rect(e).height; });
+    return window.innerHeight - rd(top) - rd(foot) - rd(sp);
+  }
+
+  /* 恢复存档高度；窗口放不下时按比例收敛，保证账号表至少 MIN_ACCT */
+  function applyLayout() {
+    var mT = (layout.model >= MIN_HALF) ? layout.model : DEF_MODEL;
+    var sT = (layout.stab >= MIN_HALF) ? layout.stab : DEF_STAB;
+    var avail = availH();
+    if (avail > 0) {
+      var room = Math.max(MIN_HALF * 2, avail - MIN_ACCT);
+      if (mT + sT > room) {
+        var k = room / (mT + sT);
+        mT = Math.max(MIN_HALF, rd(mT * k));
+        sT = Math.max(MIN_HALF, rd(sT * k));
+        setH("model", mT);
+        setH("stab", sT);
+        return;
+      }
+    }
+    if (layout.model >= MIN_HALF) setH("model", mT); else clearH("model");
+    if (layout.stab >= MIN_HALF) setH("stab", sT); else clearH("stab");
+  }
+
+  function markSizing(names, on) {
+    for (var i = 0; i < names.length; i++) {
+      if (panel[names[i]]) panel[names[i]].classList[on ? "add" : "remove"]("sizing");
+    }
+  }
+
+  function pinHalf() {          /* 拖动前把两个下分区钉成实际像素高，避免 flex 抖动 */
+    if (!panel.model.style.height) setH("model", rect(panel.model).height);
+    if (!panel.stab.style.height) setH("stab", rect(panel.stab).height);
+  }
+
+  function dragVert(sp, key, apply) {
+    if (!sp) return;
+    sp.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      pinHalf();
+      var startY = e.clientY;
+      var ctx = {
+        acctH: rect(panel.acct).height,
+        modelH: rect(panel.model).height,
+        stabH: rect(panel.stab).height
+      };
+      ctx.total = ctx.acctH + ctx.modelH + ctx.stabH;
+      var names = key === "model-stab" ? ["model", "stab"] : ["model"];
+      var moved = false;
+      sp.classList.add("active");
+      doc.body.classList.add("resizing-y");
+      markSizing(names, true);
+      tipShow(e.clientX, e.clientY, "拖动调整");
+      try { sp.setPointerCapture(e.pointerId); } catch (_) {}
+
+      function move(ev) {
+        var dy = ev.clientY - startY;
+        if (Math.abs(dy) > 1) moved = true;
+        var label = apply(dy, ctx);
+        tipShow(ev.clientX, ev.clientY, label);
+      }
+      function up() {
+        sp.removeEventListener("pointermove", move);
+        sp.removeEventListener("pointerup", up);
+        sp.removeEventListener("pointercancel", up);
+        try { sp.releasePointerCapture(e.pointerId); } catch (_) {}
+        sp.classList.remove("active");
+        doc.body.classList.remove("resizing-y");
+        markSizing(names, false);
+        tipHide();
+        if (moved) lsSet(LAYOUT_KEY, layout);
+      }
+      sp.addEventListener("pointermove", move);
+      sp.addEventListener("pointerup", up);
+      sp.addEventListener("pointercancel", up);
+    });
+    sp.addEventListener("dblclick", function (e) {
+      e.preventDefault();
+      resetLayout(true);
+    });
+  }
+
+  /* 上边界：账号表吃掉剩余，模型表高度直接跟随鼠标 */
+  function applyAcctModel(dy, ctx) {
+    var maxModel = Math.max(MIN_HALF, ctx.total - ctx.stabH - MIN_ACCT);
+    var h = clamp(ctx.modelH - dy, MIN_HALF, maxModel);
+    setH("model", h);
+    layout.model = rd(h);
+    return "模型表 " + rd(h) + " px";
+  }
+
+  /* 下边界：模型表与稳定性此消彼长，账号表不受影响 */
+  function applyModelStab(dy, ctx) {
+    var pair = ctx.modelH + ctx.stabH;
+    var mh = clamp(ctx.modelH + dy, MIN_HALF, Math.max(MIN_HALF, pair - MIN_HALF));
+    var sh = Math.max(MIN_HALF, pair - mh);
+    setH("model", mh);
+    setH("stab", sh);
+    layout.model = rd(mh);
+    layout.stab = rd(sh);
+    return "模型 " + rd(mh) + " / 稳定性 " + rd(sh) + " px";
+  }
+
+  function resetLayout(notify) {
+    delete layout.model;
+    delete layout.stab;
+    clearH("model");
+    clearH("stab");
+    lsSet(LAYOUT_KEY, layout);
+    if (notify && typeof toast === "function") toast("分区高度已恢复默认", "ok", 1600);
+    pushLog("[layout2] 分区高度复位 model=" + rd(rect(panel.model).height) +
+            " stab=" + rd(rect(panel.stab).height));
+  }
+
+  /* ---------------------------------------------------------- 列宽 */
+  var colState = lsGet(COLS_KEY);
+  var TABLE_IDS = ["acct-table", "model-table", "stab-table"];
+
+  function initCols(table) {
+    if (!table) return;
+    var ths = [].slice.call(table.querySelectorAll("thead th"));
+    if (ths.length < 2) return;
+    var key = table.id;
+    var initW = ths.map(function (th) { return Math.max(MIN_COL, rd(rect(th).width)); });
+    var st = colState[key];
+    var widths = (st && st.w && st.w.length === ths.length) ? st.w.slice() : initW.slice();
+    var filled = !(st && st.f === false);
+    table.classList.add("colres");
+
+    function render() {
+      var cw = (table.parentNode ? table.parentNode.clientWidth : 0) - 2;
+      var sum = 0, i;
+      for (i = 0; i < widths.length; i++) sum += widths[i];
+      var last = widths.length - 1;
+      var eff = widths.slice();
+      if (filled && sum < cw) eff[last] = widths[last] + (cw - sum);
+      var total = 0;
+      for (i = 0; i < eff.length; i++) {
+        eff[i] = Math.max(MIN_COL, rd(eff[i]));
+        total += eff[i];
+        ths[i].style.width = eff[i] + "px";
+      }
+      table.style.width = Math.max(total, cw) + "px";
+    }
+
+    function persist() {
+      colState[key] = { w: widths.slice(), f: filled };
+      lsSet(COLS_KEY, colState);
+    }
+
+    render();
+    table.__colRender = render;
+
+    ths.forEach(function (th, i) {
+      var g = doc.createElement("span");
+      g.className = "col-grip";
+      th.appendChild(g);
+
+      g.addEventListener("pointerdown", function (e) {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        var startX = e.clientX;
+        var startW = rect(th).width;
+        var moved = false;
+        if (i === widths.length - 1) filled = false;   /* 手定最后一列后不再自动填充 */
+        th.classList.add("gripping");
+        doc.body.classList.add("resizing-x");
+        try { g.setPointerCapture(e.pointerId); } catch (_) {}
+        tipShow(e.clientX, e.clientY, rd(startW) + " px");
+
+        function move(ev) {
+          var w = rd(clamp(startW + (ev.clientX - startX), MIN_COL, MAX_COL));
+          if (w !== rd(startW)) moved = true;
+          widths[i] = w;
+          render();
+          tipShow.move(ev.clientX, ev.clientY);
+          if (tipEl) tipEl.textContent = w + " px";
+        }
+        function up() {
+          g.removeEventListener("pointermove", move);
+          g.removeEventListener("pointerup", up);
+          g.removeEventListener("pointercancel", up);
+          try { g.releasePointerCapture(e.pointerId); } catch (_) {}
+          th.classList.remove("gripping");
+          doc.body.classList.remove("resizing-x");
+          tipHide();
+          if (moved) persist();
+        }
+        g.addEventListener("pointermove", move);
+        g.addEventListener("pointerup", up);
+        g.addEventListener("pointercancel", up);
+      });
+
+      g.addEventListener("dblclick", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        widths[i] = initW[i];
+        filled = true;
+        render();
+        persist();
+        if (typeof toast === "function") toast("「" + (th.textContent || "该列").trim() + "」列宽已复位", "ok", 1400);
+      });
+    });
+  }
+
+  /* ---------------------------------------------------------- 装配 */
+  function boot2() {
+    applyLayout();
+    dragVert(doc.querySelector('[data-split="acct-model"]'), "acct-model", applyAcctModel);
+    dragVert(doc.querySelector('[data-split="model-stab"]'), "model-stab", applyModelStab);
+    TABLE_IDS.forEach(function (id) { initCols(doc.getElementById(id)); });
+    /* 日志等 pywebview 桥就绪再打，否则会被丢弃 */
+    setTimeout(function () {
+      pushLog("[layout2] 拖拽就绪 acct=" + rd(rect(panel.acct).height) +
+              " model=" + rd(rect(panel.model).height) +
+              " stab=" + rd(rect(panel.stab).height) +
+              " default=" + DEF_MODEL + "/" + DEF_STAB +
+              " splitters=" + doc.querySelectorAll(".splitter").length +
+              " grips=" + doc.querySelectorAll(".col-grip").length);
+    }, 1800);
+  }
+
+  var rt = null;
+  window.addEventListener("resize", function () {
+    if (rt) clearTimeout(rt);
+    rt = setTimeout(function () {
+      applyLayout();
+      TABLE_IDS.forEach(function (id) {
+        var t = doc.getElementById(id);
+        if (t && t.__colRender) t.__colRender();
+      });
+    }, 150);
+  });
+
+  if (doc.readyState === "loading") {
+    doc.addEventListener("DOMContentLoaded", boot2, { once: true });
+  } else {
+    boot2();
+  }
+})();

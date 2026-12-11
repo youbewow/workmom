@@ -24,6 +24,7 @@ body {
   --accent: #6455d6;
   --cyan: #0e7490;
   --line: #d0d5dd;
+  --h-model: 172px; --h-stab: 112px;
   /* 积分条主色：1:1 取 WorkDaddy inject.js 的 --wbs-primary:#22c55e */
   --credit-theme: #22c55e;
   /* 积分条空槽底色：WorkDaddy --wb-bg-tertiary #e8e8eb（70% 透明度 mix） */
@@ -96,8 +97,12 @@ body {
 .stat b.m { color: var(--muted); }
 
 /* ============================== 表格 ============================== */
-.tablewrap { flex: 1 1 auto; display: flex; min-height: 0; padding: 8px 14px 0; }
-.tablewrap.half { flex: 0 0 auto; max-height: 190px; padding-bottom: 6px; }
+.tablewrap { flex: 1 1 auto; display: flex; min-height: 132px; padding: 8px 14px 0; }
+.tablewrap.half { flex: 0 0 auto; height: var(--h-model, 172px); min-height: 92px; padding-bottom: 0; }
+/* 0.9.0：最后一个分区与状态栏之间留白（分区之间改由 .splitter 提供间距） */
+.tablewrap.last { padding-bottom: 8px; }
+/* 0.9.0：稳定性区只是健康检查，默认高度比模型表更紧凑；两者都可被拖拽覆盖 */
+.tablewrap.half.last { height: var(--h-stab, 112px); }
 .scroll {
   flex: 1 1 auto; min-height: 0;
   overflow: auto;
@@ -113,6 +118,7 @@ table.grid thead th {
   color: var(--muted);
   font-size: 12px; font-weight: 600; text-align: left;
   white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
   border-bottom: 1px solid var(--line);
 }
 table.grid tbody td {
@@ -419,3 +425,65 @@ table.grid.mini td.c-yellow { color: #b5791a; }
 /* ---- 批3：危险动作二次确认 ---- */
 .confirm-row { display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px; }
 .confirm-row .btn { min-width: 92px; }
+
+/* ==================== 0.9.0 布局可调：分区高度拖动 / 列宽拖动 ==================== */
+/* 拖动期间全窗口统一光标，避免经过表格时指针来回跳 */
+body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select: none !important; }
+body.resizing-x, body.resizing-x * { cursor: col-resize !important; user-select: none !important; }
+
+/* ---- 分区之间的水平分隔条：默认只是一条极淡的线，不打扰阅读 ---- */
+.splitter {
+  flex: 0 0 auto; height: 12px;
+  margin: 0 14px; position: relative;
+  display: flex; align-items: center; justify-content: center;
+  cursor: row-resize; touch-action: none;
+}
+.splitter::before {
+  content: ""; display: block; width: 100%; height: 1px;
+  border-radius: 1px; background: var(--line);
+  transition: background .18s ease;
+}
+/* 中央握把：hover / 拖动时才浮出，形状比整条粗线更克制 */
+.splitter::after {
+  content: ""; position: absolute; left: 50%; top: 50%;
+  width: 42px; height: 4px; margin: -2px 0 0 -21px;
+  border-radius: 2px; background: var(--accent);
+  opacity: 0; transform: scaleX(.55);
+  transition: opacity .18s ease, transform .18s ease;
+  pointer-events: none;
+}
+.splitter:hover::before, .splitter.active::before { background: var(--accent); }
+.splitter:hover::after, .splitter.active::after { opacity: .9; transform: scaleX(1); }
+/* 正被调整的分区：边框染上强调色，让"哪块在变"一眼可见 */
+.tablewrap.sizing > .scroll {
+  border-color: #b6afe8;
+  box-shadow: 0 0 0 2px rgba(100, 85, 214, .09);
+}
+
+/* ---- 拖动时跟随鼠标的数值气泡 ---- */
+.resize-tip {
+  position: fixed; z-index: 9999; pointer-events: none;
+  padding: 3px 9px; border-radius: 9px;
+  background: rgba(29, 33, 41, .88); color: #fff;
+  font-size: 11px; line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 6px 16px rgba(16, 24, 40, .18);
+  opacity: 0; transition: opacity .12s ease; white-space: nowrap;
+}
+.resize-tip.on { opacity: 1; }
+
+/* ---- 列宽：表头右边界热区 ---- */
+table.grid.colres { table-layout: fixed; }
+table.grid thead th { position: sticky; }
+table.grid thead th .col-grip {
+  position: absolute; top: 5px; bottom: 5px; right: 0; width: 7px;
+  cursor: col-resize; z-index: 6;
+}
+table.grid thead th .col-grip::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px;
+  border-radius: 1px; background: transparent;
+  transition: background .15s ease;
+}
+table.grid thead th:hover .col-grip::after,
+table.grid thead th.gripping .col-grip::after { background: var(--accent); }
+table.grid thead th.gripping { background: #dfe3ec; color: var(--fg); }

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>workmom · 账号面板</title>
-<link rel="stylesheet" href="style.css?v=0.8.31">
+<link rel="stylesheet" href="style.css?v=0.9.1">
 </head>
 <body>
 
@@ -76,7 +76,7 @@
 </section>
 
 <!-- ============================= 账号表 ============================= -->
-<section class="tablewrap">
+<section class="tablewrap" data-panel="acct">
   <div class="scroll" id="acct-scroll">
     <table class="grid" id="acct-table">
       <thead>
@@ -103,8 +103,11 @@
   </div>
 </section>
 
+<!-- 0.9.0：上下拖动调整「账号表 / 模型表」各自高度，双击恢复默认 -->
+<div class="splitter" data-split="acct-model" title="上下拖动调整高度 · 双击恢复默认"></div>
+
 <!-- ============================= 模型表 ============================= -->
-<section class="tablewrap half">
+<section class="tablewrap half" data-panel="model">
   <div class="scroll" id="model-scroll">
     <table class="grid" id="model-table">
       <thead>
@@ -122,8 +125,11 @@
   </div>
 </section>
 
+<!-- 0.9.0：上下拖动调整「模型表 / 稳定性」之间高度，双击恢复默认 -->
+<div class="splitter" data-split="model-stab" title="上下拖动调整高度 · 双击恢复默认"></div>
+
 <!-- ============================= 稳定性（0.8.29 R5/R6/R7） ============================= -->
-<section class="tablewrap half">
+<section class="tablewrap half last" data-panel="stab">
   <div class="scroll" id="stab-scroll">
     <table class="grid" id="stab-table">
       <thead>
@@ -173,6 +179,6 @@
 
 <div id="toast-wrap" class="toast-wrap"></div>
 
-<script src="app.js?v=0.8.31"></script>
+<script src="app.js?v=0.9.1"></script>
 </body>
 </html>

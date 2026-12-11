@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """workmom HTML 面板（0.8.0 批1）—— pywebview + WebView2 自渲染，不注入 WorkBuddy。
 
 设计要点
@@ -33,10 +33,11 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 # 0.8.31：面板窗口/任务栏图标（此前 winforms 后端回落到 pythonw.exe 自带的 Python 图标）
+# 0.9.0：前端布局可调——分区高度拖动 + 表头列宽拖动（纯 web 侧，状态存 localStorage）
 ICON_FILE = os.path.join(BASE, "assets", "workmom_panel.ico")
 APP_USER_MODEL_ID = "Workmom.Panel"
 
-VERSION = "0.8.31"
+VERSION = "0.9.1"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
