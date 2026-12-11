@@ -10,6 +10,43 @@ AIGC:
 ---
 
 ﻿# 更新记录
+## 0.8.30 — 2026-12-12
+
+**切号收尾修正 + 第五路「WB 内部认账」校验 + 12/10 强制登出真因复核**
+
+一、A：写回成功后立刻退役登出标记
+- 现象：登录位写对了、WB 也没报错，页面却停在旧号；只有 CDP 刷新失败才会走兜底清标记。
+- 根因：WB 的 `restore()` 是「标记优先」——`<auth>.logged-out` 存在期间一律忽略登录文件（`setSessionAndEmit(void 0,'file_auth.logout_marker')`）。0.8.29 只在刷新失败分支才 `retire_logout_marker()`，等于把最关键的收尾动作压在失败路径上。
+- 修法：`_seamless_switch_impl()` 在 `journal written` 之后立即退役标记，顺序固定「先原子写登录位 → 再清标记」，不做反向；退役失败只记日志、不阻塞切号；流水账新增 `marker_retired`。
+
+二、A：第五路校验——登录态观测账本（只读）
+- WB 在 auth 目录维护 `<auth>.info.<sha256(origin)[:16]>.observation.json`，由 `main/auth-loss-observation.js` 的 `establish()` 写入，只在 WB 主进程真正建立/换到某个会话时改写 `identity.userId` 与 `updatedAt`。
+- 前四路（登录位字节、`account.uid`、登出标记、CDP 渲染层）都停在文件与页面层，唯一看不见的是「WB 内部还挂着旧会话」。
+- 新增只读 `observation_ledger_path()` / `read_auth_observation()` / `verify_observation_ack(uid, since_ms)`：断言 `identity.userId == 目标` + `active is True` + `updatedAt/mtime >= 切号开始 - 3s`；成立记 `obs_acked`，不成立按 `stale_identity / inactive / stale_time / unknown` 记 `obs_not_acked`，返回体带 `obs_warn`，面板直接红字「切到了但 WB 内部没认账」。
+- 不写账本、不改 identity：手改 uid 会让 `sameIdentity()` 变假一致（`establish()` 提前 return 不落盘），之后真实 loss 会被错判成 `unexpected`。
+- 等待策略：回落检测已等过一轮时只补 2 秒，回落检测被关掉才用 `switch_ack_wait_secs`（默认 6 秒），不额外拖长切号。
+
+三、B：12/10 强制登出真因（读 WB 5.12.3 `app.asar` 代码取证，不是猜）
+- `config.json` 里 `auth_write_disabled` 的旧注释「WB 检测到认证存储被外部改写就强制登出」**方向是错的**。
+- `FileAuthenticationStorage` 实际行为：目录有 watcher，外部改动走 `handleWatcherEvent()` → `reconcileExternalState()` / `handleExternalChange()` → `restore()` → 成功打 `External change applied to session`。**外部改写是被正常接受的**；`store()` 自己写时 `retireLogoutMarker()` + `ensureSerializedSession()` 只校验「这一次自己写的」内容。
+- `authentication.storage_changed` 不是「检测到外部改写」，而是 `storeSessionSubject` 从「有 accessToken」变成「没有 accessToken」时的通知渠道标签（`common2.js`：`e?.auth?.accessToken` 为假 → `loggedOut=true` → `notifySessionObserver(void 0,'authentication.storage_changed')`）。
+- 会把人真踢出去的链路是：restore/refresh 之后拿不到可用 accessToken（上游 refresh 被拒、或存储里读不到 token）→ renderer 报 `auth_expired` → `beginLogout()` 落 `<auth>.logged-out` + `logout-origin.json`（历史记录正是 `reason=session_expired`、`trigger=renderer.auth_expired`）→ 此后 `restore()` 一律按未登录处理，表现为「强制登出，怎么切都不回来」。
+- 结论：硬闸挡的应该是「写回一个已经失效的 token」，不是「写回这个动作本身」。写回前确认快照 token 活着（`probe_backup_token()`）这一步是正解，永久封死写回不是。
+
+四、验证（跑出来的数）
+- `py_compile`：`workmom_core.py` / `panel_html.py` 通过。
+- 第五路实测（只读，未动账本）：账本 `uid=36c70d2d…`、`active=true`、`updatedAt=1796934401416`、`sessionId=mxi0chvs…`；`verify_observation_ack(当前uid)` → `acked=True`；喂错 uid → `stale_identity`，理由「账本里还是 36c70d2d，WB 没认到新登录位」。
+- `pytest -q`：**23 passed, 1 deselected**
+- `verify_r1_r4_r8_stability.py`：**PASS 41 / FAIL 0**；`verify_r2_r3_stability.py`、`verify_r5_r9_stability.py`：全部通过。
+
+五、真机切号后的修正（02:11 实切 36c70d2d → 669399fb）
+- 结果：`seamless_switch()` 10.9s 完成，写回校验「写回后活跃登录位指纹一致（12068:6564ec11ddee4840）」；`wb_profile()` 的 renderer uid 已是 `669399fb`（178****8717）；relay `POST /v1/chat/completions` 正常返回「收到」，`/health` 的 `uid` 同步为 `669399fb`，链路真实可用。
+- 但当时第五路报 `stale_identity`：账本 `updatedAt=1796934401416` 一点没动。**原断言过严**——账本是 loss 归因账本，只在 `establish()` / 判定丢登录时才落盘，正常切号后即使 WB 认了新号也不会刷新它，把「账本没跟上」当失败会误报。
+- 修正：账本未 ack 时用 `wb_profile()` 的 renderer uid 交叉判定——renderer 已是目标号则记 `obs_lag`（账本滞后，属正常）并判定切号成立；只有 renderer 也不是目标号才记 `obs_not_acked` 并给 `obs_warn`。`done` 的 `ack` 字段改为 `obs_acked or acked_renderer`。
+- `rollback_auth()` 新增 uid / uid 前缀匹配：以前只认完整快照 id，传 uid 会直接返回「找不到可用快照 X」，让人误以为没有快照可回（实际 `list_snapshots()` 里那份 `usable=true` 就在）。
+- `pythonw.txt` 写入 Python311 绝对路径：`run_panel_html.vbs` 的 `ResolvePy()` 会优先取 `%PATH%` 里的 `pythonw.exe`，本机 PATH 指向 Marvis 运行时（没装 pywebview），导致面板一启动就 `ModuleNotFoundError: No module named 'webview'`；写死解释器后启动稳定。
+- 复验：`py_compile` 通过；`pytest -q` **23 passed, 1 deselected**；三个稳定性脚本全通过；relay `/health` `status=ok cdp=ok`。
+
 ## 0.8.29 — 2026-12-11
 
 **更稳九项落地 + 无感登录「点了没反应」修复**

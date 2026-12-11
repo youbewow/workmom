@@ -33,7 +33,7 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
-VERSION = "0.8.29"
+VERSION = "0.8.30"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -945,6 +945,12 @@ class Api(object):
                             kind="ok" if ok2 else "warn")
             msg = "✔ 切好了：现在用 %s（%s）。模型仍是 %s，没被换掉。" % (
                 name, (info.get("secs") or 0), (WM.active_model() or ""))
+            if isinstance(info, dict) and info.get("obs_warn"):
+                msg = "△ 切到 %s 了，但 WB 内部没认账：%s" % (
+                    name, str(info.get("obs_warn"))[:150])
+                log("[switch] " + msg)
+                self._set_state(busy=False, msg=msg, kind="err", need_reload=True)
+                return
             log("[switch] " + msg)
             self._set_state(busy=False, msg=msg, kind="ok", need_reload=True)
         except Exception as e:

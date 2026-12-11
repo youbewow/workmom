@@ -255,13 +255,20 @@ def cfg():
 
 
 def auth_write_disabled():
-    """应急硬闸（2026-12-10 事故）：config.json 里 auth_write_disabled=true 时，
+    """应急硬闸：config.json 里 auth_write_disabled=true 时，
     禁止任何写回官方登录位的动作，并让自动保活空转。
 
-    事故链路：WorkBuddy 5.12.3 会校验认证存储，检测到被外部改写即
-    detection_source=authentication.storage_changed 强制登出
-    （logout-origin: reason=session_expired / trigger=renderer.auth_expired）。
-    切号写回是唯一的外部改写源，出问题时用这个开关一键封死，不动其它语义。
+    2026-12-10 事故的真实链路（0.8.30 读 WB 5.12.3 asar 代码修正，旧注释方向是错的）：
+    - 外部改写**不是**触发源。`FileAuthenticationStorage` 的目录 watcher 会走
+      handleWatcherEvent → reconcileExternalState / handleExternalChange → restore()，
+      成功还会打 `External change applied to session`；`authentication.storage_changed`
+      只是「拿不到 accessToken」时的通知渠道标签，不是防篡改告警。
+    - 真正踹人的是：restore/refresh 之后拿不到可用 accessToken → renderer 报
+      `auth_expired` → `beginLogout()` 落 `<auth>.logged-out` + `logout-origin.json`
+      （reason=session_expired / trigger=renderer.auth_expired）→ 此后 restore() 一律
+      按未登录处理，表现为「强制登出，怎么切都不回来」。
+    - 所以硬闸该挡的是「写回一枚已失效的 token」，不是「写回这个动作」。日常防线是
+      写回前 probe_backup_token() 体检（默认开启），硬闸只作事故时的总闸用。
     """
     try:
         return bool(cfg().get("auth_write_disabled"))
@@ -476,6 +483,129 @@ def retire_logout_marker(authfile="", side_files=False):
                 ok1, why1 = _retire_one(os.path.join(d, n), ".retired")
                 detail.append("%s=%s" % (n, "已清" if ok1 else why1))
     return done, "；".join(detail)
+
+
+# ---------------------------------------------------------- 第五路：登录态账本（只读）
+# WorkBuddy 5.12.3 的 auth 目录里除了登录位，还有一份登录态观测账本：
+#   <auth>.info.<sha256(origin)[:16]>.observation.json
+# 由 main/auth-loss-observation.js 的 establish() 维护，只在 WB 主进程真正
+# 「建立/换到某个会话」时改写 identity.userId 与 updatedAt，含义就是
+# 「WB 内部认了这个登录位」。
+# 前四路（登录位字节、account.uid、登出标记、CDP 渲染层）都停在文件与页面层，
+# 唯一看不见的就是这一层：文件写对了、WB 也没登出，但它内部还挂着旧会话。
+# 这里只做只读校验：不写账本、不改 identity（改 uid 会让 sameIdentity 变假一致，
+# 之后真正的 loss 反而被错判成 unexpected）。
+OBSERVATION_SUFFIX = ".observation.json"
+
+
+def observation_ledger_path(authfile=""):
+    """定位 WB 登录态账本；找不到返回空串（老版本 WB 没有这份文件）。"""
+    f = authfile or auth_file()
+    d = os.path.dirname(f or "")
+    if not d or not os.path.isdir(d):
+        return ""
+    try:
+        names = os.listdir(d)
+    except Exception:
+        return ""
+    cands = [n for n in names
+             if n.endswith(OBSERVATION_SUFFIX) and ".retired" not in n]
+    if not cands:
+        return ""
+    base = os.path.basename(f or "")
+    same = [n for n in cands if base and n.startswith(base + ".")]
+    return os.path.join(d, sorted(same or cands)[0])
+
+
+def read_auth_observation(authfile=""):
+    """读登录态账本，返回结构化快照。只读，任何异常都退化成 found=False。"""
+    p = observation_ledger_path(authfile)
+    out = {"path": p, "found": False}
+    if not p:
+        return out
+    try:
+        with open(p, "rb") as f:
+            raw = f.read()
+        mt = int(os.path.getmtime(p) * 1000)
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("账本不是 JSON 对象")
+    except Exception as e:
+        out["error"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+        return out
+    ident = obj.get("identity") or {}
+    if not isinstance(ident, dict):
+        ident = {}
+    out.update({
+        "found": True,
+        "size": len(raw),
+        "mtime": mt,
+        "version": obj.get("version"),
+        "uid": str(ident.get("userId") or ""),
+        "enterprise_id": str(ident.get("enterpriseId") or ""),
+        "account_type": str(ident.get("accountType") or ""),
+        "session_id": str(obj.get("sessionId") or ""),
+        "active": obj.get("active"),
+        "updated_at": int(obj.get("updatedAt") or 0),
+        "facts": obj.get("facts") if isinstance(obj.get("facts"), list) else [],
+    })
+    return out
+
+
+def verify_observation_ack(uid, since_ms=0, wait_s=None, interval=0.4):
+    """第五路校验：等 WB 主进程把账本改写成目标账号。
+
+    三条同时成立才算「WB 内部真认账」：
+      1) identity.userId == 目标 uid
+      2) active 为 True
+      3) updatedAt（或文件 mtime）>= 切号开始时刻 - 容差
+    任一条不成立就是「文件层切了、WB 内部没跟上」，可以回滚止损。
+    wait_s<=0 时只做一次即时读，不等待。
+    """
+    uid = str(uid or "").strip()
+    if wait_s is None:
+        try:
+            wait_s = float(cfg().get("switch_ack_wait_secs", 6.0))
+        except Exception:
+            wait_s = 6.0
+    slack = 3000  # 账本时刻由 WB 自己取，容忍 3s 时钟/落盘抖动
+    floor = int(since_ms or 0) - slack
+    t_start = time.time()
+    deadline = t_start + max(0.0, float(wait_s))
+    last = {}
+    while True:
+        last = read_auth_observation()
+        if last.get("found"):
+            fresh = max(int(last.get("updated_at") or 0), int(last.get("mtime") or 0))
+            if (last.get("uid") == uid and last.get("active") is True
+                    and fresh >= floor):
+                return {"acked": True, "waited": round(time.time() - t_start, 1),
+                        "uid": last.get("uid"), "active": last.get("active"),
+                        "updated_at": last.get("updated_at"),
+                        "session_id": (last.get("session_id") or "")[:8],
+                        "path": last.get("path")}
+        now = time.time()
+        if now >= deadline:
+            break
+        time.sleep(min(interval, max(0.05, deadline - now)))
+    # 没认账就把原因说清楚，别只丢一个 False
+    if not last.get("found"):
+        why = "没找到登录态账本（%s）" % (last.get("error") or "文件不存在")
+        verdict = "unknown"
+    elif last.get("uid") != uid:
+        why = "账本里还是 %s，WB 没认到新登录位" % (str(last.get("uid") or "-")[:8])
+        verdict = "stale_identity"
+    elif last.get("active") is not True:
+        why = "账本 active=%s，WB 把它当成未登录" % last.get("active")
+        verdict = "inactive"
+    else:
+        why = ("账本 updatedAt=%s 没前进到本次切号之后（WB 在复用旧会话）"
+               % last.get("updated_at"))
+        verdict = "stale_time"
+    return {"acked": False, "verdict": verdict, "why": why,
+            "waited": round(time.time() - t_start, 1),
+            "uid": last.get("uid"), "active": last.get("active"),
+            "updated_at": last.get("updated_at"), "path": last.get("path")}
 
 
 def logout_marker_state():
@@ -2023,12 +2153,21 @@ def rollback_auth(snap_id="", verify=True):
             return {"ok": False, "msg": "没有任何可用快照（先切一次号，或手动做一份快照）"}
         pick = None
         if snap_id:
+            sid = str(snap_id).strip()
             for s in snaps:
-                if s["id"] == snap_id:
+                if s["id"] == sid:
                     pick = s
                     break
             if pick is None:
-                return {"ok": False, "msg": "找不到可用快照 %s" % snap_id}
+                # 0.8.30：允许按 uid / uid 前缀回滚。"切回原来那个号"是最常见的补救动作，
+                # 以前只认完整快照 id，导致传 uid 时直接报"找不到可用快照"，误以为没快照可回。
+                cands = [s for s in snaps
+                         if len(sid) >= 8 and (s.get("uid") or "").startswith(sid)]
+                if cands:
+                    pick = cands[0]  # list_snapshots 已按时间倒序，取最新一份
+            if pick is None:
+                return {"ok": False,
+                        "msg": "找不到可用快照 %s（按快照 id 与 uid 前缀都没匹配上）" % sid}
         else:
             pick = snaps[0]
         src = os.path.join(SNAPSHOT_DIR, pick["id"], "auth.info")
@@ -2687,6 +2826,16 @@ def _seamless_switch_impl(uid, reload=True, allow_restart=False, force=False):
         except Exception:
             pass
         journal_append("written", uid, fp_after=fp_written)
+        # A5（0.8.30）：写回成功立刻退役登出标记，顺序不能反。
+        # WB 的 restore() 是「标记优先」：只要 marker 还在，登录文件写得再对也按未登录处理。
+        # 之前只在刷新失败分支才清，等于把整套无感切号最关键的收尾动作压在失败路径上。
+        try:
+            retired, rwhy = retire_logout_marker()
+            if retired:
+                log("写回后已退役登出标记（%s）" % rwhy)
+                journal_append("marker_retired", uid, why=str(rwhy)[:120])
+        except Exception as e:
+            log("退役登出标记失败（不阻塞切号）：%s: %s" % (type(e).__name__, str(e)[:100]))
     except SnapshotStaleError as e:
         journal_append("abort", uid, stage="snapshot", error=str(e)[:200])
         log("拒绝切号 %s：%s" % (uid[:8], e))
@@ -2726,13 +2875,51 @@ def _seamless_switch_impl(uid, reload=True, allow_restart=False, force=False):
         log("无感切号完成 → %s (%s) 用时 %.1fs" % (info.get("nickname"), uid[:8], time.time() - t0))
         update_meta(uid, nickname=info.get("nickname"))
         pv = post_switch_verify(uid, fp_before)
+        # A6（0.8.30）：第五路——WB 内部认账校验。回落检测刚等过一轮，
+        # 账本通常在这段时间里被 WB 改写，所以这里只补等 2s；回落检测没跑时才用默认等待。
+        ack = verify_observation_ack(uid, since_ms=int(t0 * 1000),
+                                     wait_s=2.0 if pv.get("probed") else None)
+        if ack.get("acked"):
+            journal_append("obs_acked", uid, updated_at=ack.get("updated_at"),
+                           waited=ack.get("waited"))
+            log("第五路校验通过：WB 账本已认 %s（updatedAt=%s，等 %ss）"
+                % (uid[:8], ack.get("updated_at"), ack.get("waited")))
+        else:
+            # 0.8.30 实测修正：账本是 loss 归因账本，只在 establish()/判定丢登录时才落盘，
+            # 正常切号后即使 WB 认了新号也不会刷新它。账本没跟上 != 切号失败，
+            # 必须用 renderer 实际登录账号（wb_profile）交叉判定，否则会把成功误报成失败。
+            live_uid = ""
+            try:
+                live_uid = str(wb_profile().get("uid") or "")
+            except Exception:
+                live_uid = ""
+            ack["renderer_uid"] = live_uid
+            if live_uid == uid:
+                ack["acked_renderer"] = True
+                journal_append("obs_lag", uid, verdict=ack.get("verdict"),
+                               renderer_uid=live_uid,
+                               why="账本未刷新但 renderer 已认新号")
+                log("第五路：账本仍停在 %s（滞后属正常），但 renderer 已是 %s，判定切号成立"
+                    % (str(ack.get("uid") or "")[:8] or "旧号", uid[:8]))
+            else:
+                journal_append("obs_not_acked", uid, verdict=ack.get("verdict"),
+                               renderer_uid=live_uid, why=str(ack.get("why"))[:160])
+                log("! 第五路校验未通过（%s）：%s；renderer 当前 %s"
+                    % (ack.get("verdict"), ack.get("why"), live_uid[:8] or "未知"))
         journal_append("done", uid, fallback="self", rollback=bool(pv.get("rollback")),
+                       ack=bool(ack.get("acked") or ack.get("acked_renderer")),
                        secs=round(time.time() - t0, 1))
-        out = dict(info, reloaded=True, secs=round(time.time() - t0, 1), post_verify=pv)
+        out = dict(info, reloaded=True, secs=round(time.time() - t0, 1),
+                   post_verify=pv, obs_ack=ack)
         if pv.get("rollback"):
             out["rollback"] = True
             out["warn"] = ("切过去了但几秒后又被改回 %s，多半 WB 自己把登录位覆盖了，"
                            "建议重登该号后再切" % str(pv.get("uid") or "")[:8])
+        elif not (ack.get("acked") or ack.get("acked_renderer")) and ack.get("verdict") != "unknown":
+            out["obs_warn"] = ("文件层已经是 %s，但 WB 内部没认账（renderer 还停在 %s，%s）；"
+                               "先别拿这个号干活，重登该号或重启 WB 再看"
+                               % (uid[:8], str(ack.get("renderer_uid") or "")[:8] or "未知",
+                                  ack.get("why")))
         return True, out
     log("自研 CDP 刷新未成（%s），试 WorkDaddy daemon 退路" % str(info.get("error"))[:120])
     journal_append("reload_failed", uid, error=str(info.get("error"))[:200])
