@@ -776,6 +776,37 @@ def switch_next(cfg, st, reason="6004", dry=False):
     return False
 
 
+def _active_sessions_block_switch(cfg):
+    """R5：有活跃会话正钉在「当前登录号」上时，额度预警阶段别硬切。
+
+    为什么要这条：反代侧同一对话已经被绑定在某个账号上，切号那一刻正在跑的请求会被踢成 401/429，
+    用户体感就是「聊到一半突然报错」。额度只是预警（没到 100%）时，让粘性优先，等这轮对话落地再说。
+    100% 硬满不走这条路 —— 号都空了，留着也打不出东西。
+
+    返回 True 表示「有活跃会话，暂缓切号」。读的是本地 sessions.json，零上游成本。
+    """
+    try:
+        if not bool(cfg.get("switch_respect_sessions", True)):
+            return False
+        uid = ""
+        try:
+            uid = WM.current_uid() or ""
+        except Exception:
+            uid = ""
+        if not uid:
+            return False
+        holders = WM.session_holders(uid) or {}
+        n = int(holders.get("count") or 0)
+        if n <= 0:
+            return False
+        log("额度预警，但当前号 %s 上还有 %d 条活跃会话钉着（%s），本轮不切，避免打断对话"
+            % (uid[:8], n, ", ".join(holders.get("sids") or [])[:60] or "-"))
+        return True
+    except Exception as e:
+        log("会话粘性检查失败，按原逻辑继续：%s" % str(e)[:120])
+        return False
+
+
 def current_quota(cfg, rs, stale_since=0):
     """从 /relay_state 的 quotas 里取「当前账号 + 当前模型」的额度百分比。
 
@@ -1713,6 +1744,8 @@ def main():
                     elif not backoff_ok:
                         left = int((st.get("backoff_until") or 0) - time.time())
                         log("额度 %.1f%% 超阈值，但整队在退避期（剩 %ds），暂不动" % (pct, left))
+                    elif (not hard_full) and _active_sessions_block_switch(cfg):
+                        pass
                     elif (not hard_full) and _all_quota_low(cfg, rs, th, st):
                         log("额度 %.1f%% 超阈值，但队列里没有更干净的号，保守不动（等 6004 兜底）" % pct)
                     else:

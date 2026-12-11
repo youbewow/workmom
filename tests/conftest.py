@@ -49,6 +49,51 @@ def _fingerprint_accounts() -> dict[str, str]:
     return out
 
 
+def pytest_sessionstart(session):
+    """basetemp 自愈：清掉上一次跑崩留下的 basetemp 残留。
+
+    背景（0.8.29 实测）：pytest 为了给 tmp_path 做 numbered 目录，会在 basetemp
+    里建 `xxx_current` 目录符号链接；Windows 上这种链接时常删不掉（WinError 5），
+    于是下一次 session 开头 pytest 自己 `rmtree` 旧 basetemp 时直接报
+    「ERROR at setup」，用例一条都没跑就 2 errors —— 会让人误判成代码坏了。
+
+    这里抢在 pytest 清理之前先处理：能删就删；删不动（符号链接被拒）就把本次
+    basetemp 换成带时间戳的新目录，保证测试照样能跑起来。
+    """
+    import shutil
+    import time
+
+    try:
+        opt = getattr(session.config, "option", None)
+        raw = getattr(opt, "basetemp", None) if opt is not None else None
+        if not raw:
+            return
+        base = Path(str(raw))
+        if not base.is_absolute():
+            base = REPO_ROOT / base
+        if not base.exists():
+            return
+        shutil.rmtree(str(base), ignore_errors=True)
+        if base.exists():
+            # 残留多半是目录符号链接：先删链接本体，别顺着链接删到目标
+            for p in sorted(base.iterdir()):
+                try:
+                    if p.is_symlink():
+                        os.unlink(str(p))
+                    elif p.is_dir():
+                        os.rmdir(str(p))
+                    else:
+                        os.unlink(str(p))
+                except OSError:
+                    pass
+        if base.exists():
+            alt = base.with_name(base.name + "-" + time.strftime("%H%M%S"))
+            opt.basetemp = str(alt)
+    except Exception:
+        # 自愈失败也不能影响测试收集与执行
+        pass
+
+
 @pytest.fixture(scope="session")
 def repo_root() -> Path:
     return REPO_ROOT

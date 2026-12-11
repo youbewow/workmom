@@ -1,10 +1,10 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>workmom · 账号面板</title>
-<link rel="stylesheet" href="style.css?v=0.8.27">
+<link rel="stylesheet" href="style.css?v=0.8.29">
 </head>
 <body>
 
@@ -47,6 +47,8 @@
         <button class="mi" data-act="restart_wb">重启 WorkBuddy</button>
         <button class="mi" data-act="clear_logout_marker">清 WorkBuddy 登出标记</button>
         <button class="mi" data-act="oauth">无感登录新号</button>
+        <button class="mi" data-act="snapshots">登录位快照（可回滚点）</button>
+        <button class="mi" data-act="rollback">回到上一个可用登录位</button>
         <button class="mi" data-act="settings">省钱与自动设置…</button>
         <button class="mi" data-act="log">面板日志</button>
       </div>
@@ -120,6 +122,23 @@
   </div>
 </section>
 
+<!-- ============================= 稳定性（0.8.29 R5/R6/R7） ============================= -->
+<section class="tablewrap half">
+  <div class="scroll" id="stab-scroll">
+    <table class="grid" id="stab-table">
+      <thead>
+        <tr>
+          <th style="width:150px">稳定性</th>
+          <th>现状</th>
+        </tr>
+      </thead>
+      <tbody id="stab-body">
+        <tr><td class="c-muted">会话粘性</td><td class="c-muted">正在加载…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
 <!-- ============================= 状态栏 ============================= -->
 <footer class="foot">
   <span id="status-main" class="status">就绪</span>
@@ -154,6 +173,6 @@
 
 <div id="toast-wrap" class="toast-wrap"></div>
 
-<script src="app.js?v=0.8.27"></script>
+<script src="app.js?v=0.8.29"></script>
 </body>
 </html>

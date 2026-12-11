@@ -1,4 +1,4 @@
-# ---- 运行时状态 / 含隐私，一律不入库 ----
+﻿# ---- 运行时状态 / 含隐私，一律不入库 ----
 config.json
 pythonw.txt
 guard_state.json
@@ -20,6 +20,9 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.pytest_cache/
+.pytest_tmp/
+.pytest_tmp-*/
 
 # ---- 系统 / 编辑器 ----
 Thumbs.db

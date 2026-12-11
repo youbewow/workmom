@@ -1304,6 +1304,93 @@ def _atomic_write(path, data):
             pass
 
 
+# 0.8.29 R1：进程被强杀时 finally 跑不到，.tmp-<pid>-<tid> 会残留一堆垃圾；
+# 更要防的是残留 tmp 被误当成「写到一半的半截登录位」。这里只做两件事：
+# 1) 清掉陈旧残留（超过 10 分钟且进程已不在）；2) 保证登录位本体永远是完整字节。
+_STALE_TMP_MIN_AGE = 600
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, 0, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            return code.value == 259                               # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def sweep_stale_tmp(dirs=None, now=None):
+    """清理 _atomic_write 留下的陈旧 tmp。返回 {"removed":n, "kept":n, "files":[...]}。
+
+    判据（缺一不可，宁留不误删）：名字带 .tmp-<pid>- 前缀、mtime 超过 10 分钟、pid 已不在。
+    明确只碰自己命名的 tmp，任何 .info/.json 本体一律不碰。
+    """
+    now = time.time() if now is None else now
+    out = {"removed": 0, "kept": 0, "files": []}
+    cands = list(dirs or [])
+    base = os.path.dirname(os.path.abspath(__file__))
+    cands.append(os.path.join(base, "data"))
+    try:
+        cands.append(os.path.dirname(auth_file()))
+    except Exception:
+        pass
+    seen = set()
+    for d in cands:
+        try:
+            if not d or not os.path.isdir(d):
+                continue
+            if os.path.abspath(d) in seen:
+                continue
+            seen.add(os.path.abspath(d))
+            # 递归扫：data/accounts、data/snapshots 都是子目录，只扫一层会漏
+            walk = []
+            for root, subdirs, files in os.walk(d):
+                # 不跟软链、不进 .git / 虚拟环境，避免跑偏
+                subdirs[:] = [x for x in subdirs
+                              if x not in (".git", ".venv", "venv", "__pycache__", "node_modules")
+                              and not os.path.islink(os.path.join(root, x))]
+                for name in files:
+                    if ".tmp-" in name:
+                        walk.append((root, name))
+            for root, name in walk:
+                p = os.path.join(root, name)
+                try:
+                    if not os.path.isfile(p):
+                        continue
+                    age = now - os.path.getmtime(p)
+                    pid = name.split(".tmp-")[1].split("-")[0]
+                    if age > _STALE_TMP_MIN_AGE and not _pid_alive(pid):
+                        os.remove(p)
+                        out["removed"] += 1
+                        out["files"].append(os.path.relpath(p, d).replace("\\", "/"))
+                    else:
+                        out["kept"] += 1
+                except Exception:
+                    out["kept"] += 1
+        except Exception:
+            continue
+    if out["removed"]:
+        log("清理陈旧临时文件 %d 个（强杀留下的 .tmp，非正文，登录位本体未动）：%s"
+            % (out["removed"], ", ".join(out["files"][:6])))
+    return out
+
+
 def current_uid():
     """当前登录账号 uid（account.uid 是明文字段，不需要解密）。"""
     try:
@@ -1775,6 +1862,207 @@ def probe_backup_token(uid, timeout=None, use_network=None):
     return _done(None, "HTTP %s 非鉴权类错误（不算证据，放行）" % code, "http", code)
 
 
+# ---------------------------------------------------------------- 登录位快照与回滚（0.8.29 R2）
+# 为什么要有快照：切号是「把另一份凭证原字节盖到活跃登录位上」的单点动作。写歪一次，
+# 用户就是掉线 + 要重新扫码。指纹核对只能告诉你「写错了」，没法告诉你「原来长什么样」。
+# 这里在每次真实写回前把当前登录位存一份带时间戳的快照，出问题一键写回去。
+SNAPSHOT_DIR = os.path.join(DATA, "snapshots")
+SNAPSHOT_KEEP_TOTAL = 20
+SNAPSHOT_KEEP_PER_UID = 5
+SNAPSHOT_MIN_BYTES = 256
+
+
+def _snap_uid_of(raw):
+    """从原始字节里读出 uid；读不出返回空串。"""
+    try:
+        o = json.loads(raw.decode("utf-8"))
+        return str(((o or {}).get("account") or {}).get("uid") or "")
+    except Exception:
+        return ""
+
+
+def _snap_usable(raw):
+    """一段字节是不是一个「能用来回滚」的登录位内容。
+
+    判据不是「看起来像 JSON」，而是「有 account.uid 且长度够」。半截文件长度对但 JSON
+    解析一定失败，所以这两条能挡住强杀/掉电留下的残缺物。
+    """
+    return bool(raw) and len(raw) >= SNAPSHOT_MIN_BYTES and bool(_snap_uid_of(raw))
+
+
+def _snap_meta_path(sid):
+    return os.path.join(SNAPSHOT_DIR, sid, "meta.json")
+
+
+def _snap_read_meta(sid):
+    try:
+        with open(_snap_meta_path(sid), encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _snap_write_meta(sid, meta):
+    try:
+        _atomic_write(_snap_meta_path(sid), json.dumps(meta, ensure_ascii=False, indent=2))
+        return True
+    except Exception:
+        return False
+
+
+def snapshot_auth(uid="", tag="auto", why="", raw=None, path=None, prune=True):
+    """把登录位内容存一份带时间戳的快照，返回快照 id（失败返回空串）。
+
+    设计取舍：
+      - 只存原字节：不解密、不改写，回滚时原样写回，绕开所有加解密分支；
+      - 不可用内容不存：宁可没有可回滚点，也不要给用户一个写着「恢复成功」的垃圾；
+      - 超量不删：只打 archived 标记（一份几 KB，留着比删掉安全，用户想清可手动清）。
+    """
+    try:
+        data = raw
+        if data is None:
+            src = path or auth_file()
+            if not src or not os.path.exists(src):
+                return ""
+            with open(src, "rb") as f:
+                data = f.read()
+        if not _snap_usable(data):
+            return ""
+        u = uid or _snap_uid_of(data)
+        now = time.time()
+        sid = "%s_%s%s" % (time.strftime("%Y%m%d-%H%M%S", time.localtime(now)),
+                           (u or "unknown")[:8], "-%d" % int(now * 1000 % 1000))
+        d = os.path.join(SNAPSHOT_DIR, sid)
+        os.makedirs(d, exist_ok=True)
+        _atomic_write(os.path.join(d, "auth.info"), data)
+        _snap_write_meta(sid, {
+            "id": sid, "uid": u, "at": now,
+            "at_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+            "tag": str(tag or "auto"), "why": str(why or "")[:200],
+            "size": len(data), "sha1": hashlib.sha1(data).hexdigest(),
+            "from": os.path.basename(path or auth_file() or ""),
+            "archived": False,
+        })
+        if prune:
+            try:
+                snapshot_prune()
+            except Exception:
+                pass
+        return sid
+    except Exception as e:
+        try:
+            log("登录位快照失败（忽略，继续切号）：%s: %s" % (type(e).__name__, str(e)[:120]))
+        except Exception:
+            pass
+        return ""
+
+
+def list_snapshots(limit=20, include_archived=False):
+    """列出快照，新的在前。每项含 id/uid/at/tag/size/usable/archived。"""
+    out = []
+    try:
+        if not os.path.isdir(SNAPSHOT_DIR):
+            return out
+        for name in os.listdir(SNAPSHOT_DIR):
+            d = os.path.join(SNAPSHOT_DIR, name)
+            if not os.path.isdir(d):
+                continue
+            meta = _snap_read_meta(name) or {"id": name}
+            if meta.get("archived") and not include_archived:
+                continue
+            fp = os.path.join(d, "auth.info")
+            size = os.path.getsize(fp) if os.path.exists(fp) else 0
+            out.append({"id": meta.get("id") or name,
+                        "uid": meta.get("uid") or "",
+                        "at": float(meta.get("at") or 0),
+                        "at_text": meta.get("at_text") or "",
+                        "tag": meta.get("tag") or "auto",
+                        "why": meta.get("why") or "",
+                        "size": size,
+                        "archived": bool(meta.get("archived")),
+                        "usable": size >= SNAPSHOT_MIN_BYTES})
+        out.sort(key=lambda x: (x.get("at") or 0, x.get("id") or ""), reverse=True)
+        return out[:max(1, int(limit))]
+    except Exception:
+        return out
+
+
+def snapshot_prune(keep_total=SNAPSHOT_KEEP_TOTAL, keep_per_uid=SNAPSHOT_KEEP_PER_UID):
+    """给超量快照打 archived 标记（不动文件）：全局留最近 keep_total 份，
+    每个账号另保最近 keep_per_uid 份。标记过的默认不出现在列表里，也不会被自动挑来回滚。"""
+    snaps = list_snapshots(limit=10000)
+    keep = set(s["id"] for s in snaps[:keep_total])
+    seen = {}
+    for s in snaps:
+        u = s.get("uid") or "unknown"
+        seen[u] = seen.get(u, 0) + 1
+        if seen[u] <= keep_per_uid:
+            keep.add(s["id"])
+    marked = []
+    for s in snaps:
+        if s["id"] in keep or s.get("archived"):
+            continue
+        meta = _snap_read_meta(s["id"])
+        if not meta:
+            continue
+        meta["archived"] = True
+        if _snap_write_meta(s["id"], meta):
+            marked.append(s["id"])
+    return marked
+
+
+def rollback_auth(snap_id="", verify=True):
+    """把某个快照原样写回活跃登录位；不给 id 就挑最近一份能用的。
+
+    返回 {ok, msg, snap, uid, bytes, fp}，不抛异常 —— 回滚是救火动作，调用方要能拿到
+    确定的失败原因，而不是一个 traceback。
+    """
+    try:
+        snaps = [s for s in list_snapshots(limit=200) if s.get("usable")]
+        if not snaps:
+            return {"ok": False, "msg": "没有任何可用快照（先切一次号，或手动做一份快照）"}
+        pick = None
+        if snap_id:
+            for s in snaps:
+                if s["id"] == snap_id:
+                    pick = s
+                    break
+            if pick is None:
+                return {"ok": False, "msg": "找不到可用快照 %s" % snap_id}
+        else:
+            pick = snaps[0]
+        src = os.path.join(SNAPSHOT_DIR, pick["id"], "auth.info")
+        with open(src, "rb") as f:
+            raw = f.read()
+        if not _snap_usable(raw):
+            return {"ok": False, "msg": "快照 %s 内容不可用（长度 %d）" % (pick["id"], len(raw))}
+        target = auth_file()
+        if not target:
+            return {"ok": False, "msg": "解析不到活跃登录位，回滚中止（不猜路径）"}
+        # 覆盖前先把「现在这份」也存一份，否则回滚错了就彻底没退路
+        snapshot_auth(tag="before_rollback", why="回滚 %s 之前" % pick["id"])
+        _atomic_write(target, raw)
+        got_fp = _file_fingerprint(target) if verify else ""
+        want_fp = "%d:%s" % (len(raw), hashlib.sha1(raw).hexdigest()[:16])
+        ok_fp = (not verify) or (got_fp == want_fp)
+        try:
+            journal_append("auth_rollback", pick.get("uid") or "",
+                           snap=pick["id"], file=os.path.basename(target),
+                           want=want_fp, got=got_fp, ok=bool(ok_fp))
+        except Exception:
+            pass
+        log("登录位回滚 → %s（快照 %s，%d 字节，指纹%s）"
+            % (os.path.basename(target), pick["id"], len(raw),
+               "一致" if ok_fp else "不一致：want=%s got=%s" % (want_fp, got_fp)))
+        return {"ok": bool(ok_fp), "snap": pick["id"], "uid": pick.get("uid") or "",
+                "bytes": len(raw), "fp": got_fp,
+                "msg": ("已回滚到 %s（%s，%d 字节）" % (pick["at_text"] or pick["id"],
+                                                      (pick.get("uid") or "")[:8], len(raw))
+                        if ok_fp else "已写入但指纹不符（want=%s got=%s），建议再刷一次" % (want_fp, got_fp))}
+    except Exception as e:
+        return {"ok": False, "msg": "回滚异常：%s: %s" % (type(e).__name__, str(e)[:160])}
+
+
 def write_login_from_backup(uid, force=False, probe=None):
     """把备份文件原字节写回登录文件（真正的换号动作）。
 
@@ -1866,6 +2154,21 @@ def write_login_from_backup(uid, force=False, probe=None):
     log("写回目标登录位 → %s（依据：%s）" % (os.path.basename(target), target_why))
 
     cur = target
+    # 0.8.29 R2：真写之前先留快照。覆盖不可逆，而 .prev 只有一份，多切两次就被顶掉了；
+    # 带时间戳 + 账号的快照才是「回到上一个可用登录位」的唯一依据。
+    try:
+        old_raw = None
+        if os.path.exists(cur):
+            with open(cur, "rb") as f:
+                old_raw = f.read()
+        _snap = snapshot_auth(uid=_snap_uid_of(old_raw or b""), tag="before_switch",
+                              why="切到 %s 之前（当前登录位 %s）"
+                                  % ((uid or "")[:8], os.path.basename(cur)),
+                              raw=old_raw, path=cur)
+        if _snap:
+            log("切号前已存快照 %s（旧号 %s）" % (_snap, (_snap_uid_of(old_raw or b"") or "-")[:8]))
+    except Exception as e:
+        log("切号前快照失败（不阻塞切号）：%s: %s" % (type(e).__name__, str(e)[:100]))
     try:
         if os.path.exists(cur):
             _atomic_write(cur + ".prev", open(cur, "rb").read())
@@ -4247,6 +4550,15 @@ def cb_cfg():
         "per_account_sec": max(3.0, _f("cb_per_account_sec", 6)),
         # 单次 HTTP 请求超时上限（实测正常响应 0.03~0.04s，没必要等 20s）
         "req_timeout": max(3.0, _f("cb_req_timeout", 8)),
+        # 0.8.29 R3：429 限流走「固定短冷却」，不参与指数退避。
+        # 原实现把 429 当普通失败累加，凑满阈值才开闸，一开就从 45s 起步——
+        # 明明 5 秒就恢复的事，白等 45 秒。限流不等于账号坏了，故不累加 streak。
+        "rate_sec": max(1.0, _f("cb_rate_sec", 5)),
+        # 0.8.29 R3：失败率维度。连续失败 3 次看不出「30 次里败 16 次」这种烂到底的号，
+        # 补一个滑动窗口失败率，超阈值立刻开闸（借 litellm 的判据）。
+        "win_n": max(5, int(_f("cb_rate_window", 20))),
+        "win_min": max(3, int(_f("cb_rate_window_min", 10))),
+        "win_ratio": max(0.1, min(1.0, _f("cb_rate_trigger", 0.5))),
     }
 
 
@@ -4307,7 +4619,23 @@ def cb_state(uid, key=CB_CREDIT):
         "last_err": str(ent.get("last_err") or "")[:120],
         "last_ok_at": float(ent.get("last_ok_at") or 0),
         "last_fail_at": float(ent.get("last_fail_at") or 0),
+        # 0.8.29 R3：让面板能区分「429 短冷却 / 凭证静默 / 退避」三类开闸原因
+        "open_kind": str(ent.get("open_kind") or ""),
+        "last_code": int(ent.get("last_code") or 0),
+        "rate_hits": int(ent.get("rate_hits") or 0),
+        "fail_rate": _cb_fail_rate(ent),
+        # 0.8.29 R7：最近一次「被误判成凭证问题」的时钟漂移时间，面板要看得出
+        "clock_fault_at": float(ent.get("clock_fault_at") or 0),
+        "fatal_at": float(ent.get("fatal_at") or 0),
     }
+
+
+def _cb_fail_rate(ent):
+    """滑动窗口失败率（0~1）。样本不足返回 -1，表示"还看不出"。"""
+    win = list((ent or {}).get("win") or [])
+    if not win:
+        return -1.0
+    return round(1.0 - float(sum(win)) / len(win), 3)
 
 
 def cb_allow(uid, key=CB_CREDIT, probe=False):
@@ -4343,63 +4671,115 @@ def cb_allow(uid, key=CB_CREDIT, probe=False):
     return True, "half_open"
 
 
-def cb_report(uid, key=CB_CREDIT, ok=False, err="", fatal=False):
-    """把一次真实请求结果记进熔断器。连续失败到阈值就开闸，时长指数退避 + 抖动。
+def cb_report(uid, key=CB_CREDIT, ok=False, err="", fatal=False, code=0, clock_ok=True):
+    """把一次真实请求结果记进熔断器。按错误类型分档冷却（0.8.29 R3）。
 
-    fatal=True 用于 401/403 这类"重试无意义"的硬错误：不等凑满阈值，立刻开闸，
-    并按 cb_auth_sec 给一个长静默期（0.8.22）。
+    分档依据是「这个错误反映的是什么」：
+      - 429 限流：上游只是让你慢点，几秒就恢复 → 固定短冷却 cb_rate_sec(5s)，
+        且不计入 fail_streak（账号没坏，别把好号打进冷宫）。
+      - 401/403：凭证/权限废了，重试纯属撞墙 → 立刻开闸 + cb_auth_sec(1800s) 长静默。
+      - 5xx/网络/未知：真·不稳定 → 走原有指数退避 + 抖动，累加 streak。
+      - 滑动窗口失败率 >= cb_rate_trigger(50%)：连续失败 3 次看不出的"烂号"由这一维兜住，
+        样本够了就按退避档开闸。
+    指数退避（open_sec 翻倍到 open_max_sec）+ 抖动的优势必须保留，不能退回固定冷却。
     """
     _cb_load()
     k = _cb_key(uid, key)
     c = cb_cfg()
     now = time.time()
     opened = False
+    kind = ""
     with _CB_LOCK:
         ent = dict(_CB.get(k) or {})
+        # 滑动窗口：1=成功 0=失败，只留最近 win_n 个
+        win = list(ent.get("win") or [])
+        win.append(1 if ok else 0)
+        if len(win) > c["win_n"]:
+            win = win[-c["win_n"]:]
+        ent["win"] = win
+        if code:
+            ent["last_code"] = int(code)
+
+        def _open_with_backoff(tag):
+            """走指数退避 + 抖动开闸，返回实际冷却秒数。"""
+            opens = int(ent.get("opens") or 0) + 1
+            base = min(c["open_max_sec"], c["open_sec"] * (2 ** min(opens - 1, 6)))
+            h = int(hashlib.sha1(("%s%d" % (k, opens)).encode("utf-8")).hexdigest()[:8], 16)
+            jit = 1.0 + ((h % 1000) / 500.0 - 1.0) * c["jitter"]
+            ent["state"] = "open"
+            ent["opens"] = opens
+            ent["open_until"] = now + max(5.0, base * jit)
+            ent["probe_at"] = 0.0
+            ent["open_kind"] = tag
+            return max(0.0, float(ent["open_until"]) - now)
+
         if ok:
             ent.update({"state": "closed", "fail_streak": 0, "open_until": 0.0,
-                        "last_ok_at": now, "probe_at": 0.0, "last_err": ""})
+                        "last_ok_at": now, "probe_at": 0.0, "last_err": "",
+                        "open_kind": ""})
         else:
-            streak = int(ent.get("fail_streak") or 0) + 1
-            ent["fail_streak"] = streak
+            is_rate = int(code or 0) == 429 or ("429" in (str(err) or ""))
+            is_auth = bool(fatal) or int(code or 0) in (401, 403)
+            # R7：时钟漂移造成的伪 401 —— 号是好的，是本机时间歪了。
+            # 这种情况绝不能按 auth 长静默处理，否则改一下系统时间就把所有号全国禁闭。
+            if is_auth and not bool(clock_ok):
+                is_auth = False
+                ent["clock_fault_at"] = now
             ent["last_fail_at"] = now
             ent["last_err"] = str(err or "")[:120]
-            if fatal:
+            if is_rate:
+                # 短冷却：不改 fail_streak、不加 opens（限流不是坏号，别污染退避曲线）
+                ent["state"] = "open"
+                ent["open_until"] = now + c["rate_sec"]
+                ent["probe_at"] = 0.0
+                ent["open_kind"] = "rate429"
+                ent["rate_hits"] = int(ent.get("rate_hits") or 0) + 1
+                opened = True
+                kind = "rate429"
+            elif is_auth:
                 opens = int(ent.get("opens") or 0) + 1
                 ent["state"] = "open"
                 ent["opens"] = opens
                 ent["open_until"] = now + c["auth_sec"]
                 ent["probe_at"] = 0.0
                 ent["fatal_at"] = now
+                ent["open_kind"] = "auth"
                 opened = True
+                kind = "auth"
             else:
-                ent["state"] = "open" if streak >= c["threshold"] else (ent.get("state") or "closed")
+                streak = int(ent.get("fail_streak") or 0) + 1
+                ent["fail_streak"] = streak
                 if streak >= c["threshold"]:
-                    opens = int(ent.get("opens") or 0) + 1
-                    base = min(c["open_max_sec"], c["open_sec"] * (2 ** min(opens - 1, 6)))
-                    # 抖动用确定性哈希，别为了一个随机数引入新依赖
-                    h = int(hashlib.sha1(("%s%d" % (k, opens)).encode("utf-8")).hexdigest()[:8], 16)
-                    jit = 1.0 + ((h % 1000) / 500.0 - 1.0) * c["jitter"]
-                    ent["state"] = "open"
-                    ent["opens"] = opens
-                    ent["open_until"] = now + max(5.0, base * jit)
-                    ent["probe_at"] = 0.0
+                    _open_with_backoff("streak")
                     opened = True
+                    kind = "streak"
+                else:
+                    ent["state"] = ent.get("state") or "closed"
+                    # 失败率维度：样本够且失败率超线，不等连续计数，直接开闸
+                    n = len(win)
+                    fails = n - sum(win)
+                    if n >= c["win_min"] and (float(fails) / n) >= c["win_ratio"]:
+                        _open_with_backoff("failrate")
+                        opened = True
+                        kind = "failrate"
         _CB[k] = ent
     if opened:
         try:
-            log("[cb] %s/%s %s，熔断 %.0fs（第 %d 次开闸）：%s"
-                % (str(uid or "")[:8], key,
-                   "凭证类硬失败(%s)" % (err or "401/403") if fatal
-                   else "连续失败 %d 次" % (ent.get("fail_streak") or 0),
+            reason = {"rate429": "429 限流，短冷却",
+                      "auth": "凭证类硬失败(%s)" % (err or code or "401/403"),
+                      "streak": "连续失败 %d 次" % int(ent.get("fail_streak") or 0),
+                      "failrate": "滑动窗口失败率 %.0f%%（%d 次样本）" % (
+                          100.0 * (len(ent.get("win") or []) - sum(ent.get("win") or [])) /
+                          max(1, len(ent.get("win") or [])), len(ent.get("win") or []))
+                      }.get(kind, kind)
+            log("[cb] %s/%s %s，冷却 %.1fs（第 %d 次开闸）：%s"
+                % (str(uid or "")[:8], key, reason,
                    max(0.0, float(ent.get("open_until") or 0) - now),
                    int(ent.get("opens") or 0), str(err or "")[:80]))
         except Exception:
             pass
     _cb_save(force=True)
     return dict(ent)
-
-
 def cb_reset(uid="", key=""):
     """手动复位熔断（运维用）：uid 为空则全清。"""
     _cb_load()
@@ -4438,6 +4818,371 @@ def cb_snapshot():
     out["open_count"] = len(out["open"])
     out["budget_sec"] = cb_cfg()["budget"]
     return out
+
+
+# ============================================================== 故障九分类（R6）
+# 以前所有失败都只是「错了」：日志里一句 msg，台账一个 invalid/limited。
+# 结果就是排障全靠人肉翻日志，也分不清「该切号」「该等」「该改本机时间」「该换模型」。
+# 这里把失败归成 9 类，每类给一个固定自愈动作，落一份 24 小时分布给面板看。
+FAULTS_FILE = os.path.join(DATA, "faults.json")
+_FAULTS_LOCK = threading.Lock()
+FAULT_KEEP = 4000
+
+FAULT_KINDS = {
+    "quota":      ("额度耗尽", "换号", "号上没额度了，交给守护换下一个号"),
+    "rate":       ("限流 429", "短冷却后重试", "上游只是让你慢点，短冷却、不封号"),
+    "auth":       ("凭证失效", "长静默 + 刷新凭证", "401/403，先刷 token，再不行就把号静默一段时间"),
+    "clock":      ("时钟漂移伪 401", "校准本机时钟", "本机时间和上游差太多，按伪 401 处理，不要封好号"),
+    "model_gone": ("模型已下线", "跳过该模型", "11102/404，模型级问题，换模型别换号"),
+    "network":    ("网络不可达", "换域名重试", "连不上上游，重试备用域名"),
+    "upstream5xx": ("上游 5xx", "指数退避", "上游自己炸了，退避重试，别当账号问题"),
+    "timeout":    ("超时", "退避 + 降级", "上游拖时间，退避重试，必要时降级模型"),
+    "client":     ("客户端请求错误", "直接回给调用方", "请求本身有问题，重试多少次都一样"),
+}
+
+# 自愈动作用字符串表达，调用方按自己的位置决定怎么执行（server 里就是冷却/熔断/换模型）
+FAULT_ACTIONS = {
+    "quota": "switch_account",
+    "rate": "cooldown_short",
+    "auth": "silence_long",
+    "clock": "resync_clock",
+    "model_gone": "skip_model",
+    "network": "retry_host",
+    "upstream5xx": "backoff",
+    "timeout": "backoff",
+    "client": "pass_through",
+}
+
+
+def classify_fault(code=0, http=0, message="", clock_ok=True):
+    """把一次失败归成 9 类之一，返回 (kind, 中文名, 自愈动作)。
+
+    顺序有讲究：先看 401 是不是时钟歪了（假 401 不能按凭证问题封号），
+    再看额度/限流，最后才看状态码区间。
+    """
+    msg = str(message or "")
+    m = msg.lower()
+    try:
+        code = int(code or 0)
+    except Exception:
+        code = 0
+    try:
+        http = int(http or 0)
+    except Exception:
+        http = 0
+    if http in (401, 403) or code in (401, 403):
+        kind = "auth" if clock_ok else "clock"
+    elif http == 429 or code == 429 or "too many requests" in m:
+        # 额度真耗尽也会是 429，但带 reset/额度字样，优先归额度
+        if "额度" in msg or "quota" in m or "insufficient" in m or "balance" in m:
+            kind = "quota"
+        else:
+            kind = "rate"
+    elif code == 6004 or "额度" in msg or "quota" in m:
+        kind = "quota"
+    elif code == 11102 or http == 404 or "model" in m and ("not found" in m or "不存在" in msg):
+        kind = "model_gone"
+    elif "timeout" in m or "timed out" in m or "超时" in msg:
+        kind = "timeout"
+    elif ("connect" in m or "connection" in m or "域名" in msg or "不可达" in msg
+          or "unreachable" in m or http == 502):
+        # 连不上上游（含 502 网关挂）：该试别的出口，不是上游算错
+        kind = "network"
+    elif http >= 500:
+        kind = "upstream5xx"
+    elif 400 <= http < 500:
+        kind = "client"
+    else:
+        # 没有状态码的未知错误，一律按网络层处理（最保守：重试而不是封号）
+        kind = "network"
+    name, act_desc, note = FAULT_KINDS.get(kind, FAULT_KINDS["network"])
+    return {"kind": kind, "name": name, "action": FAULT_ACTIONS.get(kind, "retry_host"),
+            "text": act_desc, "why": note}
+
+
+def _faults_load():
+    try:
+        with open(FAULTS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get("rows"), list):
+            return d
+    except Exception:
+        pass
+    return {"rows": []}
+
+
+def note_fault(kind, uid="", model="", code=0, http=0, msg=""):
+    """记一次故障（轻量，环形只留最近 FAULT_KEEP 条）。失败不影响主流程。"""
+    try:
+        row = {"t": int(time.time()), "k": str(kind or ""), "uid": str(uid or "")[:40],
+               "model": str(model or "")[:60], "code": str(code or "")[:16],
+               "http": int(http or 0), "msg": str(msg or "")[:160]}
+        with _FAULTS_LOCK:
+            d = _faults_load()
+            rows = d.get("rows") or []
+            rows.append(row)
+            if len(rows) > FAULT_KEEP:
+                rows = rows[-FAULT_KEEP:]
+            d["rows"] = rows
+            _atomic_write(FAULTS_FILE, json.dumps(d, ensure_ascii=False).encode("utf-8"))
+        return row
+    except Exception:
+        return None
+
+
+def fault_stats(hours=24, limit_kinds=9):
+    """最近 N 小时故障分布，面板/health 用。返回按次数倒序的列表 + 总计。"""
+    try:
+        hours = max(1, int(hours or 24))
+    except Exception:
+        hours = 24
+    since = int(time.time()) - hours * 3600
+    d = _faults_load()
+    cnt, last, per_model, per_uid = {}, {}, {}, {}
+    total = 0
+    for r in (d.get("rows") or []):
+        try:
+            if int(r.get("t") or 0) < since:
+                continue
+        except Exception:
+            continue
+        k = str(r.get("k") or "network")
+        cnt[k] = cnt.get(k, 0) + 1
+        last[k] = max(last.get(k, 0), int(r.get("t") or 0))
+        if r.get("model"):
+            per_model[r["model"]] = per_model.get(r["model"], 0) + 1
+        if r.get("uid"):
+            per_uid[r["uid"]] = per_uid.get(r["uid"], 0) + 1
+        total += 1
+    rows = []
+    for k, n in sorted(cnt.items(), key=lambda x: -x[1]):
+        meta = FAULT_KINDS.get(k, ("未知", "重试", ""))
+        rows.append({"kind": k, "name": meta[0], "count": n,
+                     "share": round(100.0 * n / total, 1) if total else 0.0,
+                     "action": FAULT_ACTIONS.get(k, "retry_host"),
+                     "text": meta[1], "why": meta[2],
+                     "last_at": time.strftime("%m-%d %H:%M:%S",
+                                              time.localtime(last.get(k, 0)))})
+    top_model = ""
+    if per_model:
+        top_model = sorted(per_model.items(), key=lambda x: -x[1])[0][0]
+    top_uid = ""
+    if per_uid:
+        top_uid = sorted(per_uid.items(), key=lambda x: -x[1])[0][0]
+    return {"hours": hours, "total": total, "rows": rows[:limit_kinds],
+            "top_model": top_model, "top_uid": top_uid,
+            "at": int(time.time())}
+
+
+# ========================================================== 会话粘性绑定表（R5）
+# 以前每个请求各自选号：同一个对话第 1 轮落在 A 号、第 2 轮可能落在 B 号。
+# 上游按凭证做上下文归属，来回跳会掉缓存、拖慢首字、偶发「上下文丢失」。
+# 这里给 session_id 绑一个 uid，同一会话在 TTL 内固定用这个号的凭证直连；
+# 该号真挂了（额度耗尽/被熔断）才 repin 到别的号，并留迁移记录。
+SESS_FILE = os.path.join(DATA, "sessions.json")
+_SESS_LOCK = threading.Lock()
+SESS_KEEP = 500
+
+
+def sess_cfg():
+    """会话粘性配置。session_sticky=0 可一键关掉，回到「每次自由选号」。"""
+    c = cfg() or {}
+
+    def _f(k, d):
+        try:
+            return float(c.get(k, d))
+        except Exception:
+            return float(d)
+
+    return {"on": str(c.get("session_sticky", "1")).strip() not in ("0", "false", "off", ""),
+            "ttl": max(60, int(_f("session_ttl_sec", 3600))),
+            "repin_on_failover": str(c.get("session_repin_on_failover", "1")).strip()
+            not in ("0", "false", "off", "")}
+
+
+def _sess_load():
+    try:
+        with open(SESS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get("map"), dict):
+            return d
+    except Exception:
+        pass
+    return {"map": {}, "log": []}
+
+
+def _sess_save(d):
+    try:
+        _atomic_write(SESS_FILE, json.dumps(d, ensure_ascii=False).encode("utf-8"))
+    except Exception:
+        pass
+
+
+def _sess_prune(d, ttl=None):
+    """顺手清掉过期绑定和超量老会话，避免 sessions.json 无限膨胀。"""
+    now = time.time()
+    ttl = ttl or sess_cfg()["ttl"]
+    m = d.get("map") or {}
+    dead = [k for k, v in m.items() if now - float((v or {}).get("at") or 0) > ttl * 2]
+    for k in dead:
+        m.pop(k, None)
+    if len(m) > SESS_KEEP:
+        for k in sorted(m, key=lambda x: float((m[x] or {}).get("at") or 0))[:len(m) - SESS_KEEP]:
+            m.pop(k, None)
+    d["map"] = m
+    _moves = d.get("log") or []
+    if len(_moves) > 200:
+        d["log"] = _moves[-200:]
+    return d
+
+
+def session_pick(sid):
+    """查这个会话该落在哪个号。返回 {"uid","hits","at","model"}；未绑定返回 None。"""
+    sid = str(sid or "").strip()
+    if not sid or not sess_cfg()["on"]:
+        return None
+    with _SESS_LOCK:
+        d = _sess_prune(_sess_load())
+        rec = (d.get("map") or {}).get(sid)
+        if not isinstance(rec, dict):
+            return None
+        if time.time() - float(rec.get("at") or 0) > sess_cfg()["ttl"]:
+            (d.get("map") or {}).pop(sid, None)
+            _sess_save(d)
+            return None
+        rec = dict(rec)
+    # 绑定的号还能用吗：熔断开着就别粘了，粘住等于陪它一起死
+    uid = str(rec.get("uid") or "")
+    if uid:
+        try:
+            ok, _st = cb_allow(uid, "relay")
+            if not ok:
+                return {"uid": uid, "blocked": True, "why": "熔断中", "rec": rec}
+        except Exception:
+            pass
+    return {"uid": uid, "rec": rec, "blocked": False}
+
+
+def session_bind(sid, uid, model="", reason="first"):
+    """把会话绑到某个 uid。已有不同绑定时记一条迁移日志（谁从哪迁到哪）。"""
+    sid = str(sid or "").strip()
+    uid = str(uid or "").strip()
+    if not sid or not uid or not sess_cfg()["on"]:
+        return None
+    now = time.time()
+    with _SESS_LOCK:
+        d = _sess_prune(_sess_load())
+        m = d.get("map") or {}
+        old = m.get(sid) if isinstance(m.get(sid), dict) else {}
+        old_uid = str((old or {}).get("uid") or "")
+        moved = bool(old_uid and old_uid != uid)
+        if moved and not sess_cfg()["repin_on_failover"]:
+            # 关掉改绑 = 会话钉死在这个号上。只刷新时间戳，不做迁移。
+            # 注意这是「用户主动选的极端策略」，代价是那个号挂了这条会话就一直挂着错的号。
+            rec = dict(old)
+            rec["at"] = now
+            rec["model"] = str((old or {}).get("model") or model or "")[:60]
+            rec["reason"] = "hold_repin_off"
+            m[sid] = rec
+            d["map"] = m
+            _sess_save(d)
+            log("会话粘性：%s 拒绝从 %s 迁到 %s（session_repin_on_failover=0，保持原绑定）"
+                % (sid[:12], old_uid[:8], uid[:8]))
+            return rec
+        m[sid] = {"uid": uid, "at": now, "model": str(model or "")[:60],
+                  "hits": int((old or {}).get("hits") or 0) + 1,
+                  "from": old_uid if moved else str((old or {}).get("from") or ""),
+                  "reason": str(reason or "first")[:40]}
+        d["map"] = m
+        if moved:
+            _mv = d.get("log") or []
+            _mv.append({"t": int(now), "sid": sid[:24], "from": old_uid[:40],
+                        "to": uid[:40], "reason": str(reason or "")[:40]})
+            d["log"] = _mv[-200:]
+        _sess_save(d)
+    if moved:
+        log("会话粘性：%s 从 %s 迁移到 %s（%s）"
+            % (sid[:12], old_uid[:8], uid[:8], reason))
+    return m.get(sid)
+
+
+def session_touch(sid):
+    """命中一次（只更新时间和计数，不换绑）。"""
+    sid = str(sid or "").strip()
+    if not sid or not sess_cfg()["on"]:
+        return
+    with _SESS_LOCK:
+        d = _sess_prune(_sess_load())
+        rec = (d.get("map") or {}).get(sid)
+        if not isinstance(rec, dict):
+            return
+        rec["at"] = time.time()
+        rec["hits"] = int(rec.get("hits") or 0) + 1
+        (d.get("map") or {})[sid] = rec
+        _sess_save(d)
+
+
+def session_release(sid):
+    """解绑（用户手动要它重新选号时用）。"""
+    sid = str(sid or "").strip()
+    if not sid:
+        return False
+    with _SESS_LOCK:
+        d = _sess_load()
+        had = (d.get("map") or {}).pop(sid, None)
+        _sess_save(d)
+    return bool(had)
+
+
+def session_holders(uid=""):
+    """某 uid 上还挂着多少活跃会话 —— 守护换号前看这个，避免把正在干活的号切走。"""
+    ttl = sess_cfg()["ttl"]
+    now = time.time()
+    with _SESS_LOCK:
+        d = _sess_load()
+        items = list((d.get("map") or {}).items())
+    n, sids = 0, []
+    for sid, rec in items:
+        if not isinstance(rec, dict):
+            continue
+        if now - float(rec.get("at") or 0) > ttl:
+            continue
+        if uid and str(rec.get("uid") or "") != str(uid):
+            continue
+        n += 1
+        if len(sids) < 12:
+            sids.append(sid[:16])
+    return {"uid": uid, "count": n, "sids": sids}
+
+
+def session_snapshot(limit=30):
+    """面板/health 用：当前活跃绑定 + 最近迁移记录。"""
+    ttl = sess_cfg()["ttl"]
+    now = time.time()
+    with _SESS_LOCK:
+        d = _sess_load()
+        items = list((d.get("map") or {}).items())
+        moves = list(d.get("log") or [])[-20:][::-1]
+    rows = []
+    for sid, rec in items:
+        if not isinstance(rec, dict):
+            continue
+        age = int(now - float(rec.get("at") or 0))
+        if age > ttl:
+            continue
+        rows.append({"sid": sid, "uid": str(rec.get("uid") or ""),
+                     "age_sec": age, "hits": int(rec.get("hits") or 0),
+                     "model": rec.get("model") or "", "reason": rec.get("reason") or "",
+                     "from": rec.get("from") or "",
+                     "at": time.strftime("%m-%d %H:%M:%S",
+                                         time.localtime(float(rec.get("at") or 0)))})
+    rows.sort(key=lambda x: -x["hits"])
+    return {"ttl": ttl, "on": sess_cfg()["on"], "count": len(rows),
+            "rows": rows[:max(1, int(limit))],
+            "moves": [{"t": time.strftime("%m-%d %H:%M:%S", time.localtime(float(m.get("t") or 0))),
+                       "sid": m.get("sid") or "", "frm": (m.get("from") or "")[:8],
+                       "to": (m.get("to") or "")[:8], "reason": m.get("reason") or ""}
+                      for m in moves]}
 
 
 def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL, save=True, deadline=0.0):

@@ -240,7 +240,8 @@ class _TokenManager(object):
             uid_now = WM.current_uid()
             need = (force or not self._token or self._uid != uid_now
                     or (stale_token and stale_token == self._token)
-                    or (time.time() - self._got_at) > 3600)
+                    # R7：用校准后的时间判断 token 是否该换，本机慢/快 5 分钟不该提前作废凭证
+                    or (server_now() - self._got_at) > 3600)
             if need:
                 self._load(force=bool(force or stale_token))
             return self._token
@@ -250,6 +251,62 @@ class _TokenManager(object):
             if not token or token == self._token:
                 self._token = ""
                 self._got_at = 0.0
+            if token:
+                for k in [k for k, v in _PINNED.items() if v[0] == token]:
+                    _PINNED.pop(k, None)
+
+    # ---------------- R5：指定账号取凭证（会话粘性用） ----------------
+    def get_for(self, uid="", force=False, stale_token=""):
+        """按指定 uid 取 token。uid 为空或就是当前账号 → 走原 get()。
+
+        会话粘性的核心需求：某个会话一开始落在哪个号上，后续就继续用那个号的凭证，
+        不要因为守护把「当前登录位」切走了，导致同一会话在多个号之间来回跳。
+        """
+        uid = str(uid or "").strip()
+        if not uid:
+            return self.get(force=force, stale_token=stale_token)
+        try:
+            if uid == (WM.current_uid() or ""):
+                return self.get(force=force, stale_token=stale_token)
+        except Exception:
+            return self.get(force=force, stale_token=stale_token)
+        with self._lock:
+            tok, at = _PINNED.get(uid) or ("", 0.0)
+            need = (force or not tok or (stale_token and stale_token == tok)
+                    or (server_now() - float(at or 0)) > _PINNED_TTL)
+            if not need:
+                return tok
+            r = WM.ensure_fresh_token(uid, force=bool(force or stale_token))
+            token, err = "", ""
+            # 按位置解析，别按字符串长度猜 —— 真实 token 长短没有保证，
+            # 用「长度 > 200 才算 token」这种土办法，遇到短 token 就会把凭证当成错误信息丢掉。
+            if isinstance(r, (tuple, list)) and len(r) >= 2:
+                if isinstance(r[0], bool):
+                    token = str(r[1] or "")
+                    err = str(r[2]) if len(r) > 2 and r[2] else ""
+                else:
+                    token = str(r[0] or "")
+                    err = str(r[1] or "")
+            elif isinstance(r, str):
+                token = r
+            if not token:
+                _PINNED.pop(uid, None)
+                raise UpstreamError(http=401, code="token_unavailable",
+                                    type="authentication_error",
+                                    message="账号 %s 取不到可用凭证：%s"
+                                            % (uid[:8], err or "备份不存在"),
+                                    fallbackable=False)
+            _PINNED[uid] = (token, time.time())
+            if len(_PINNED) > 64:
+                for k in sorted(_PINNED, key=lambda x: _PINNED[x][1])[:16]:
+                    _PINNED.pop(k, None)
+            return token
+
+
+# 指定账号的 token 缓存（uid -> (token, at)）。和当前登录位缓存分开存，
+# 否则切换登录位时会把「会话粘住的号」的凭证一起冲掉。
+_PINNED = {}
+_PINNED_TTL = 1800.0
 
 
 TOKEN = _TokenManager()
@@ -257,6 +314,92 @@ TOKEN = _TokenManager()
 
 def resolve_token(force=False):
     return TOKEN.get(force=force)
+
+
+# ================================================================== 时钟漂移
+# R7：本机时钟一歪，上游按「签发时间/过期时间」校验就会给一串幽灵 401，
+# 而 0.8.29 的 R3 把 401 归成 fatal 长静默 —— 等于因为本机时间不准，把好号封 30 分钟。
+# 这里用上游响应头 Date 做校准：偏差超阈值就告警并把 skew 记进状态，
+# 401 判断时先看是不是时钟歪了（clock_ok=False 就不当凭证问题）。
+CLOCK_LOCK = threading.Lock()
+CLOCK = {"offset": 0.0, "skew": 0.0, "checked_at": 0.0,
+         "warn": False, "sample": "", "n": 0}
+
+
+def _parse_http_date(dstr):
+    """解析 RFC1123 / RFC850 两种 HTTP Date。失败返回 None。"""
+    s = str(dstr or "").strip()
+    if not s:
+        return None
+    for fmt in ("%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT",
+                "%a %b %d %H:%M:%S %Y"):
+        try:
+            return time.mktime(time.strptime(s, fmt)) - time.timezone
+        except Exception:
+            continue
+    try:
+        import email.utils
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt is None:
+            return None
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def note_server_date(dstr, src=""):
+    """用上游 Date 头更新时钟偏差。返回 skew 秒（正=本机慢）。"""
+    srv = _parse_http_date(dstr)
+    if srv is None:
+        return None
+    now = time.time()
+    skew = srv - now
+    warn_sec = 120.0
+    try:
+        warn_sec = float(WM.cfg().get("clock_skew_warn_sec") or 120)
+    except Exception:
+        pass
+    with CLOCK_LOCK:
+        CLOCK["n"] = int(CLOCK.get("n") or 0) + 1
+        # 首次采样直接采纳；之后做一阶平滑，避免个别网关返回过期缓存头把 offset 带偏
+        if CLOCK["n"] == 1:
+            CLOCK["offset"] = skew
+        else:
+            CLOCK["offset"] = 0.7 * float(CLOCK.get("offset") or 0) + 0.3 * skew
+        CLOCK["skew"] = round(skew, 1)
+        CLOCK["checked_at"] = now
+        was = bool(CLOCK.get("warn"))
+        CLOCK["warn"] = abs(CLOCK["offset"]) > warn_sec
+        CLOCK["sample"] = str(dstr or "")[:40]
+        if CLOCK["warn"] and not was:
+            _LOG("时钟漂移告警：本机与上游差 %.0fs（%s，阈值 %.0fs），"
+                 "token 时间判断改用校准时间" % (CLOCK["offset"], src or "-", warn_sec))
+        elif was and not CLOCK["warn"]:
+            _LOG("时钟漂移已恢复：当前偏差 %.0fs" % CLOCK["offset"])
+    return skew
+
+
+def clock_offset():
+    return float(CLOCK.get("offset") or 0.0)
+
+
+def clock_ok(max_skew=None):
+    """时钟是否可信。未采样过视为可信（不能因为没数据就否定）。"""
+    with CLOCK_LOCK:
+        if not CLOCK.get("checked_at"):
+            return True
+        lim = float(max_skew if max_skew is not None else 120)
+        return abs(float(CLOCK.get("offset") or 0.0)) <= lim
+
+
+def server_now():
+    """校准后的「现在是几点」—— 所有和上游比时间的判断都该用它。"""
+    return time.time() + clock_offset()
+
+
+def clock_snapshot():
+    with CLOCK_LOCK:
+        return dict(CLOCK)
 
 
 # ====================================================================== 配额
@@ -519,7 +662,8 @@ class DirectStream(object):
             data = st.read_all()      # bytes（完整 JSON）
     """
 
-    def __init__(self, body, model="", stream=True, timeout=DEFAULT_TIMEOUT, path=None):
+    def __init__(self, body, model="", stream=True, timeout=DEFAULT_TIMEOUT, path=None,
+                 pin_uid="", reuse_token=""):
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         self.model = model or ""
         self.stream = bool(stream)
@@ -529,6 +673,10 @@ class DirectStream(object):
         self.usage = None
         self.quota = None
         self.token = ""
+        # R5：pin_uid 非空表示这条流固定用这个账号的凭证（会话粘性）
+        self.pin_uid = str(pin_uid or "")
+        self.reuse_token = str(reuse_token or "")
+        self.used_uid = ""
         self._resp = None
         self._host = ""
         self._retried_token = False
@@ -581,7 +729,12 @@ class DirectStream(object):
         raise last_err or UpstreamError(http=502, message="无法连接上游")
 
     def _open_one(self, host):
-        token = TOKEN.get()
+        token = ""
+        if self.reuse_token:
+            token = self.reuse_token
+        else:
+            # R5：指定了 pin_uid 就用那个号的凭证，不跟着「当前登录位」漂
+            token = TOKEN.get_for(self.pin_uid) if self.pin_uid else TOKEN.get()
         url = host + self.path
         req = urllib.request.Request(
             url, data=self.body, method="POST",
@@ -601,6 +754,13 @@ class DirectStream(object):
             if err.http == 401 and not self._retried_token:
                 self._retried_token = True
                 TOKEN.invalidate(token)
+                if self.pin_uid:
+                    # R5：粘住的号凭证过期时，要刷新「那个号」的凭证；
+                    # 只刷当前登录位的凭证，粘着的号会拿着同一张废票一直撞墙。
+                    try:
+                        TOKEN.get_for(self.pin_uid, force=True)
+                    except Exception:
+                        pass
                 _LOG("凭证被上游拒绝，刷新后重试一次")
                 return self._open_one(host)
             raise err
@@ -618,6 +778,12 @@ class DirectStream(object):
         self._resp = resp
         self._host = host
         self.token = token
+        # R5：把「这一枪实际是用哪个号打的」记下来。自由选号时上层拿不到 uid，
+        # 只靠当前登录位猜会在切号瞬间记错人，会话粘性台账就跟着错。
+        try:
+            self.used_uid = self.pin_uid or (WM.current_uid() if WM else "")
+        except Exception:
+            self.used_uid = self.pin_uid
         hdrs = {}
         try:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
@@ -627,6 +793,11 @@ class DirectStream(object):
                      "ctype": hdrs.get("content-type", ""),
                      "headers": hdrs,
                      "ttfb_ms": int((time.time() - t0) * 1000)}
+        # R7：每一次成功建连都顺手校准本机时钟（上游 Date 头是免费的校准源）
+        try:
+            note_server_date(hdrs.get("date"), src=host)
+        except Exception:
+            pass
         _LOG("直连 %s 建连成功 ttfb=%dms" % (host, self.meta["ttfb_ms"]))
 
     # ---------------- 读流 ----------------

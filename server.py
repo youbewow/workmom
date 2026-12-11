@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 workmom —— WorkBuddy -> 多协议本地反代（模型由 workmom 面板选定，与账号完全解耦）
@@ -21,6 +21,7 @@ workmom —— WorkBuddy -> 多协议本地反代（模型由 workmom 面板选�
 """
 
 import json
+import hashlib
 import os
 import sys
 import threading
@@ -401,6 +402,53 @@ LAST_ERRORS = []          # 最近 20 条上游失败记录
 _LAST_OK = [0.0]          # 最近一次成功时间戳
 _START_AT = [time.time()]
 REQ_STATS = {}            # 各协议调用计数：{"chat": n, "anthropic": n, "responses": n}
+# ----------------------------------------------------------------------------
+# 0.8.29 R4：幂等键（防重复扣额度）—— 实现在 wm_idem.py，这里只做薄封装。
+# 客户端带 Idempotency-Key 且非流式时，TTL 内重发直接返回上次响应，不再打上游。
+# ----------------------------------------------------------------------------
+import wm_idem as _IDEM_MOD     # noqa: E402  （位置靠前，供 do_POST/_json 直接用）
+
+
+def _idem_key_of(hdrs):
+    return _IDEM_MOD.key_of(hdrs)
+
+
+def _idem_get(key):
+    return _IDEM_MOD.get(key)
+
+
+def _idem_put(key, body, uid="", model=""):
+    return _IDEM_MOD.put(key, body, uid=uid, model=model)
+
+
+def _idem_snapshot():
+    return _IDEM_MOD.snapshot()
+
+
+# ----------------------------------------------------------------------------
+# 0.8.29 R8：备用 provider 兜底 —— 直连与 CDP 双双失败时的最后一条路。
+# 只在 config.json 配了 fallback_base_url + fallback_api_key 时才生效，未配则零影响。
+# ----------------------------------------------------------------------------
+import wm_fallback as _FB      # noqa: E402
+
+
+def _fallback_result(oai_req, err, client_model=""):
+    """把请求转给备用 provider。返回 run_relay 同构的 {"ok","res","model","err"}。"""
+    try:
+        fb = _FB.call(oai_req, err=str(err or "")[:200],
+                      model_hint=(client_model or oai_req.get("model") or ""),
+                      log=_boot_log)
+    except Exception as e:
+        _boot_log("[relay] 备用 provider 调用异常：%s: %s" % (type(e).__name__, str(e)[:120]))
+        return {"ok": False, "res": None, "model": "", "err": str(err or "")}
+    if fb.get("ok"):
+        _bump("fallback")
+        return {"ok": True, "res": fb["res"], "model": fb.get("model") or "", "err": ""}
+    if fb.get("why"):
+        _boot_log("[relay] 未走备用 provider：%s" % fb["why"])
+    return {"ok": False, "res": None, "model": "", "err": str(err or "")}
+
+
 
 
 def _bump(kind):
@@ -1332,6 +1380,13 @@ def _note_ok(model, uid=None):
         except Exception:
             pass
     _ledger_update(uid, "ok")
+    # 0.8.29 R3：转发路径的成功也要回报熔断器。以前 cb 只看得到额度探测的结果，
+    # 面板上的「账号健康」和真实流量是脱节的：真流量早就恢复了，cb 还挂着开闸状态。
+    if WM is not None:
+        try:
+            WM.cb_report(uid, "relay", True)
+        except Exception:
+            pass
 
 
 def _note_error(model, err, channel):
@@ -1347,6 +1402,35 @@ def _note_error(model, err, channel):
         "kind": channel, "status": err.status, "code6004": err.is_quota,
         "detail": str(err)[:300], "body": err.raw[:600],
     })
+    # 0.8.29 R3/R6/R7：先给这次失败归类，再按类别喂给熔断器。
+    # 401/403 若发生在「本机时钟歪了」的时候，是伪 401 —— 归成 clock 类，不当凭证失效。
+    try:
+        clock_ok = bool(WT.clock_ok()) if WT is not None else True
+    except Exception:
+        clock_ok = True
+    fault = {"kind": "", "name": "", "action": ""}
+    if WM is not None:
+        try:
+            fault = WM.classify_fault(code=err.status or err.code or 0,
+                                      http=err.status or err.http or 0,
+                                      message=(err.message or str(err)),
+                                      clock_ok=clock_ok)
+            WM.note_fault(fault.get("kind"), uid=uid, model=model,
+                          code=err.status or err.code or "", http=err.http or 0,
+                          msg=err.message or str(err))
+        except Exception:
+            pass
+    if WM is not None and uid:
+        try:
+            WM.cb_report(uid, "relay", False,
+                         err=(err.message or str(err))[:120],
+                         code=int(err.status or err.http or 0),
+                         clock_ok=clock_ok)
+        except Exception:
+            pass
+    # 0.8.29 R3：区分「额度真耗尽」和「纯 429 限流」。只有前者才该记成 100% 并把号钉死，
+    # 后者（上游只是让你慢点，没给重置时间、也不是 6004）标 100% 会让守护白换一个好号。
+    quota_really_gone = bool(err.reset_at) or str(err.code or "") == "6004"
     if err.is_quota and WT is not None:
         # 熔断：默认按上游给的重置时间，但至少 60s，最多 30 分钟，避免一直空打上游。
         # key 带 uid —— 只熔断「这个号 × 这个模型」，换到满额号后不该被这条挡住。
@@ -1358,19 +1442,32 @@ def _note_error(model, err, channel):
                 secs = max(60, min(1800, int(ts - time.time())))
             except Exception:
                 secs = 600
+        elif not quota_really_gone:
+            # 纯 429：短冷却。以前一律 120s 起跳，等于把还能用的号关两分钟禁闭。
+            try:
+                secs = max(3, int(WM.cb_cfg()["rate_sec"])) if WM is not None else 5
+            except Exception:
+                secs = 5
         WT.cooldown_set(model, secs, reset_at=err.reset_at, msg=err.message,
                         code=err.code, uid=uid)
         # 上游亲口说额度没了 → 直接把这个号钉成 100%，落盘给面板看，也是守护换号的确凿依据
-        try:
-            WT.note_quota_exhausted(model, reset_at=err.reset_at,
-                                    message=err.message, uid=uid)
-        except Exception:
-            pass
+        if quota_really_gone:
+            try:
+                WT.note_quota_exhausted(model, reset_at=err.reset_at,
+                                        message=err.message, uid=uid)
+            except Exception:
+                pass
         _ledger_update(uid, "limited", err=err,
-                       note="额度耗尽/%s：%s" % (err.code or err.status or "429",
-                                              (err.message or "")[:120]))
+                       note="%s/%s：%s" % ("额度耗尽" if quota_really_gone else "429 短限流",
+                                          err.code or err.status or "429",
+                                          (err.message or "")[:120]))
     elif uid and err.http in (401, 403):
-        _ledger_update(uid, "invalid", note="鉴权失败：%s" % (err.message or "")[:120])
+        # R7：时钟可见性 —— 伪 401 不能给号记黑账，只记一条「疑似时钟漂移」
+        if not clock_ok:
+            _ledger_update(uid, "ok", note="疑似时钟漂移导致 401（本机与上游差 %.0fs），已忽略"
+                           % (WT.clock_offset() if WT is not None else 0))
+        else:
+            _ledger_update(uid, "invalid", note="鉴权失败：%s" % (err.message or "")[:120])
     # 模型本身没了（11102 / 404）：不管走哪条通道、哪个号，一律落账 —— 之后 resolve_model
     # 会主动跳过它，守护和面板也能看到"这模型已经死了"，不再把人往死模型上送。
     if _is_model_missing(err):
@@ -1429,7 +1526,92 @@ def _model_chain(model):
     return chain or [model]
 
 
-def open_direct(oai_req, hdr_model=None):
+def _session_id_of(oai_req, hdr=None):
+    """R5：取这次请求的「会话身份」。
+
+    优先用客户端显式给的头/字段；都没给就退化成「模型 + 前几条消息」的指纹。
+    没有这一步，会话粘性在 Claude Code / WorkBuddy 这类不带 session 头的客户端上等于不存在。
+    """
+    hdr = hdr or {}
+
+    def _h(name):
+        try:
+            return str(hdr.get(name) or "").strip()
+        except Exception:
+            return ""
+
+    for name in ("X-WM-Session", "X-Session-Id", "X-Conversation-Id",
+                 "Session-Id", "Conversation-Id", "X-Request-Session"):
+        v = _h(name)
+        if v:
+            return v[:64]
+    meta = oai_req.get("metadata") if isinstance(oai_req, dict) else None
+    if isinstance(meta, dict):
+        for k in ("session_id", "conversation_id", "session", "thread_id", "chat_id"):
+            v = str(meta.get(k) or "").strip()
+            if v:
+                return v[:64]
+    if isinstance(oai_req, dict):
+        for k in ("session_id", "conversation_id", "thread_id"):
+            v = str(oai_req.get(k) or "").strip()
+            if v:
+                return v[:64]
+        # 兜底：模型 + 开头几条消息做指纹。同一对话的前几条几乎不变，指纹稳定。
+        msgs = oai_req.get("messages") or []
+        seed = ""
+        if isinstance(msgs, list):
+            for m in msgs[:3]:
+                if not isinstance(m, dict):
+                    continue
+                c = m.get("content")
+                if isinstance(c, list):
+                    c = " ".join(str(x.get("text") or "") for x in c if isinstance(x, dict))
+                seed += "%s:%s|" % (m.get("role") or "", str(c)[:400])
+                if len(seed) > 500:
+                    break
+        if seed:
+            return "fp-" + hashlib.sha1(
+                (str(oai_req.get("model") or "") + "|" + seed).encode("utf-8")
+            ).hexdigest()[:20]
+    return ""
+
+
+def _sticky_pin(sid):
+    """这个会话当前粘在哪个 uid 上。空串表示不粘（首次 / 已解绑 / 粘住的号熔断了）。"""
+    if not sid or WM is None:
+        return ""
+    try:
+        hit = WM.session_pick(sid)
+    except Exception:
+        return ""
+    if not hit:
+        return ""
+    if hit.get("blocked"):
+        _boot_log("会话 %s 粘住的号 %s 正在熔断，本次改为自由选号"
+                % (sid[:12], str(hit.get("uid") or "")[:8]))
+        return ""
+    uid = str(hit.get("uid") or "")
+    if uid:
+        try:
+            WM.session_touch(sid)
+        except Exception:
+            pass
+        _boot_log("会话 %s 命中粘性账号 %s" % (sid[:12], uid[:8]))
+    return uid
+
+
+def _pin_failed(err):
+    """粘住的号是不是「这个号本身不行了」。是 → 解绑重选，别把会话粘死。"""
+    if err is None:
+        return False
+    if getattr(err, "is_quota", False):
+        return True
+    http = int(getattr(err, "http", 0) or 0)
+    status = int(getattr(err, "status", 0) or 0)
+    return http in (401, 403, 429) or status in (401, 403, 429)
+
+
+def open_direct(oai_req, hdr_model=None, sid=""):
     """建一条直连上游流。
 
     返回 (stream, model)。stream 已 open，调用方负责 close。
@@ -1462,33 +1644,75 @@ def open_direct(oai_req, hdr_model=None):
             continue
 
         body = build_upstream_body(oai_req, model)
-        st = WT.DirectStream(body, model=model, stream=True, timeout=DIRECT_TIMEOUT)
-        try:
-            st.open()
-        except WT.UpstreamError as e:
-            err = RelayError(http=e.http, status=e.status, code=e.code, type=e.type,
-                             message=e.message, reset_at=e.reset_at,
-                             retry_after=e.retry_after, raw=e.raw,
-                             fallbackable=e.fallbackable)
-            errors.append(err)
-            _note_error(model, err, "direct-open")
-            # 红线不变：429/6004 只说明「这个账号的额度没了」，该换的是账号（workmom_guard 干这活），
-            # 绝不拿备用模型顶 —— 换模型等于把同一个上下文丢给另一个模型，上次就是这么搅坏的，
-            # 还会顺手把 k3-1/k3-2 这对同源模型一起烧掉。
-            # 治本：模型「不存在/已下线」同样该降级。以前只认 404，而上游真实返回的是
-            # HTTP 400 + 业务码 11102（service info not found），于是 fallback_models 形同虚设，
-            # hy4-free 下线那次就成了全链路 11102 死循环。现在 11102 与 404 同罪，并落账。
-            if _is_model_missing(err):
-                model_dead(model, err)
-                if model != chain[-1]:
+        # R5：本次会话该钉在哪个号上（没有 / 粘住的号已熔断 → 空，走原来的自由选号）
+        pin = _sticky_pin(sid)
+        st = None
+        pin_retried = False
+        while True:
+            try:
+                st = WT.DirectStream(body, model=model, stream=True,
+                                     timeout=DIRECT_TIMEOUT, pin_uid=pin)
+                st.open()
+                break
+            except WT.UpstreamError as e:
+                err = RelayError(http=e.http, status=e.status, code=e.code, type=e.type,
+                                 message=e.message, reset_at=e.reset_at,
+                                 retry_after=e.retry_after, raw=e.raw,
+                                 fallbackable=e.fallbackable)
+                errors.append(err)
+                _note_error(model, err, "direct-open")
+                # R5 不打脸原则：会话粘性别变成「会话粘死」。
+                # 粘住的号额度耗尽/鉴权失效/被限流时，解绑并把同一个模型用「不钉号」的方式再试一次，
+                # 不让用户因为一个死号连续吃错。
+                if pin and not pin_retried and _pin_failed(err):
+                    pin_retried = True
+                    _boot_log("会话 %s 粘住的号 %s 不可用（http=%s/%s），解绑并改走自由选号"
+                              % (str(sid)[:12], pin[:8], getattr(err, "http", ""),
+                                 (err.message or "")[:60]))
+                    try:
+                        if WM is not None:
+                            WM.session_release(sid)
+                    except Exception:
+                        pass
+                    pin = ""
                     continue
-            raise err
-        except Exception as e:
-            err = RelayError(http=502, code="direct_error", type="api_error",
-                             message="直连上游异常：%s" % str(e)[:200], fallbackable=True)
-            errors.append(err)
-            _note_error(model, err, "direct-open")
-            raise err
+                # 红线不变：429/6004 只说明「这个账号的额度没了」，该换的是账号（workmom_guard 干这活），
+                # 绝不拿备用模型顶 —— 换模型等于把同一个上下文丢给另一个模型，上次就是这么搅坏的，
+                # 还会顺手把 k3-1/k3-2 这对同源模型一起烧掉。
+                # 治本：模型「不存在/已下线」同样该降级。以前只认 404，而上游真实返回的是
+                # HTTP 400 + 业务码 11102（service info not found），于是 fallback_models 形同虚设，
+                # hy4-free 下线那次就成了全链路 11102 死循环。现在 11102 与 404 同罪，并落账。
+                if _is_model_missing(err):
+                    model_dead(model, err)
+                    if model != chain[-1]:
+                        break          # 跳到下一个模型
+                raise err
+            except Exception as e:
+                err = RelayError(http=502, code="direct_error", type="api_error",
+                                 message="直连上游异常：%s" % str(e)[:200], fallbackable=True)
+                errors.append(err)
+                _note_error(model, err, "direct-open")
+                raise err
+        if st is None:
+            continue
+
+        # R5：记录/更新这条会话绑定的号（first=首次绑定 / sticky=粘性命中 /
+        # failover=粘住的号挂了改绑 / hold_repin_off=改绑被配置拒绝）
+        # 注意：pin 在 failover 重试后已清空，所以迁移原因要看 pin_retried，
+        # 不能看 pin，否则会把"改绑"错记成"首次"。
+        if sid:
+            try:
+                real_uid = (getattr(st, "used_uid", "") or pin or _cur_uid() or "")
+                if real_uid and WM is not None:
+                    if pin:
+                        why_bind = "sticky"
+                    elif pin_retried:
+                        why_bind = "failover"
+                    else:
+                        why_bind = "first"
+                    WM.session_bind(sid, real_uid, model=model, reason=why_bind)
+            except Exception:
+                pass
 
         with _DIRECT_LOCK:
             _DIRECT_STAT["last_ttfb_ms"] = int((st.meta or {}).get("ttfb_ms") or 0)
@@ -2013,6 +2237,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, code, obj, extra_headers=None):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # R4：200 且本次请求带了幂等键 → 存下这份响应体，等客户端超时重发时原样还给它
+        if code == 200:
+            _ik = getattr(self, "_idem_key", "")
+            if _ik:
+                _idem_put(_ik, obj, uid=_cur_uid(),
+                          model=str((obj or {}).get("model") or "") if isinstance(obj, dict) else "")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -2248,6 +2478,19 @@ class Handler(BaseHTTPRequestHandler):
             _audit_request(path, req,
                            forced=str(self.headers.get("X-WM-Audit") or "").strip() == "1")
 
+        # R4：幂等键。非流式请求带 Idempotency-Key，10 分钟内重复同一个 key 直接重放上次结果，
+        # 不再打上游扣一次额度。流式（stream=true）不参与——SSE 已经吐出去的东西没法重放。
+        self._idem_key = ""
+        if path in ("/v1/chat/completions", "/chat/completions", "/v1/messages", "/messages",
+                    "/v1/responses", "/responses"):
+            _ik = "" if req.get("stream") else _idem_key_of(self.headers)
+            self._idem_key = _ik
+            if _ik:
+                _hit = _idem_get(_ik)
+                if _hit is not None:
+                    self._bump("idem_replay")
+                    return self._json(200, _hit, {"X-WM-Idempotent-Replay": "1"})
+
         # 手动触发一次「模型体检」：探测当前模型与候选模型是否还活着，已下线就自动回退。
         # 面板按钮、开机脚本、curl 都能调，参数 {"models":[...], "allow_switch":true}
         if path in ("/admin/model_check", "/model_check"):
@@ -2367,7 +2610,8 @@ class Handler(BaseHTTPRequestHandler):
         if TRANSPORT not in ("auto", "direct") or WT is None or RS is None:
             return False, None
         try:
-            st, model = open_direct(oai_req, hdr_model)
+            # R5：把会话身份带进选号，同一对话固定用同一个账号的凭证
+            st, model = open_direct(oai_req, hdr_model, sid=_session_id_of(oai_req, self.headers))
         except RelayError as e:
             # 线路级故障（502/504）在 auto 模式下回落 CDP；语义级故障（429/400/401）如实回
             if TRANSPORT == "auto" and e.fallbackable and e.http in (502, 504):
@@ -2420,7 +2664,10 @@ class Handler(BaseHTTPRequestHandler):
         # CDP 回落通道（老逻辑保留：直连被墙/页面内代理可用时兜底）
         r = run_relay(req, self.headers.get("X-WM-Model"))
         if not r["ok"]:
-            return self._err_json(r["err"], "openai")
+            # R8：直连全挂 + CDP 也不可用 -> 试备用 provider，配了才生效
+            r = _fallback_result(req, r["err"], client_model)
+            if not r["ok"]:
+                return self._err_json(r["err"], "openai")
 
         res = r["res"]
         content = res.get("content") or ""
@@ -2479,7 +2726,9 @@ class Handler(BaseHTTPRequestHandler):
 
         r = run_relay(oai_req, self.headers.get("X-WM-Model"))
         if not r["ok"]:
-            return self._err_json(r["err"], "anthropic")
+            r = _fallback_result(oai_req, r["err"], client_model)
+            if not r["ok"]:
+                return self._err_json(r["err"], "anthropic")
         res, model = r["res"], r["model"]
         _note_usage(model, res.get("usage"), "anthropic")
 
@@ -2510,7 +2759,9 @@ class Handler(BaseHTTPRequestHandler):
 
         r = run_relay(oai_req, self.headers.get("X-WM-Model"))
         if not r["ok"]:
-            return self._err_json(r["err"], "openai")
+            r = _fallback_result(oai_req, r["err"], client_model)
+            if not r["ok"]:
+                return self._err_json(r["err"], "openai")
         res, model = r["res"], r["model"]
         _note_usage(model, res.get("usage"), "responses")
 
@@ -2809,6 +3060,31 @@ def _switch_state():
         out["circuit"] = WM.cb_snapshot()
     except Exception as e:
         out["circuit"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    # 0.8.29 R5：会话粘性现状（谁钉在哪个号上，最近迁过几次）
+    try:
+        out["sessions"] = WM.session_snapshot(20)
+    except Exception as e:
+        out["sessions"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    # 0.8.29 R6：24 小时故障分布（按九分类聚合）
+    try:
+        out["faults"] = WM.fault_stats(24)
+    except Exception as e:
+        out["faults"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    # 0.8.29 R7：本机与上游的时钟偏差（偏差大时 401 会被当成假凭证问题）
+    try:
+        out["clock"] = WT.clock_snapshot() if WT is not None else {}
+    except Exception as e:
+        out["clock"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    # 0.8.29 R4：幂等缓存（存了几个 key、累计挡掉多少次重复请求）
+    try:
+        out["idem"] = _idem_snapshot()
+    except Exception as e:
+        out["idem"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+    # 0.8.29 R8：备用 provider 是否启用、兜过几次（永不回显 api_key）
+    try:
+        out["fallback"] = _FB.snapshot()
+    except Exception as e:
+        out["fallback"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
     try:
         out["fetch"] = dict(getattr(WM, "LAST_FETCH_META", None) or {})
     except Exception:
@@ -2993,6 +3269,11 @@ def main():
     # 重跑自己。必须放在端口检查之前：一旦发现端口被占会 SystemExit(2)，那时候再
     # 想重跳就晚了。
     _boot_reinterpret()
+    try:
+        _IDEM_MOD.set_logger(_boot_log)      # R4：幂等命中的日志走统一启动日志
+    except Exception:
+        pass
+
     # 端口优先级：命令行参数 > config.json 的 relay_port > 18793
     # 之前只认 argv，run_relay.vbs 又写死 18793，导致 config.json 里改了 relay_port 不生效
     if len(sys.argv) > 1:
@@ -3028,6 +3309,14 @@ def main():
               % AUTO_HEAL)
     if AUTO_HEAL != "off":
         threading.Thread(target=_watchdog, name="wm-watchdog", daemon=True).start()
+    # 0.8.29 R1：启动先把上一轮被强杀留下的 .tmp 残留扫掉（只清 .tmp-<pid>- 且 pid 已死的，
+    # 登录位/配置本体一律不碰），免得残留半截文件被误当正文。
+    try:
+        _sw = WM.sweep_stale_tmp()
+        if _sw.get("removed"):
+            _boot_log("[relay] 启动清理陈旧 tmp：%d 个" % _sw["removed"])
+    except Exception as e:
+        _boot_log("[relay] 启动清理 tmp 跳过（%s: %s）" % (type(e).__name__, str(e)[:80]))
     # 0.8.24：登录位哨兵无条件启动 —— 它只读登录位、只写账号备份，与 auto_heal 无关。
     threading.Thread(target=_auth_watch_loop, name="wm-authwatch", daemon=True).start()
     _boot_log("[relay] state: http://127.0.0.1:%d/health  http://127.0.0.1:%d/relay_state"

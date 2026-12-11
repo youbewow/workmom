@@ -46,6 +46,28 @@ def log(msg):
         pass
 
 
+# 长耗时动作的中间进度回调：由面板注入（panel_html 启动时调 set_progress_hook）。
+# 没有面板（命令行/测试）时静默降级成只写日志，绝不因为没 UI 就报错。
+_PROGRESS_HOOK = None
+
+
+def set_progress_hook(fn):
+    """注入中间进度接收器：fn(msg:str, level:str) -> None。传 None 卸载。"""
+    global _PROGRESS_HOOK
+    _PROGRESS_HOOK = fn
+
+
+def _progress(msg, level="info"):
+    log("[progress] %s" % msg)
+    hook = _PROGRESS_HOOK
+    if hook is None:
+        return
+    try:
+        hook(str(msg), level)
+    except Exception:
+        log("进度回调失败\n" + traceback.format_exc())
+
+
 # ---------------------------------------------------------------- 通用小工具
 
 _ENC_MARKS = ("$wbEncrypted", "envelope")
@@ -682,6 +704,27 @@ def do_clear_logout_marker(side=False):
 
 # ---------------------------------------------------------------- 10. 无感登录新号
 
+def _oauth_parts(st):
+    """把 oauth_start() 的返回摊成 (state, url)。
+
+    workmom_core.oauth_start() 定死返回 tuple (state, url)，不是 dict。
+    旧实现按 dict 解析，结果 url 恒为空（浏览器从来不弹）、state 拿到整个 tuple
+    （拿错 state 去轮询，永远 done=False，只能干等 5 分钟超时）——这就是
+    「无感登录点了没反应」的根因。这里对 tuple / list / dict / 单字符串全兼容。
+    """
+    if isinstance(st, dict):
+        state = _pick(st, "state", "id", "authState")
+        url = _pick(st, "url", "link", "authUrl", "auth_url")
+        return str(state or ""), str(url or "")
+    if isinstance(st, (tuple, list)):
+        state = str(st[0]) if len(st) > 0 and st[0] else ""
+        url = str(st[1]) if len(st) > 1 and st[1] else ""
+        return state, url
+    if isinstance(st, str):
+        return st.strip(), ""
+    return "", ""
+
+
 def do_oauth():
     t0 = time.time()
     try:
@@ -689,18 +732,27 @@ def do_oauth():
     except Exception as e:
         log("oauth_start 失败\n" + traceback.format_exc())
         return {"ok": False, "msg": "申请授权链接失败：%s: %s" % (type(e).__name__, e)}
-    state = _pick(st, "state", "id") if isinstance(st, dict) else st
-    url = _pick(st, "url", "link") if isinstance(st, dict) else ""
-    if not state:
-        return {"ok": False, "msg": "oauth_start 没拿到 state：%s" % str(st)[:160]}
-    log("[oauth] state=%s url=%s" % (state, url))
+    state, url = _oauth_parts(st)
+    log("[oauth] oauth_start 原始返回=%r" % (st,))
+    log("[oauth] 解析后 state=%s url=%s" % (state, url))
+    if (not state) or len(state) > 128:
+        return {"ok": False, "msg": "oauth_start 没拿到合法 state：state=%r" % (state[:160],)}
     if url:
         try:
-            WM.open_url(url)
-            log("[oauth] 已在浏览器打开授权页")
+            opened = bool(WM.open_url(url))
         except Exception:
-            log("[oauth] 打开授权页失败\n" + traceback.format_exc())
+            log("[oauth] 打开授权页抛异常\n" + traceback.format_exc())
+            opened = False
+        log("[oauth] open_url 结果=%s" % opened)
+        if opened:
+            _progress("浏览器已打开授权页，等你登录（最多 5 分钟）…", "busy")
+        else:
+            _progress("浏览器没打开，请手动打开：%s" % url, "warn")
+    else:
+        log("[oauth] oauth_start 没给 url，无法自动打开浏览器")
+        _progress("官方没返回授权链接，只能轮询登录态", "warn")
     deadline = time.time() + 300
+    next_tick = time.time() + 45
     last = ""
     while time.time() < deadline:
         time.sleep(3)
@@ -708,16 +760,29 @@ def do_oauth():
             r = WM.oauth_poll_once(state) or {}
         except Exception as e:
             last = "%s: %s" % (type(e).__name__, e)
+            log("[oauth] 轮询异常：%s" % last)
             continue
         done = bool(_pick(r, "done", "ok", "logged_in", "success"))
         err = str(_pick(r, "error", "err") or "")
         if err:
+            log("[oauth] 官方返回错误：%s" % err[:300])
             return {"ok": False, "msg": "登录失败：%s" % err[:200]}
         if done:
+            log("[oauth] 轮询命中 done，耗时 %.1fs" % (time.time() - t0))
             return {"ok": True, "reload": True,
                     "msg": "无感登录完成 · 耗时 %.1fs（已拿到新号登录态）" % (time.time() - t0)}
         last = str(_pick(r, "state", "status", "msg") or "")
-    return {"ok": False, "msg": "授权超时（5 分钟没检测到登录完成）。可以再点一次「无感登录新号」。"}
+        if time.time() >= next_tick:
+            next_tick = time.time() + 45
+            left = int(deadline - time.time())
+            _progress("仍在等授权…（剩 %d 秒%s）" % (left, ("，" + last) if last else ""), "busy")
+    log("[oauth] 授权超时，最后状态=%r url=%s" % (last, url))
+    tip = "授权超时（5 分钟没检测到登录完成）。"
+    if url:
+        tip += "授权链接（可手动打开重试）：%s" % url
+    else:
+        tip += "可以再点一次「+ 无感登录新号」。"
+    return {"ok": False, "msg": tip}
 
 
 # ---------------------------------------------------------------- 11. 配置 / 日志
@@ -1578,3 +1643,62 @@ def relay_disconnect(key="dsh"):
     return {"ok": okall, "reload": False,
             "msg": "%s 断开还原%s：%s" % (t["name"], "成功" if okall else "未完全成功", "；".join(lines)),
             "targets": relay_targets()["targets"]}
+
+# ---------------------------------------------------------------- 11. 登录位快照与一键回滚（0.8.29 R2）
+# 场景：切号把活跃登录位写歪了，WB 掉线要重扫码。有了快照就能一键写回去，
+# 不用求人重登。这里只做「列表 + 回滚」，快照本体由 core 在每次真写回前自动存。
+
+def list_snapshots(limit=20):
+    """列出可回滚的登录位快照（只读，弹层立刻能画）。"""
+    try:
+        snaps = WM.list_snapshots(limit=limit)
+    except Exception as e:
+        log("list_snapshots 失败: %s: %s" % (type(e).__name__, e))
+        snaps = []
+    meta = {}
+    try:
+        meta = _meta() or {}
+    except Exception:
+        meta = {}
+    rows = []
+    for s in snaps:
+        rows.append([
+            s.get("at_text") or "-",
+            name_of(s.get("uid") or "", meta) if s.get("uid") else "-",
+            "%d" % int(s.get("size") or 0),
+            s.get("tag") or "-",
+            "可用" if s.get("usable") else "残缺",
+            s.get("id") or "-",
+        ])
+    note = ("快照在每次真实切号写回前自动存（data/snapshots），覆盖前还会再存一份。"
+            "一键回滚 = 把选中的那份原字节写回活跃登录位，写完即刻核对指纹。")
+    return _table("登录位快照（%d 份）" % len(rows), note,
+                  [_col("at", "时间", 150, "left"), _col("who", "账号", 130, "left"),
+                   _col("size", "字节", 80), _col("tag", "来源", 110, "left"),
+                   _col("usable", "状态", 70), _col("id", "快照 ID", 260, "left")],
+                  rows, summary="共 %d 份可回滚快照" % len(rows), raw=snaps)
+
+
+def do_rollback(snap_id=""):
+    """一键回滚：把最近一份（或指定）快照原样写回活跃登录位。"""
+    t0 = time.time()
+    try:
+        res = WM.rollback_auth(snap_id or "", verify=True)
+    except Exception as e:
+        log("rollback 抛异常\n" + traceback.format_exc())
+        return {"ok": False, "msg": "回滚失败：%s: %s" % (type(e).__name__, e)}
+    ok = bool(res.get("ok"))
+    msg = str(res.get("msg") or ("回滚完成" if ok else "回滚失败"))
+    msg += " · 耗时 %.1fs" % (time.time() - t0)
+    rows = [
+        ["使用快照", res.get("snap") or "-"],
+        ["账号", (res.get("uid") or "-")[:12]],
+        ["写入字节", "%s" % (res.get("bytes") or 0)],
+        ["写入后指纹", res.get("fp") or "-"],
+        ["结论", "指纹一致，登录位已是快照内容" if ok else "指纹不一致/未写入，看面板日志"],
+    ]
+    # 回滚只是把文件写对了；WB 页面里还是旧登录态，要刷新才生效 → reload=True
+    return {"ok": ok, "msg": msg, "reload": True,
+            "payload": _table("登录位回滚", "回滚后需要刷新 WB 页面才真正生效（面板会自动触发刷新）",
+                              [_col("k", "项", 120, "left"), _col("v", "值", 520, "left")],
+                              rows, summary=msg, raw=res)}

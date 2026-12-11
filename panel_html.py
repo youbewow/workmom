@@ -33,7 +33,7 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
-VERSION = "0.8.28"
+VERSION = "0.8.29"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -1072,6 +1072,43 @@ class Api(object):
     def oauth(self):
         return self._act("oauth", A.do_oauth, "申请授权链接，等你在浏览器里登录…")
 
+    # ---- 登录位快照 / 一键回滚（0.8.29 R2）----
+    def snapshots(self):
+        return self._sync(lambda: A.list_snapshots(20))
+
+    def rollback(self, snap_id=""):
+        return self._act("rollback", lambda: A.do_rollback(snap_id or ""),
+                         "正在把登录位回滚到可用快照…")
+
+    # ---- 稳定性汇总（0.8.29 R5/R6/R7）----
+    def stability(self):
+        """会话粘性 + 故障分布 + 时钟偏差，一次同步拿全。单项失败不影响其它项。"""
+        def _one(fn, default):
+            try:
+                return fn()
+            except Exception as e:
+                return {"error": "%s: %s" % (type(e).__name__, str(e)[:120]), "_default": default}
+        out = {}
+        out["sessions"] = _one(lambda: WM.session_snapshot(12), {})
+        out["faults"] = _one(lambda: WM.fault_stats(24), {})
+        try:
+            import wm_transport as _WT
+            out["clock"] = _one(_WT.clock_snapshot, {})
+        except Exception as e:
+            out["clock"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+        # 0.8.29 R4/R8：幂等缓存与备用 provider（面板上要能看见有没有在生效）
+        try:
+            import wm_idem as _IDEM
+            out["idem"] = _one(_IDEM.snapshot, {})
+        except Exception as e:
+            out["idem"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+        try:
+            import wm_fallback as _FB2
+            out["fallback"] = _one(_FB2.snapshot, {})
+        except Exception as e:
+            out["fallback"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+        return out
+
     # ---- 配置读写（省钱模型 / 巡检 / 保活）----
     def get_config(self):
         return self._sync(A.get_config)
@@ -1309,6 +1346,17 @@ def main():
     import webview
 
     api = Api()
+
+    # 长耗时动作（无感登录轮询等）的中间进度通道：动作层只能写日志，页面看不到，
+    # 用户就会以为「点了没反应」。这里把进度推成 notice 消息，页面直接显示在状态栏。
+    if A is not None:
+        try:
+            A.set_progress_hook(lambda m, lv="info": push_to_front(
+                {"type": "notice", "msg": str(m), "level": str(lv or "info")}))
+            log("[boot] 动作层进度通道已接通")
+        except Exception:
+            log("[boot] 动作层进度通道接通失败\n" + traceback.format_exc())
+
     x, y, w, h = load_geom()
     log("[boot] 保存的窗口几何 x=%s y=%s w=%s h=%s" % (x, y, w, h))
     # x/y 为 -1 表示"没存过"，改成具体居中坐标：把 -1 交给 WinForms 会导致

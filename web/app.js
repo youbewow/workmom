@@ -100,6 +100,12 @@ window.__push = function (payload) {
       setStatus("✔ 已刷新 " + (s.fetched_at || "") + " · 账号 " +
                 ((s.rows || []).length) + " 个 · 模型 " +
                 ((s.models || []).length) + " 个", "ok");
+    } else if (payload.type === "notice") {
+      // 长耗时动作的中间进度（如无感登录轮询）。不进 toast 栈，只写状态栏 + 日志，
+      // 免得刷屏；保证用户能看见「确实在跑」而不是点了没反应。
+      var lv = payload.level === "warn" || payload.level === "err" ? payload.level : "warn";
+      setStatus(String(payload.msg || ""), lv);
+      pushLog("[进度] " + String(payload.msg || ""));
     } else if (payload.type === "action") {
       // 批2：后台动作的结果回来了
       ACT = false;
@@ -210,6 +216,116 @@ function render(s) {
 
   $("foot-info").textContent = s.foot || "";
   if (s.stale_note) toast(s.stale_note, "warn", 8000);
+  loadStability(false);
+}
+
+/* ------------------------------------------------ 稳定性（0.8.29 R5/R6/R7） */
+// 会话粘性 / 故障九分类 / 时钟偏差：这三样是"稳不稳"的现场证据。
+// 单独拉一次而不是塞进主快照，主刷新是 3 秒一轮，塞进去只会拖慢它。
+var STAB_AT = 0, STAB_BUSY = false;
+
+function loadStability(force) {
+  var now = Date.now();
+  if (!force && (STAB_BUSY || now - STAB_AT < 30000)) return;
+  if (!API || !API.stability) return;
+  STAB_BUSY = true;
+  STAB_AT = now;
+  API.stability().then(function (d) {
+    STAB_BUSY = false;
+    renderStability(d || {});
+  }).catch(function (e) {
+    STAB_BUSY = false;
+    renderStability({ error: String(e) });
+  });
+}
+
+function stabRow(name, val, kind) {
+  return '<tr><td class="c-muted">' + name + "</td><td class='" + (kind || "") + "'>" +
+         cellText(val) + "</td></tr>";
+}
+
+function renderStability(d) {
+  var body = $("stab-body");
+  if (!body) return;
+  var h = [];
+  if (d.error) {
+    body.innerHTML = stabRow("整体", "取不到：" + d.error, "c-red");
+    return;
+  }
+  // R5 会话粘性
+  var ss = d.sessions || {};
+  if (ss.error) {
+    h.push(stabRow("会话粘性", "读失败：" + ss.error, "c-red"));
+  } else {
+    var on = ss.on !== false;
+    h.push(stabRow("会话粘性", on ? ("开 · TTL " + cellText(ss.ttl) + " 秒 · 已钉 "
+           + cellText(ss.count) + " 条会话") : "关", on ? "c-green" : "c-muted"));
+    var mv = (ss.moves || []).slice(-3).reverse();
+    if (mv.length) {
+      h.push(stabRow("最近迁移", mv.map(function (m) {
+        return (m.frm || "?") + "→" + (m.to || "?") + "(" + (m.reason || "?") + ")";
+      }).join("；")));
+    }
+  }
+  // R6 故障分布
+  var fs = d.faults || {};
+  if (fs.error) {
+    h.push(stabRow("故障分布", "读失败：" + fs.error, "c-red"));
+  } else {
+    var rows = fs.rows || [];
+    if (!rows.length) {
+      h.push(stabRow("故障(24h)", "无记录（干净）", "c-green"));
+    } else {
+      var parts = rows.slice(0, 5).map(function (r) { return r.name + " " + r.count; });
+      var bad = rows.some(function (r) {
+        return r.kind === "auth" || r.kind === "quota" || r.kind === "model_gone";
+      });
+      h.push(stabRow("故障(" + cellText(fs.hours) + "h)",
+                     "共 " + cellText(fs.total) + " 次 · " + parts.join(" · "),
+                     bad ? "c-yellow" : "c-green"));
+    }
+  }
+  // R7 时钟偏差（offset 正数 = 本机慢，负数 = 本机快）
+  var ck = d.clock || {};
+  if (ck.error) {
+    h.push(stabRow("时钟偏差", "读失败：" + ck.error, "c-red"));
+  } else if (!ck.checked_at) {
+    h.push(stabRow("时钟偏差", "还没采到上游时间（等下一条请求）", "c-muted"));
+  } else {
+    var off = Math.round((ck.offset || 0) * 10) / 10;
+    var warn = !!ck.warn;
+    var when = new Date((ck.checked_at || 0) * 1000);
+    h.push(stabRow("时钟偏差",
+                   (warn ? "超阈值" : "正常") + " · 本机" + (off > 0 ? "慢 " : "快 ") +
+                   Math.abs(off) + " 秒 · 采样 " + cellText(ck.n) + " 次 · 最近 " +
+                   when.toLocaleTimeString(),
+                   warn ? "c-red" : "c-green"));
+  }
+  // R4 幂等缓存（客户端带 Idempotency-Key 时挡掉重复扣额度）
+  var idem = d.idem || {};
+  if (idem.error) {
+    h.push(stabRow("幂等缓存", "读失败：" + idem.error, "c-red"));
+  } else {
+    var reps = idem.replays || 0;
+    h.push(stabRow("幂等缓存",
+                   "TTL " + cellText(idem.ttl) + " 秒 · 在存 " + cellText(idem.keys) +
+                   " 条 · 已挡下重复请求 " + reps + " 次",
+                   reps > 0 ? "c-green" : "c-muted"));
+  }
+  // R8 备用 provider（账号池全挂时的最后一条路）
+  var fb = d.fallback || {};
+  if (fb.error) {
+    h.push(stabRow("备用通道", "读失败：" + fb.error, "c-red"));
+  } else if (!fb.enabled) {
+    h.push(stabRow("备用通道", "未启用（" + cellText(fb.why) + "）", "c-muted"));
+  } else {
+    var okN = fb.ok || 0, failN = fb.fail || 0;
+    h.push(stabRow("备用通道",
+                   "已启用 · " + cellText(fb.host) + " · " + cellText(fb.model) +
+                   " · 成功 " + okN + " / 失败 " + failN,
+                   failN > okN ? "c-yellow" : (okN > 0 ? "c-green" : "c-muted")));
+  }
+  body.innerHTML = h.join("");
 }
 
 function setStat(id, val, kind) {
@@ -680,12 +796,14 @@ var ACTIONS = {
   restart_wb:     { label: "重启 WorkBuddy", fn: function () { return API.restart_wb(); } },
   clear_logout_marker: { label: "清登出标记", fn: function () { return API.clear_logout_marker(); } },
   oauth:          { label: "无感登录新号",   fn: function () { return API.oauth(); } },
+  rollback:       { label: "回到上一个可用登录位", fn: function () { return API.rollback(""); } },
   // 积分汇总要现扫账号库+拉积分（十几秒），必须走后台线程，否则同步调用会卡住整个界面
   credit_summary: { label: "积分汇总",       fn: function () { return API.credit_summary(); } }
 };
 
 /* 只读报表：同步返回，直接开弹窗 */
 var SYNCS = {
+  snapshots:      { label: "登录位快照",   fn: function () { return API.snapshots(); } },
   models:         { label: "模型清单",     fn: function () { return API.models_list(); } },
   credit_daily:   { label: "每日积分消耗", fn: function () { return API.credit_daily(7); } },
   token_stats:    { label: "Token 用量",   fn: function () { return API.token_stats(30); } },
@@ -788,7 +906,8 @@ var NEED_CONFIRM = {
   cat_claim:      "会给每个号领喵喵到站的奖励，没到站的号会跳过。",
   keepchat:       "会给每个号真发一条保活消息，耗额度，慢的话几分钟。",
   restart_wb:     "会重启 WorkBuddy 本体，重启期间面板取不到数，20~90 秒。",
-  sweep_hard:     "硬探额度会忽略失败节流，把每个模型都真打一遍，慢且费额度。"
+  sweep_hard:     "硬探额度会忽略失败节流，把每个模型都真打一遍，慢且费额度。",
+  rollback:       "会把最近一份登录位快照原样写回活跃登录位（覆盖当前登录文件），写完自动刷新 WorkBuddy。"
 };
 
 function askConfirm(key) {

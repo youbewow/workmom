@@ -10,6 +10,41 @@ AIGC:
 ---
 
 ﻿# 更新记录
+## 0.8.29 — 2026-12-11
+
+**更稳九项落地 + 无感登录「点了没反应」修复**
+
+一、无感登录点了没反应
+- 现象：面板点「无感登录」，浏览器不弹、界面也没任何提示，等一阵像白点。
+- 根因：`panel_actions.do_oauth()` 把 `WM.oauth_start()` 返回的 `(state, url)` 元组整个当成 state，URL 取到空串——浏览器自然打不开，轮询用的 state 也是错的，只能等超时；期间界面没有任何进度，用户看到的就是「没反应」。
+- 修法：新增 `_oauth_parts()` 兼容 tuple / list / dict / 字符串 / None，按位置正确取 `state` 与 `url`，URL 为空明确报错；轮询改用正确 state，最长 300 秒，每 45 秒往状态栏和日志推进度；超时把授权链接一并给出，可直接点。
+- 补长耗时动作的可见反馈：`panel_actions.set_progress_hook()`，`panel_html` 接到前端 `notice` 通道，状态栏显示进度、不刷 toast。
+
+二、更稳（R1–R9）
+- **R1 原子写与强杀残留**：`_atomic_write()` 已是 tmp+fsync+`os.replace` 带 Windows 瞬时错误码指数退避；新增 `sweep_stale_tmp()`，只清名字带 `.tmp-<pid>-`、mtime 超 10 分钟、pid 已死的残留，递归扫 `data/` 与登录位目录，`.info` / `.json` 本体一律不碰；`server.main()` 启动跑一次。
+- **R2 快照与一键回滚**：`data/snapshots` 存 `auth.info + meta.json`，切号前自动留 `before_switch` 快照；`list_snapshots()` / `rollback_auth()`，回滚前先把当前状态再存一份，回读 sha1 校验；面板加「登录位快照」「回到上一个可用登录位」。
+- **R3 熔断按错误码分级**：新增 `cb_rate_sec=5` 短冷却——429 固定短冷却且**不累** streak，401/403 仍走 `fatal` 长静默，其余失败保留指数退避+抖动（没有倒退成固定 100 秒）；窗口内失败率 ≥50%（至少 10 次）也开闸。`cb_state()` 增 `open_kind/last_code/rate_hits/fail_rate`。
+- **R4 幂等键**：独立模块 `wm_idem.py`，支持 `Idempotency-Key` / `X-Idempotency-Key` / `X-Idem-Key`；只缓存非流式成功响应，错误体不缓存，TTL 600 秒，上限 200 按最旧淘汰一半；重放带 `X-WM-Idempotent-Replay: 1`。
+- **R5 会话粘性**：`sessions.json` 维护 `session_id -> uid`，TTL 默认 3600 秒；会话 ID 取 header（`X-WM-Session` / `X-Session-Id` / `X-Conversation-Id` 等）或 body `metadata`，兜底用消息指纹；粘住的号挂了（quota/401/403/429）才解绑重选，`session_repin_on_failover=0` 可拒绝迁移；`wm_transport._TokenManager.get_for()` 支持按 uid 取凭证，`DirectStream(pin_uid=...)` 真钉号。
+- **R6 故障九分类**：`classify_fault()` 分 quota / rate / auth / clock / model_gone / network / upstream5xx / timeout / client，落 `faults.json` 环形日志；`/health` 出 `faults`。
+- **R7 时钟漂移**：采上游 `Date` 头平滑算偏移，超 120 秒告警；`_TokenManager` 过期判断改用 `server_now()`；401/403 遇上时钟不准不再按 auth 长静默（防系统时间漂移把所有号误封），`cb_state()` 暴露 `clock_fault_at`。
+- **R8 备用 provider**：`wm_fallback.py`，需配 `fallback_base_url + fallback_api_key` 才启用；只在账号直连与 CDP 全挂后兜底，支持模型映射，不写主熔断台账、不回显 api_key；调用方请求本身有错（400 类）不兜。
+- **R9 同档穷举**：`_pick_direct_uid()` 支持 `max_try / skip / want`，`direct_pick_max_try=0` 表示覆盖全池，不再出现「第 6 个账号永远没机会」；模型刷新探活失败后带 skip 集合再试。
+- 观测：`/health` 新增 `sessions / faults / clock / idem / fallback`，单项失败不影响整体；面板新增「稳定性」区块，30 秒节流拉取并着色。
+
+三、验证（跑过的数，不是「应该能过」）
+- `tests/verify_r1_r4_r8_stability.py`：**41 项全绿**（幂等命中 / 错误体不存 / 非 dict 不存 / TTL / 淘汰；tmp 清理四判据 + 递归 + 不碰正文；备用 provider 未配置不发包 / 模型映射 / 成功归一化 / 400 不兜 / 上游报错不抛 / 端口不通不抛）
+- `tests/verify_r2_r3_stability.py`：全绿
+- `tests/verify_r5_r9_stability.py`：全绿
+- `pytest` 裸跑：**23 passed**（`pytest.ini` 固定 `--basetemp=.pytest_tmp`，避开 `%TEMP%\pytest-current` 的 WinError 5 收尾报错；`tests/conftest.py` 新增 `pytest_sessionstart` basetemp 自愈——上次跑崩留下的 `*_current` 目录符号链接在 Windows 上删不掉时，自动换带时间戳的新 basetemp，避免「一条用例都没跑就 2 errors」被误读成代码坏了）
+- `compileall`：全部通过
+
+四、上线与实机验证（本次重启后的实测）
+- 旧进程（13:03 启动）跑的是 0.8.28 老代码：停掉 `panel_html.py` PID 15064、`server.py` PID 15200 后按 `run_relay.vbs` 静默重启。
+- 新版：`server.py` PID 21004、面板 `pythonw` PID 1252，面板标题 `workmom · 账号面板 0.8.29`，窗口可见未最小化（484,200–1764,1008），日志有「前端资源版本戳已是 v0.8.29」「动作层进度通道已接通」。
+- `GET http://127.0.0.1:18793/health` 实测：`switch.sessions={ttl:3600,on:true,count:0}`、`switch.faults={hours:24,total:0}`、`switch.clock={offset:0,skew:0,warn:false}`、`switch.idem={ttl:600,keys:0,replays:0}`、`switch.fallback={enabled:false,why:"未配置 fallback_base_url"}`；观测字段挂在该面板已有的 `switch` 汇总下，不在 health 顶层。
+- 无感登录链路实机打桩：`_oauth_parts` 六种入参全过；`do_oauth()` 正确解出 `state=ST-LIVE`、`url=…state=ST-LIVE`、调用 `open_url`、进度下发、轮询命中 done 返回 `reload=True`。
+
 ## 0.8.28 — 2026-12-11
 
 **测试地基：先把「跑一次就烧额度」的雷排掉，再把围栏行为固化成断言**

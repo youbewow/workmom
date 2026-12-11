@@ -1249,11 +1249,19 @@ def probe_models(models, workers=2, timeout=12):
     return out
 
 
-def _pick_direct_uid(max_try=5, skip_current=None):
+def _pick_direct_uid(max_try=None, skip_current=None, skip=None, want=None):
     """挑一个能用备份凭证换到 token 的账号（不依赖 WorkBuddy 当前是否登录）。
 
     0.7.1：默认跳过当前登录账号 —— 探活不该拿正在跑业务的号去打，只有备份号全废了
     才退一步用当前号，避免把主登录会话打成风控。
+
+    0.8.29 R9（借 new-api #2367 的教训）：
+      - 以前 `max_try=5` 是硬编码，池里第 6 个及以后的号永远没机会被试 ——
+        一旦前 5 个都是死号，功能就直接判定「没有可用账号」，明明后面还有活号。
+        现在由 config `direct_pick_max_try` 控制，0（默认）= 覆盖全池；
+      - skip 集合：本轮已经试失败过的 uid 直接跳过，不做同档重复劳动；
+      - want：会话粘性（R5）指定的首选 uid，若在池里且可用就先试它；
+      - 最后把逐号尝试结果写日志，面板能看出「穷举了几个才找到」。
     """
     try:
         accs = WM.list_accounts() or []
@@ -1264,23 +1272,42 @@ def _pick_direct_uid(max_try=5, skip_current=None):
             skip_current = WM.cfg().get("probe_avoid_current", True) is not False
         except Exception:
             skip_current = True
+    if max_try is None:
+        try:
+            max_try = int(WM.cfg().get("direct_pick_max_try") or 0)
+        except Exception:
+            max_try = 0
+    skip = set(str(x) for x in (skip or []) if x)
     pool = [a for a in accs if str((a or {}).get("uid") or "")]
     if skip_current:
         backups = [a for a in pool if not (a or {}).get("is_current")]
         pool = backups or pool
-    err = ""
-    for a in pool[:max(1, int(max_try))]:
+    # 粘性优先：会话原绑定的号排到最前面，但不改变「跳不跳当前号」的既有语义
+    want = str(want or "")
+    if want:
+        pool.sort(key=lambda a: 0 if str((a or {}).get("uid") or "") == want else 1)
+    limit = len(pool) if int(max_try) <= 0 else max(1, int(max_try))
+    tried, last_err = [], ""
+    for a in pool[:limit]:
         uid = str((a or {}).get("uid") or "")
-        if not uid:
+        if not uid or uid in skip:
             continue
+        tried.append(uid)
         try:
             ok, tok, e = WM.ensure_fresh_token(uid)
         except Exception as ex:
             ok, tok, e = False, "", "%s: %s" % (type(ex).__name__, str(ex)[:60])
         if ok and tok:
+            if len(tried) > 1:
+                _log("直连选号：穷举 %d 个账号才拿到可用凭证（最后一个 %s）"
+                     % (len(tried), uid[:8]))
             return uid, tok, ""
-        err = e or "无 token"
-    return "", "", err or "备份账号里没有能用的凭证"
+        last_err = e or "无 token"
+    if tried:
+        _log("直连选号：%d 个账号都换不到凭证（上限 %d/%d），最后一个错误：%s"
+             % (len(tried), limit, len(pool), (last_err or "")[:80]))
+    return "", "", last_err or "备份账号里没有能用的凭证"
+
 
 
 def _probe_one_direct(tok, uid, model, timeout=20):
@@ -1459,7 +1486,21 @@ def refresh_models(apply=True, probe=True, keep_unknown=True, timeout=12, worker
 
         if seed.get("alive") is None:
             # 反代探活不通（多半是 WorkBuddy 当前没登录）：改用备份账号凭证直连官方
+            # R9：不再死盯前 5 个号。第一轮按池子全量挑；凭证换不到就把它记进 skip，第二轮再排一遍，
+            # 这样第 6 个及以后的号也有机会，不会像 new-api #2367 那样 5 次用完就全败。
             duid, dtok, derr = _pick_direct_uid()
+            _skip = set()
+            if duid:
+                _skip.add(duid)
+            _round = 1
+            while not (duid and dtok) and _round < 2:
+                _round += 1
+                _log("刷新模型：第 %d 轮挑备份账号（上一轮已跳过 %d 个）" % (_round, len(_skip)))
+                duid, dtok, derr = _pick_direct_uid(skip=_skip)
+                if duid:
+                    _skip.add(duid)
+            _log("刷新模型：备份账号选号结束，试了 %d 个号，结果=%s"
+                 % (len(_skip), (duid[:8] if duid else ("全失败：" + (derr or "")[:60]))))
             if duid and dtok:
                 h2 = probe_models_direct(cands, duid, dtok, workers=workers, timeout=max(12, timeout))
                 got = [m for m, r in h2.items() if r.get("alive") is not None]
