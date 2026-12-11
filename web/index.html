@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>workmom · 账号面板</title>
-<link rel="stylesheet" href="style.css?v=0.9.1">
+<link rel="stylesheet" href="style.css?v=0.9.2">
 </head>
 <body>
 
@@ -53,6 +53,7 @@
         <button class="mi" data-act="log">面板日志</button>
       </div>
     </div>
+    <button id="btn-collapse" class="btn collapse" title="一键收起：只留这条工具栏，再点一次原地展开">收起</button>
     <button id="btn-top" class="btn" title="窗口置顶">置顶</button>
     <!-- 0.8.6：旧 Tk 面板入口下线（新旧不再并存，避免同号两边同时探活 / 双框体）。
          dashboard.py 文件本体保留可随时回退：需要时直接跑 run_panel.vbs 即可，
@@ -179,6 +180,6 @@
 
 <div id="toast-wrap" class="toast-wrap"></div>
 
-<script src="app.js?v=0.9.1"></script>
+<script src="app.js?v=0.9.2"></script>
 </body>
 </html>

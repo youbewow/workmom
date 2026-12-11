@@ -37,7 +37,7 @@ INDEX_HTML = os.path.join(WEBDIR, "index.html")
 ICON_FILE = os.path.join(BASE, "assets", "workmom_panel.ico")
 APP_USER_MODEL_ID = "Workmom.Panel"
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -831,6 +831,49 @@ def _win32_topmost(on):
     return hwnd
 
 
+# 0.9.2：一键收起（窗口卷成一条标题栏）
+_COLLAPSE = {"on": False, "rect": None}
+
+
+def _win32_rect(hwnd):
+    import ctypes
+    from ctypes import wintypes
+    r = wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r)):
+        raise RuntimeError("GetWindowRect 返回失败")
+    return int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top)
+
+
+def _win32_client(hwnd):
+    """客户区尺寸：窗口外框高 - 客户区高 = 标题栏+边框，收起时要减掉它。"""
+    import ctypes
+    from ctypes import wintypes
+    r = wintypes.RECT()
+    if not ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(r)):
+        raise RuntimeError("GetClientRect 返回失败")
+    return int(r.right - r.left), int(r.bottom - r.top)
+
+
+def _win32_move(x, y, w, h):
+    """直接改窗口矩形：不挤 GUI 队列，也不经过 pywebview 的属性 setter（那会撞桥）。"""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                    ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    hwnd = _panel_hwnd()
+    if not hwnd:
+        raise RuntimeError("没找到面板窗口句柄")
+    SWP_NOZORDER, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0004, 0x0010, 0x0040
+    ok = user32.SetWindowPos(hwnd, 0, int(x), int(y), int(w), int(h),
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+    if not ok:
+        raise RuntimeError("SetWindowPos 返回失败")
+    return hwnd
+
+
 # ---------------------------------------------------------------------------
 # js_api
 # ---------------------------------------------------------------------------
@@ -1178,6 +1221,56 @@ class Api(object):
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True, "on_top": on, "msg": "已置顶" if on else "已取消置顶"}
 
+    # ---- 一键收起：窗口卷成一条标题栏，再点一次原地还原 ----
+    def set_collapsed(self, on=True, bar_h=46):
+        """bar_h 是收起后留给网页的可视高度（顶栏高），外框会自动加回标题栏+边框。"""
+        on = bool(on)
+        try:
+            bar_h = max(40, min(200, int(bar_h or 46)))
+        except Exception:
+            bar_h = 46
+        try:
+            hwnd = _panel_hwnd()
+            if not hwnd:
+                return {"ok": False, "error": "没找到面板窗口句柄"}
+            if on:
+                if not _COLLAPSE.get("on"):
+                    _COLLAPSE["rect"] = _win32_rect(hwnd)
+                x, y, w, h0 = _COLLAPSE["rect"]
+                _cw, ch0 = _win32_client(hwnd)
+                nc_h = max(0, h0 - ch0)
+                target = bar_h + nc_h
+                _win32_move(x, y, w, target)
+                real = _win32_rect(hwnd)
+                _c2, ch2 = _win32_client(hwnd)
+                _COLLAPSE["on"] = True
+                log("[collapse] 收起 目标外框高=%d(可视%d+边框%d) 实际=%d 客户区=%d"
+                    % (target, bar_h, nc_h, real[3], ch2))
+                limited = abs(real[3] - target) > 2
+                return {"ok": True, "collapsed": True, "bar_h": bar_h,
+                        "win_h": real[3], "client_h": ch2, "limited": limited}
+            rect = _COLLAPSE.get("rect")
+            _COLLAPSE["on"] = False
+            _COLLAPSE["rect"] = None
+            if not rect:
+                # 没记录过展开尺寸（比如面板重启后先点了展开）：按保存的几何兜底
+                gx, gy, gw, gh = load_geom()
+                sw, sh = _screen_size()
+                gx = gx if gx >= 0 else max(20, (sw - gw) // 2)
+                gy = gy if gy >= 0 else max(20, (sh - gh) // 3)
+                rect = (gx, gy, min(gw, max(1000, sw - 80)), min(gh, max(600, sh - 100)))
+            x, y, w, h = rect
+            _win32_move(x, y, w, h)
+            log("[collapse] 展开 -> %dx%d @%d,%d" % (w, h, x, y))
+            return {"ok": True, "collapsed": False, "w": w, "h": h}
+        except Exception as e:
+            log("[collapse] 失败\n" + traceback.format_exc())
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    def collapse_state(self):
+        return {"ok": True, "collapsed": bool(_COLLAPSE.get("on")),
+                "rect": list(_COLLAPSE.get("rect") or [])}
+
     # ---- 打开旧面板（回退通道）----
     def open_old_panel(self):
         try:
@@ -1385,7 +1478,7 @@ def main():
         url=INDEX_HTML,
         js_api=api,
         width=w, height=h, x=x, y=y,
-        min_size=(1000, 600),
+        min_size=(1000, 60),   # 0.9.2：高度下限放到 60，收起才能卷成一条工具栏（原来 600 会把收起顶回去）
         resizable=True,
         background_color="#f4f5f7",
         text_select=False,

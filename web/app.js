@@ -885,6 +885,45 @@ function syncTopBtn() {
   b.classList.toggle("on", !!FLAGS.on_top);
 }
 
+/* ---------------------------------------------- 一键收起（0.9.2）
+   点一下把窗口卷成一条工具栏（后端 Win32 改窗口矩形），再点一下原地还原；
+   只动窗口尺寸和 body 的 class，不碰数据、不碰后台守护。 */
+var COLLAPSED = false;
+
+function syncCollapseBtn() {
+  var b = $("btn-collapse");
+  if (!b) return;
+  b.textContent = COLLAPSED ? "展开" : "收起";
+  b.classList.toggle("on", COLLAPSED);
+  b.title = COLLAPSED ? "展开面板：恢复原来的大小和位置" : "一键收起：只留这条工具栏，再点一次原地展开";
+}
+
+function setCollapsed(want) {
+  if (!API || !API.set_collapsed) { toast("收起失败：后端还没就绪", "err", 6000); return; }
+  var wantOn = !!want;
+  API.set_collapsed(wantOn, 46).then(function (res) {
+    if (res && res.ok) {
+      COLLAPSED = !!res.collapsed;
+      document.body.classList.toggle("collapsed", COLLAPSED);
+      syncCollapseBtn();
+      if (COLLAPSED) {
+        setStatus("面板已收起（点「展开」还原）", "");
+        if (res.limited) toast("窗口最小尺寸限制住了，收起只有 " + res.win_h + "px", "warn", 6000);
+      } else { setStatus("面板已展开", "ok"); if (typeof relayoutSoon === "function") relayoutSoon(); }
+    } else {
+      toast("收起失败：" + ((res && res.error) || "不支持"), "err", 7000);
+    }
+  }).catch(function (e) {
+    toast("收起失败：" + e, "err", 7000);
+  });
+}
+
+(function () {
+  var b = $("btn-collapse");
+  if (b) b.addEventListener("click", function () { setCollapsed(!COLLAPSED); });
+  syncCollapseBtn();
+})();
+
 function setActionUI(on) {
   var items = document.querySelectorAll("#more-menu .mi");
   for (var i = 0; i < items.length; i++) items[i].disabled = !!on;

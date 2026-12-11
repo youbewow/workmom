@@ -487,3 +487,14 @@ table.grid thead th .col-grip::after {
 table.grid thead th:hover .col-grip::after,
 table.grid thead th.gripping .col-grip::after { background: var(--accent); }
 table.grid thead th.gripping { background: #dfe3ec; color: var(--fg); }
+
+/* ============================ 0.9.2 一键收起 ============================
+   收起后只留顶栏那一条：隐藏统计卡片 / 表格区 / 分割条 / 状态栏，
+   高度由后端把窗口矩形改成 56px，前端只负责把内容藏干净。 */
+body.collapsed { overflow: hidden; }
+body.collapsed > *:not(.topbar) { display: none !important; }
+body.collapsed .topbar { height: 46px; padding-top: 0; padding-bottom: 0; }
+body.collapsed .topmid { flex: 1 1 auto; }
+body.collapsed .topmid .model { display: none; }
+.btn.collapse { min-width: 56px; }
+.btn.collapse.on { background: var(--accent); border-color: var(--accent); color: #fff; }
