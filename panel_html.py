@@ -32,8 +32,11 @@ LOG_FILE = os.path.join(LOGDIR, "panel_html.log")
 GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
+# 0.8.31：面板窗口/任务栏图标（此前 winforms 后端回落到 pythonw.exe 自带的 Python 图标）
+ICON_FILE = os.path.join(BASE, "assets", "workmom_panel.ico")
+APP_USER_MODEL_ID = "Workmom.Panel"
 
-VERSION = "0.8.30"
+VERSION = "0.8.31"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -1439,9 +1442,29 @@ def main():
             log("[boot] CDP 远程调试端口已开: %s" % _CDP_PORT)
         except Exception:
             log("[boot] CDP 端口设置失败\n" + traceback.format_exc())
+
+    # 0.8.31：任务栏图标
+    #   1) SetCurrentProcessExplicitAppUserModelID 给本进程一个独立身份，否则
+    #      Windows 会把任务栏按钮归并到 pythonw.exe 分组、沿用它的 Python 图标；
+    #   2) pywebview winforms 后端读 _state['icon']，start(icon=...) 会赋给 Form.Icon
+    #      （WM_SETICON），窗口和任务栏按钮同时生效。
+    _start_kwargs = {}
+    if os.path.isfile(ICON_FILE):
+        try:
+            import ctypes as _ct
+            _ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+            log("[boot] AppUserModelID 已设为 %s" % APP_USER_MODEL_ID)
+        except Exception:
+            log("[boot] AppUserModelID 设置失败（不影响启动）\n" + traceback.format_exc())
+        _start_kwargs["icon"] = ICON_FILE
+        log("[boot] 窗口图标使用 %s" % ICON_FILE)
+    else:
+        log("[boot] 未找到图标文件 %s，沿用默认 Python 图标" % ICON_FILE)
+
     try:
         webview.start(gui="edgechromium", debug=debug,
-                      private_mode=False, storage_path=WEBVIEW_DATA)
+                      private_mode=False, storage_path=WEBVIEW_DATA,
+                      **_start_kwargs)
     except Exception:
         log("[boot] ✘ webview.start 失败\n" + traceback.format_exc())
         raise
