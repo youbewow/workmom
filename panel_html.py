@@ -37,7 +37,10 @@ INDEX_HTML = os.path.join(WEBDIR, "index.html")
 ICON_FILE = os.path.join(BASE, "assets", "workmom_panel.ico")
 APP_USER_MODEL_ID = "Workmom.Panel"
 
-VERSION = "0.9.4"
+VERSION = "0.9.6"
+
+# 0.9.6：方案A 双认证目录适配（WorkBuddy 5.13.1 把登录位迁到 ~/.workbuddy/auth）
+#   workmom 现在同时认新旧两个认证目录，写回时双写并逐份指纹核对，升级前后都能无感切号
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑

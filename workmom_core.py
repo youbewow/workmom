@@ -276,13 +276,193 @@ def auth_write_disabled():
         return False
 
 
-def auth_dir():
-    """WorkBuddy 认证目录（登录位所在目录）。"""
+# ---------------------------------------------------------------- 方案A：双认证目录
+# 2026-12-13，对照 WB 5.13.1 解包源码（main/auth-storage-paths.js、
+# main/auth-storage-location.js、main/runtime-context2.js）确认：
+#   旧目录：%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth      （5.12.x 唯一目录）
+#   新目录：<configDir>\auth，configDir = WORKBUDDY_CONFIG_DIR || ~/.workbuddy
+#          → Windows 默认 C:\Users\<u>\.workbuddy\auth
+# 5.13.1 的选择语义（resolveAuthFileForSyncRead / resolveSettledState）：
+#   新目录有登录位 → 只读新；已落 <name>.info.migrated 标记 → 只读新；
+#   否则才回退旧目录，并在首次读取时把旧目录登录位迁到新目录。
+# workmom 侧按同一语义选目录（新优先、旧回退），写回时对两个目录各自同名落一份
+# 并逐份指纹核对 —— 这样 5.12.3 现在能用，升级 5.13.1 后无需重新登录、也能继续切号。
+AUTH_NAME_LEGACY_DEFAULT = "workbuddy-desktop.info"   # 5.12.x 唯一活跃登录位名
+AUTH_NAME_NEW_DEFAULT = "auth.info"                   # 5.13.1 authenticationId 默认 auth
+MIGRATED_MARKER_SUFFIX = ".migrated"                  # 5.13.1 迁移完成标记
+
+
+def _auth_config_dir():
+    """5.13.1 的 configDir：环境变量优先，否则 ~/.workbuddy（与 runtime-context2.js 一致）。"""
+    env = os.environ.get("WORKBUDDY_CONFIG_DIR")
+    if env and str(env).strip():
+        return str(env).strip()
+    return os.path.join(os.path.expanduser("~"), ".workbuddy")
+
+
+def _auth_dir_legacy():
     local = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
     return os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth")
 
 
-DEFAULT_AUTH_NAME = "workbuddy-desktop.info"
+def _auth_dir_new():
+    return os.path.join(_auth_config_dir(), "auth")
+
+
+def auth_dirs():
+    """按优先级返回认证目录列表：新目录（5.13.1）在前，旧目录（5.12.x）在后。"""
+    out, seen = [], set()
+    for d in (_auth_dir_new(), _auth_dir_legacy()):
+        k = os.path.abspath(d)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(d)
+    return out
+
+
+def _dir_auth_names(d):
+    """列出某认证目录里真正的登录位文件名（排除归档/临时/旁证）。"""
+    try:
+        names = sorted(os.listdir(d))
+    except Exception:
+        return []
+    out = []
+    for n in names:
+        if not _auth_name_ok(n):
+            continue
+        try:
+            if os.path.isfile(os.path.join(d, n)):
+                out.append(n)
+        except Exception:
+            continue
+    return out
+
+
+def _dir_preferred_name(d):
+    """该目录「活跃登录位」应该叫什么名字（已存在则沿用它，否则按版本默认名）。
+
+    5.12.x 只认 workbuddy-desktop.info；5.13.1 认 <authenticationId>.info（默认 auth.info）。
+    双写时不能把同一个名字硬塞给两边，否则 5.12.3 会视而不见。
+    """
+    names = _dir_auth_names(d)
+    if names:
+        for pref in (AUTH_NAME_LEGACY_DEFAULT, AUTH_NAME_NEW_DEFAULT):
+            if pref in names:
+                return pref
+        return names[0]
+    return AUTH_NAME_NEW_DEFAULT if os.path.abspath(d) == os.path.abspath(_auth_dir_new()) \
+        else AUTH_NAME_LEGACY_DEFAULT
+
+
+def _dir_settled(d):
+    """该目录是否「已被 WorkBuddy 认作当前认证存储」。
+
+    严格对齐 5.13.1 resolveSettledState：目录内有登录位（target-present）或已有
+    <name>.info.migrated 标记（already-migrated）即视为已落定。
+    """
+    if not d or not os.path.isdir(d):
+        return False
+    if _dir_auth_names(d):
+        return True
+    try:
+        for n in os.listdir(d):
+            if n.endswith(MIGRATED_MARKER_SUFFIX):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _has_migrated_marker(d):
+    """目录里是否有 5.13.1 写的 <name>.info.migrated 标记（只有 5.13.1 会写）。"""
+    try:
+        for n in os.listdir(d):
+            if n.endswith(MIGRATED_MARKER_SUFFIX):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+_WB_VER_CACHE = {"at": 0.0, "ver": ""}
+
+
+def wb_running_version(refresh=False, ttl=300.0):
+    """当前在跑的 WorkBuddy 版本号（从 versions\\<ver>\\WorkBuddy-app.exe 路径里取）。
+
+    为什么认证目录要靠它判：双写之后两个目录里都有登录位、mtime 还只差几毫秒，
+    光看文件完全分不出「现在到底是 5.12.3 在读旧目录」还是「5.13.1 在读新目录」。
+    猜错的代价是切号写进 WB 根本不看的那一边。缓存 300 秒，避免反复拉 PowerShell。
+    """
+    now = time.time()
+    if not refresh and _WB_VER_CACHE.get("ver") and (now - _WB_VER_CACHE.get("at", 0.0) < ttl):
+        return _WB_VER_CACHE["ver"]
+    ver = ""
+    try:
+        for p in _wb_processes():
+            cmd = str(p.get("cmd") or "")
+            m = re.search(r"versions[\\/]([0-9]+\.[0-9]+\.[0-9]+)[\\/]", cmd, re.I)
+            if m:
+                ver = m.group(1)
+                break
+    except Exception:
+        ver = ""
+    _WB_VER_CACHE.update({"at": now, "ver": ver})
+    return ver
+
+
+def _wb_ver_tuple(ver):
+    try:
+        parts = [int(x) for x in str(ver or "").split(".")[:3]]
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts)
+    except Exception:
+        return None
+
+
+def auth_dir():
+    """WorkBuddy 认证目录（登录位所在目录）：按「谁真的在读」判定，不凭空偏向新目录。
+
+    判定顺序：
+      1) 新目录里有 .migrated 标记 → 5.13.1 已完成迁移接管，新目录
+      2) 当前在跑的 WorkBuddy 版本 ≥ 5.13 → 新目录；< 5.13 → 旧目录（最硬的证据）
+      3) 版本探不到 → 只有一边落定就用那边；两边都落定（双写常态）→ 旧目录
+    两个目录都没落定也返回旧目录：不凭空在新目录造登录位，保持 5.12.x 现状。
+    """
+    new_d, old_d = _auth_dir_new(), _auth_dir_legacy()
+    if _has_migrated_marker(new_d):
+        return new_d
+    tv = _wb_ver_tuple(wb_running_version())
+    if tv:
+        return new_d if tv >= (5, 13, 0) else old_d
+    sn, so = _dir_settled(new_d), _dir_settled(old_d)
+    if sn and not so:
+        return new_d
+    return old_d
+
+
+DEFAULT_AUTH_NAME = AUTH_NAME_LEGACY_DEFAULT
+
+
+def auth_dirs_state():
+    """两个认证目录的现场快照（只读，供面板/自检展示）。"""
+    out = []
+    for d in auth_dirs():
+        row = {"dir": d, "exists": os.path.isdir(d), "settled": False,
+               "active": os.path.abspath(d) == os.path.abspath(auth_dir()),
+               "names": [], "migrated": False, "preferred": ""}
+        try:
+            row["names"] = _dir_auth_names(d)
+            row["settled"] = _dir_settled(d)
+            row["preferred"] = _dir_preferred_name(d)
+            row["migrated"] = any(n.endswith(MIGRATED_MARKER_SUFFIX)
+                                  for n in os.listdir(d))
+        except Exception:
+            pass
+        out.append(row)
+    return out
 _AUTH_RESOLVE_CACHE = {"key": None, "val": None}
 
 
@@ -308,27 +488,39 @@ def _auth_file_uid(path):
 
 
 def auth_candidates(refresh=False):
-    """扫描认证目录，列出所有可当登录位的候选文件（带 uid/size/mtime）。"""
-    d = auth_dir()
-    try:
-        names = sorted(os.listdir(d))
-    except Exception:
-        return []
+    """扫描所有认证目录（5.13.1 新目录 + 旧目录），列出可当登录位的候选文件。
+
+    每项带 dir / dir_role，调用方据此判断这个候选落在哪个认证存储里；
+    按 auth_dirs() 的优先级顺序收集，新目录的候选排在前面。
+    """
     out = []
-    for n in names:
-        if not _auth_name_ok(n):
-            continue
-        p = os.path.join(d, n)
+    seen = set()
+    new_abs = os.path.abspath(_auth_dir_new())
+    for d in auth_dirs():
         try:
-            if not os.path.isfile(p):
-                continue
-            si = os.stat(p)
+            names = sorted(os.listdir(d))
         except Exception:
             continue
-        if si.st_size <= 0:
-            continue
-        out.append({"name": n, "path": p, "uid": _auth_file_uid(p),
-                    "size": si.st_size, "mtime": int(si.st_mtime)})
+        role = "new" if os.path.abspath(d) == new_abs else "legacy"
+        for n in names:
+            if not _auth_name_ok(n):
+                continue
+            p = os.path.join(d, n)
+            k = os.path.abspath(p)
+            if k in seen:
+                continue
+            try:
+                if not os.path.isfile(p):
+                    continue
+                si = os.stat(p)
+            except Exception:
+                continue
+            if si.st_size <= 0:
+                continue
+            seen.add(k)
+            out.append({"name": n, "path": p, "uid": _auth_file_uid(p),
+                        "size": si.st_size, "mtime": int(si.st_mtime),
+                        "dir": d, "dir_role": role})
     return out
 
 
@@ -351,9 +543,18 @@ def resolve_auth_target(uid="", strict=False, refresh=False):
     key = (d, uid, bool(strict))
     if not refresh and _AUTH_RESOLVE_CACHE.get("key") == key and _AUTH_RESOLVE_CACHE.get("val"):
         return _AUTH_RESOLVE_CACHE["val"]
-    default_path = os.path.join(d, DEFAULT_AUTH_NAME)
+    default_name = _dir_preferred_name(d)
+    default_path = os.path.join(d, default_name)
     cands = auth_candidates()
-    by_name = {c["name"]: c for c in cands}
+    # 双写之后同名文件会同时存在于新旧两个目录：同名冲突时「活跃目录内的」「新目录的」优先。
+    # 不这么排，by_name 会被旧目录那份覆盖，解析出的写入目标会悄悄退回 5.12.x 目录。
+    _act = os.path.abspath(d)
+    _new = os.path.abspath(_auth_dir_new())
+    cands.sort(key=lambda x: (0 if os.path.abspath(x.get("dir") or "") == _act else 1,
+                              0 if os.path.abspath(x.get("dir") or "") == _new else 1))
+    by_name = {}
+    for c in cands:
+        by_name.setdefault(c["name"], c)
     out = None
     try:
         c = cfg()
@@ -383,15 +584,26 @@ def resolve_auth_target(uid="", strict=False, refresh=False):
         if len(same) == 1:
             out = (same[0]["path"], "uid 唯一匹配 %s" % same[0]["name"])
         elif len(same) > 1:
-            pref = [x for x in same if x["name"].lower() == DEFAULT_AUTH_NAME]
-            if len(pref) == 1:
-                out = (pref[0]["path"], "uid 匹配多个，取默认名")
+            # 双写后的正常形态就是「新旧目录各一份同 uid 登录位」。此时必须落到活跃目录
+            # 那一份，否则写回会打到 WB 根本不读的目录上（现象：切完还是旧号）。
+            in_act = [x for x in same if os.path.abspath(x.get("dir") or "") == _act]
+            pool = in_act or same
+            pref = [x for x in pool
+                    if x["name"].lower() in (AUTH_NAME_LEGACY_DEFAULT, AUTH_NAME_NEW_DEFAULT)]
+            if len(pool) == 1:
+                out = (pool[0]["path"], "uid 匹配多个，取活跃目录内 %s" % pool[0]["name"])
+            elif len(pref) == 1:
+                out = (pref[0]["path"], "uid 匹配多个，取默认名 %s" % pref[0]["name"])
             elif strict:
                 out = ("", "该账号同时在多个登录位文件里：%s，拒绝猜测"
-                       % ", ".join(x["name"] for x in same))
-    # 4) 默认名
+                       % ", ".join("%s(%s)" % (x["name"], x.get("dir_role") or "?")
+                                   for x in same))
+    # 4) 默认名（活跃目录的首选名优先，其次历史默认名）
+    if not out and default_name in by_name \
+            and os.path.abspath(by_name[default_name].get("dir") or "") == _act:
+        out = (by_name[default_name]["path"], "默认登录位 %s" % default_name)
     if not out and DEFAULT_AUTH_NAME in by_name:
-        out = (default_path, "默认登录位")
+        out = (by_name[DEFAULT_AUTH_NAME]["path"], "默认登录位")
     # 5) 唯一候选
     if not out and len(cands) == 1:
         out = (cands[0]["path"], "目录内唯一候选 %s" % cands[0]["name"])
@@ -414,8 +626,134 @@ def auth_file():
 
 def auth_file_why():
     p, why = resolve_auth_target("", strict=False)
-    return {"path": p, "why": why, "candidates": [
-        {"name": c["name"], "uid": c["uid"][:8], "size": c["size"]} for c in auth_candidates()]}
+    return {"path": p, "why": why, "dirs": auth_dirs_state(), "candidates": [
+        {"name": c["name"], "uid": c["uid"][:8], "size": c["size"],
+         "dir_role": c.get("dir_role") or ""} for c in auth_candidates()]}
+
+
+# ------------------------------------------------------- 方案A：登录位双写（镜像）
+def auth_mirror_targets(authfile=""):
+    """给定活跃登录位，返回「另一个认证目录」里应当同步的同名目标。
+
+    名字不硬套源文件名：5.12.x 只认 workbuddy-desktop.info，5.13.1 认 auth.info，
+    把同一个名字塞给两边等于一边白写。目标名由 _dir_preferred_name() 按目录定。
+    """
+    f = authfile or auth_file()
+    if not f:
+        return []
+    act = os.path.abspath(os.path.dirname(f))
+    new_abs = os.path.abspath(_auth_dir_new())
+    out = []
+    for d in auth_dirs():
+        if os.path.abspath(d) == act:
+            continue
+        out.append({"dir": d,
+                    "path": os.path.join(d, _dir_preferred_name(d)),
+                    "role": "new" if os.path.abspath(d) == new_abs else "legacy"})
+    return out
+
+
+def mirror_auth_file(authfile="", raw=None, tag="switch", retire_marker=True):
+    """把一个认证目录里的登录位字节镜像到另一个认证目录（5.12.x ↔ 5.13.1）。
+
+    为什么必须双写：5.13.1 只要在新目录看到登录位就只读新目录；5.12.x 只读旧目录。
+    只写一边，换个版本启动就是「没登录」或「切完还是旧号」。
+
+    每份镜像写完立刻回读比对指纹，不一致留证据（journal + 日志）；但整体不抛异常——
+    镜像只是「升级前后都能无感切号」的保险，不能把主链路拖崩。
+    """
+    out = []
+    try:
+        f = authfile or auth_file()
+        if not f:
+            return out
+        if raw is None:
+            with open(f, "rb") as fh:
+                raw = fh.read()
+        if not raw:
+            return out
+        want_fp = "%d:%s" % (len(raw), hashlib.sha1(raw).hexdigest()[:16])
+        for t in auth_mirror_targets(f):
+            rec = {"dir": t["dir"], "role": t["role"], "path": t["path"],
+                   "ok": False, "fp": "", "why": "", "backup": ""}
+            try:
+                os.makedirs(t["dir"], exist_ok=True)
+                if os.path.exists(t["path"]):
+                    with open(t["path"], "rb") as fh:
+                        old = fh.read()
+                    if old == raw:
+                        rec.update({"ok": True, "fp": want_fp, "why": "已一致"})
+                        out.append(rec)
+                        continue
+                    # 镜像也是登录位，写歪照样掉线：覆盖前先留一份可回溯证据
+                    try:
+                        bak = "%s.bak-%s" % (t["path"], time.strftime("%Y%m%d-%H%M%S"))
+                        _atomic_write(bak, old)
+                        rec["backup"] = os.path.basename(bak)
+                    except Exception:
+                        pass
+                _atomic_write(t["path"], raw)
+                with open(t["path"], "rb") as fh:
+                    back = fh.read()
+                got = "%d:%s" % (len(back), hashlib.sha1(back).hexdigest()[:16])
+                rec["fp"] = got
+                rec["ok"] = (got == want_fp)
+                if not rec["ok"]:
+                    rec["why"] = "指纹不符 want=%s got=%s" % (want_fp, got)
+                if retire_marker:
+                    mk = t["path"] + LOGOUT_MARKER_SUFFIX
+                    done, _why = _retire_one(mk)
+                    if done:
+                        rec["marker_retired"] = os.path.basename(mk)
+            except Exception as e:
+                rec["why"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+            out.append(rec)
+            try:
+                journal_append("mirror_write", "", file=os.path.basename(t["path"]),
+                               role=t["role"], ok=bool(rec["ok"]),
+                               fp=rec.get("fp") or "", tag=str(tag),
+                               why=str(rec.get("why") or "")[:160])
+            except Exception:
+                pass
+            if rec["ok"]:
+                _how = ("覆盖并留 .bak" if rec.get("backup")
+                        else ("内容已一致" if (rec.get("why") or "") == "已一致" else "首次写入"))
+                log("登录位镜像已同步 → %s/%s（%s）"
+                    % (t["role"], os.path.basename(t["path"]), _how))
+            else:
+                log("登录位镜像失败 → %s/%s（%s）"
+                    % (t["role"], os.path.basename(t["path"]), rec["why"]))
+    except Exception as e:
+        try:
+            log("登录位镜像整体跳过（%s: %s）" % (type(e).__name__, str(e)[:120]))
+        except Exception:
+            pass
+    return out
+
+
+def auth_mirror_state():
+    """两个认证目录里登录位是否一致（只读，供自检/面板展示）。"""
+    rows = []
+    base = {}
+    for d in auth_dirs():
+        name = _dir_preferred_name(d)
+        p = os.path.join(d, name)
+        rec = {"dir": d, "name": name, "exists": os.path.exists(p),
+               "size": 0, "fp": "", "uid": "", "same_as": ""}
+        if rec["exists"]:
+            try:
+                rec["size"] = os.path.getsize(p)
+                rec["fp"] = _file_fingerprint(p)
+                rec["uid"] = (_auth_file_uid(p) or "")[:8]
+            except Exception:
+                pass
+        if rec["fp"]:
+            if rec["fp"] in base:
+                rec["same_as"] = base[rec["fp"]]
+            else:
+                base[rec["fp"]] = rec["name"]
+        rows.append(rec)
+    return rows
 
 
 # ---------------------------------------------------------- 登出标记生命周期
@@ -468,20 +806,36 @@ def retire_logout_marker(authfile="", side_files=False):
 
     side_files=True 时顺带归档 logout-origin.json 与 *.observation.json：
     这两个是事故归因记录，留着不影响登录，但会污染下一次排查的判据。
+
+    方案A：两个认证目录的同名标记都要清。5.13.1 在新目录看到 .logged-out 一样按未登录
+    处理，只清旧目录等于换个版本启动又变回「切完还停在登录页」。
     """
-    marker = logout_marker_path(authfile)
+    f = authfile or auth_file() or ""
+    marker = logout_marker_path(f)
     done, why = _retire_one(marker)
     detail = ["%s=%s" % (LOGOUT_MARKER_SUFFIX, "已清" if done else why)]
+    try:
+        # 注意：两边登录位文件名可能不同（auth.info / workbuddy-desktop.info），
+        # 所以镜像侧的标记名必须按目标目录的首选名拼，不能直接套源文件名。
+        for t in auth_mirror_targets(f):
+            ok2, why2 = _retire_one(t["path"] + LOGOUT_MARKER_SUFFIX)
+            if ok2:
+                detail.append("镜像%s=%s/%s" % (LOGOUT_MARKER_SUFFIX, t["role"],
+                                                os.path.basename(t["path"])))
+    except Exception:
+        pass
     if side_files:
-        d = os.path.dirname(authfile or auth_file() or "")
-        try:
-            names = os.listdir(d)
-        except Exception:
-            names = []
-        for n in names:
-            if n == "logout-origin.json" or n.endswith(".observation.json"):
-                ok1, why1 = _retire_one(os.path.join(d, n), ".retired")
-                detail.append("%s=%s" % (n, "已清" if ok1 else why1))
+        for d in auth_dirs():
+            if not d:
+                continue
+            try:
+                names = os.listdir(d)
+            except Exception:
+                names = []
+            for n in names:
+                if n == "logout-origin.json" or n.endswith(".observation.json"):
+                    ok1, why1 = _retire_one(os.path.join(d, n), ".retired")
+                    detail.append("%s=%s" % (n, "已清" if ok1 else why1))
     return done, "；".join(detail)
 
 
@@ -1480,6 +1834,11 @@ def sweep_stale_tmp(dirs=None, now=None):
         cands.append(os.path.dirname(auth_file()))
     except Exception:
         pass
+    # 方案A：另一个认证目录同样会留 .tmp-/残留旁证，一起扫
+    try:
+        cands.extend(auth_dirs())
+    except Exception:
+        pass
     seen = set()
     for d in cands:
         try:
@@ -2181,6 +2540,17 @@ def rollback_auth(snap_id="", verify=True):
         # 覆盖前先把「现在这份」也存一份，否则回滚错了就彻底没退路
         snapshot_auth(tag="before_rollback", why="回滚 %s 之前" % pick["id"])
         _atomic_write(target, raw)
+        # 方案A：回滚也要双写，否则回滚后换个版本启动又是「没登录」
+        mir = []
+        try:
+            mir = mirror_auth_file(target, raw, tag="rollback", retire_marker=False)
+            if mir:
+                try:
+                    retire_logout_marker(target)
+                except Exception:
+                    pass
+        except Exception as e:
+            log("回滚镜像异常（不阻塞）：%s: %s" % (type(e).__name__, str(e)[:100]))
         got_fp = _file_fingerprint(target) if verify else ""
         want_fp = "%d:%s" % (len(raw), hashlib.sha1(raw).hexdigest()[:16])
         ok_fp = (not verify) or (got_fp == want_fp)
@@ -2195,6 +2565,8 @@ def rollback_auth(snap_id="", verify=True):
                "一致" if ok_fp else "不一致：want=%s got=%s" % (want_fp, got_fp)))
         return {"ok": bool(ok_fp), "snap": pick["id"], "uid": pick.get("uid") or "",
                 "bytes": len(raw), "fp": got_fp,
+                "mirror": [{"role": r.get("role"), "path": r.get("path"),
+                            "ok": bool(r.get("ok"))} for r in mir],
                 "msg": ("已回滚到 %s（%s，%d 字节）" % (pick["at_text"] or pick["id"],
                                                       (pick.get("uid") or "")[:8], len(raw))
                         if ok_fp else "已写入但指纹不符（want=%s got=%s），建议再刷一次" % (want_fp, got_fp))}
@@ -2324,6 +2696,14 @@ def write_login_from_backup(uid, force=False, probe=None):
         raise
     except Exception as e:
         log("写回后回读校验跳过（%s: %s）" % (type(e).__name__, str(e)[:100]))
+    # 方案A（0.9.6）：把同一份字节镜像到另一个认证目录（5.13.1 新目录 ↔ 5.12.x 旧目录）。
+    # 时机放在主位写完并回读校验之后、清登出标记之前：主位是正牌写入，镜像只是保险；
+    # 镜像失败不回滚主位、也不抛错，只留 journal 证据。
+    mirror_rows = []
+    try:
+        mirror_rows = mirror_auth_file(cur, raw, tag="switch", retire_marker=False)
+    except Exception as e:
+        log("登录位镜像异常（不阻塞切号）：%s: %s" % (type(e).__name__, str(e)[:100]))
     # 记下这个号实际用的是哪个登录位文件，下次 A2 解析时它就是最强证据
     try:
         update_meta(uid, authFileName=os.path.basename(cur))
@@ -2359,6 +2739,21 @@ def write_login_from_backup(uid, force=False, probe=None):
             log("写回后活跃登录位指纹一致（%s）" % got_fp)
     except Exception as e:
         log("写回后指纹核对跳过（%s: %s）" % (type(e).__name__, str(e)[:80]))
+    # 方案A：镜像位同样逐份核对，两份全局一致才算「换版本也能切号」
+    try:
+        if mirror_rows:
+            bad = [r for r in mirror_rows if not r.get("ok")]
+            if bad:
+                log("镜像登录位核对异常：%s" % "；".join(
+                    "%s/%s=%s" % (r.get("role"), os.path.basename(r.get("path") or ""),
+                                  r.get("why") or "未知") for r in bad))
+            else:
+                log("镜像登录位已核对：%s" % "；".join(
+                    "%s/%s=%s" % (r.get("role"), os.path.basename(r.get("path") or ""),
+                                  "内容已一致" if not r.get("backup") else "已覆盖写入")
+                    for r in mirror_rows))
+    except Exception:
+        pass
     _RAW_CACHE.update({"path": None, "plain": None, "mtime": 0.0, "size": -1})
     return True
 
@@ -6182,6 +6577,18 @@ if __name__ == "__main__":
     import_external_backups()
     print("auth_file:", auth_file())
     print("current_uid:", current_uid())
+    print("wb_running_version:", wb_running_version(refresh=True) or "-（进程探不到）",
+          "已迁移标记:", _has_migrated_marker(_auth_dir_new()))
+    for _d in auth_dirs_state():
+        print("auth_dir[%s]: %s  存在=%s 已落定=%s 活跃=%s 首选名=%s 候选=%s" % (
+            "new" if _d["dir"] == _auth_dir_new() else "legacy", _d["dir"],
+            _d["exists"], _d["settled"], _d["active"], _d["preferred"] or "-",
+            ", ".join(_d["names"]) or "-"))
+    for _m in auth_mirror_state():
+        print("mirror[%s]: %s 存在=%s size=%s uid=%s fp=%s%s" % (
+            "new" if _m["dir"] == _auth_dir_new() else "legacy", _m["name"],
+            _m["exists"], _m["size"], _m["uid"] or "-", _m["fp"] or "-",
+            (" 与 %s 相同" % _m["same_as"]) if _m["same_as"] else ""))
     print("active_model:", active_model())
     ks = secret_key()
     print("secret_key ok, len=%d" % len(ks))

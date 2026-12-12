@@ -393,9 +393,24 @@ class CdpTimeout(RuntimeError):
 # ----------------------------------------------------------------------------
 # 运行状态记录（供 workmom_guard.py 守护进程只读消费，零额外 token 成本）
 # ----------------------------------------------------------------------------
+# 方案A（0.9.6）：登录位不再写死 5.12.x 旧路径。WB 5.13.1 起认证存储迁到
+# <configDir>\auth（默认 ~/.workbuddy/auth），写死旧路径会导致 _current_uid() 读空、
+# 运行状态记录里的 uid 全错。这里改为向 workmom_core 动态要路径（core 内部按
+# 新目录优先 / 旧目录回退解析），AUTH_FILE 仅作 workmom_core 不可用时的兜底。
 AUTH_FILE = os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local"),
     "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
+
+
+def _auth_file_path():
+    """当前活跃登录位绝对路径（跟随 WB 版本自动切换新旧认证目录）。"""
+    try:
+        p = WM.auth_file() if WM is not None else ""
+        if p:
+            return p
+    except Exception:
+        pass
+    return AUTH_FILE
 
 _ERR_LOCK = threading.Lock()
 LAST_ERRORS = []          # 最近 20 条上游失败记录
@@ -458,7 +473,7 @@ def _bump(kind):
 def _current_uid():
     """明文读取当前登录账号 uid（不需要解密，account.uid 是明文）。"""
     try:
-        with open(AUTH_FILE, encoding="utf-8") as f:
+        with open(_auth_file_path(), encoding="utf-8") as f:
             return ((json.load(f) or {}).get("account") or {}).get("uid") or ""
     except Exception:
         return ""
