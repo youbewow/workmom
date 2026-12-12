@@ -187,7 +187,7 @@ table.grid tbody td.name .warn { color: var(--red); margin-right: 3px; }
 .credit-label { font-size: 11.5px; color: #8a8f99; line-height: 1.1; }
 /* 标签文字：WorkDaddy 的到期文字走 --wb-color-text-secondary #8a8f99，
    不做色相梯度；只有「已过期」用警示红加粗，其余一律中性灰。 */
-.credit-label.exp0 { color: var(--red); font-weight: 700; }
+.credit-label.exp0 { color: #b08a86; font-weight: 500; }  /* 0.9.3：已过期不再用警示正红，改柔和砖灰红，避免误读成账号掉线 */
 .credit-label.unlim { color: var(--credit-theme); }
 .credit-cell:hover .credit-label { color: var(--fg); }
 
