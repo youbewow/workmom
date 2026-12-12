@@ -3822,7 +3822,11 @@ def save_oauth_account(token_data, acc_data):
         _atomic_write(p, json.dumps(session, ensure_ascii=False, indent=2).encode("utf-8"))
     update_meta(uid, nickname=str(acc_data.get("nickname") or ""),
                 phone=str(acc_data.get("phoneNumber") or ""),
-                uin=str(acc_data.get("uin") or ""), domain=str(token_data.get("domain") or ""))
+                uin=str(acc_data.get("uin") or ""), domain=str(token_data.get("domain") or ""),
+                # 无感登录拿到的是刚签发的新 token，旧快照那次 401 的「死号」判决必须当场撤销。
+                # 不清它的话，面板会继续挂着 ⚠ + 「上游拒绝该 token」的理由，
+                # seamless_switch 也会被 stale 保护拦下不切号（Liuzizi 12-12 就是这么卡住的）。
+                stale=False, stale_reason="", stale_at=0)
     log("无感登录入库账号 %s (%s) [%s]" % (acc_data.get("nickname"), uid[:8], written))
     return {"uid": uid, "nickname": str(acc_data.get("nickname") or ""),
             "phone": str(acc_data.get("phoneNumber") or ""), "written": written}
