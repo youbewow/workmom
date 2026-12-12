@@ -37,7 +37,7 @@ INDEX_HTML = os.path.join(WEBDIR, "index.html")
 ICON_FILE = os.path.join(BASE, "assets", "workmom_panel.ico")
 APP_USER_MODEL_ID = "Workmom.Panel"
 
-VERSION = "0.9.3"
+VERSION = "0.9.4"
 
 # 0.8.6：防重复拉起旧 Tk 面板（"两个框体又消失"的根因）
 #   旧面板自己用这个命名的互斥体做单实例锁，这里用同一个名字反查它是否已在跑
@@ -461,6 +461,11 @@ def build_snapshot(light=False):
             st_txt = "可用"
         elif status == "limited":
             if pct is not None and pct < 99.5:
+                st_txt = "可用"
+            elif D.probe_alive(uid, cur_model, probe):
+                # 0.9.4：上游不再吐 usage.quota，探测只能拿到「流正常但没 quota」，
+                # pct 恒为 None。只认 pct 的话，真探过、真出流的号会被永久钉在
+                # 「待复测」（raymond-B 卡了 7 天就是这个）。探测说活着就算可用。
                 st_txt = "可用"
             elif clear_at and clear_at <= time.time():
                 st_txt = "待复测"

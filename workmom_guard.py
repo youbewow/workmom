@@ -1016,6 +1016,35 @@ def _qfail_recent(hit, now=None, fail_ttl=QUOTA_FAIL_TTL):
         return False
 
 
+def probe_note_alive(note, pct=None):
+    """这次探测的结论能不能证明「号是活的」：真打进去、真出流、没撞 429/6004、没鉴权报错。
+
+    0.8.7 之后上游 SSE 基本不再吐 usage.quota，探针经常只拿到 note="流里没有 quota"、
+    percent=None —— 这在旧口径里被当成「失败」，其实那是最健康的信号：请求真的发出去了、
+    流真的回来了、没有被额度墙拦住。台账自愈就靠它，不再傻等 percent 出现。
+    """
+    if pct is not None:
+        try:
+            return float(pct) < 99.5
+        except Exception:
+            return False
+    n = str(note or "")
+    if not n:
+        return False
+    if "429" in n or "6004" in n or "已满" in n:
+        return False
+    if n.startswith("取凭证失败") or n == "取不到凭证" or n == "参数缺失":
+        return False
+    if n.startswith("探测异常") or n.startswith("无缓存") or n.startswith("缓存"):
+        return False
+    if n.startswith("上游错误"):
+        low = n.lower()
+        return not ("401" in n or "403" in n or "invalid" in low or "unauthor" in low)
+    if n.startswith("HTTP "):
+        return False        # 401/403/5xx 一律不算健康，宁可不写
+    return n.startswith("流里没有 quota") or n == "流式探测"
+
+
 def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
     """探测某个账号在某模型上的已用额度百分比。返回 (pct|None, reset_str, note)。
 
@@ -1046,6 +1075,10 @@ def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
         prev = hit if isinstance(hit, dict) else {}
         cache[key] = {"percent": None, "reset_at": "", "at": now, "note": note,
                       "failed": True,
+                      # 0.9.4：把「这次探测到底证明没证明号还活着」单独记下来。
+                      # 面板判定 limited 号要不要翻成「可用」就靠这一位，
+                      # 否则 percent 永远是 None，好号会被永久钉在「待复测」。
+                      "alive": probe_note_alive(note, None),
                       "last_percent": prev.get("last_percent", prev.get("percent"))}
         _qprobe_save(cache)
         log("探测额度 %s @%s 探不到（%s）—— %d 秒内不再重探这个号"
@@ -1140,7 +1173,8 @@ def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
 
     if pct is not None or note in ("429/6004 已满",):
         cache[key] = {"percent": pct, "reset_at": reset_at,
-                      "at": now, "note": note}
+                      "at": now, "note": note,
+                      "alive": probe_note_alive(note, pct)}
         _qprobe_save(cache)
         log("探测额度 %s @%s = %s（%s）" % (uid[:12], model,
                                           "满" if pct == 100.0 else "%s%%" % pct if pct is not None else "?",
@@ -1149,6 +1183,166 @@ def probe_quota(cfg, uid, model, ttl=PROBE_TTL, dry=False):
         # 流里没有 quota / HTTP 报错等：走失败落盘 + 节流
         return _fail(note)
     return pct, reset_at, note
+
+
+# ---------------------------------------------------------------- 限流台账自愈
+# 0.9.4（B 方案·治本）：台账只在「真实转发路径」回写 —— server.py 的 _note_ok()
+# 要等一次真请求成功才写 ok。非当前号（比如 12-05 之后的 raymond-B）根本没有流量经过，
+# 那条 429 就一直挂到今天，面板永远显示「待复测」。
+# 这里让守护定期「真探一次」这种滞留号：探得出流（哪怕上游不吐 usage.quota）就把台账
+# 翻成 ok；探到 429/6004 就把 clear_at 换成上游新给的重置时刻，继续如实显示限流。
+LEDGER_FILE = os.path.join(BASE, "rate_limit_ledger.json")
+_LEDGER_LOCK = threading.Lock()
+_HEALING = False
+
+
+def _ledger_read():
+    with _LEDGER_LOCK:
+        try:
+            with open(LEDGER_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+
+def _ledger_write(uid, status, clear_at=0, clear_text="", note="", source="guard-heal"):
+    """只动这一个 uid 的状态位，其它号原样保留（原子替换，避免面板读到半个文件）。"""
+    if not uid:
+        return False
+    with _LEDGER_LOCK:
+        led = {}
+        try:
+            with open(LEDGER_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                led = d
+        except Exception:
+            led = {}
+        rec = led.get(uid) if isinstance(led.get(uid), dict) else {}
+        rec.update({"status": status, "clear_at": int(clear_at or 0),
+                    "clear_text": clear_text or "",
+                    "checked_at": int(time.time()), "source": source})
+        if note:
+            rec["note"] = note[:200]
+        elif status == "ok":
+            rec.pop("note", None)
+        led[uid] = rec
+        try:
+            tmp = LEDGER_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(led, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, LEDGER_FILE)
+            return True
+        except Exception as e:
+            log("!! 写限流台账失败: %s" % e)
+            return False
+
+
+def _heal_targets(cur_uid=""):
+    """挑出「台账写着 limited、但它记的重置时刻早就过了」的号 —— 这些才是假滞留。
+
+    当前登录号也照样算滞留（它可能压根没在跑真实请求，relay 也就没机会回写 ok），
+    只是排到最后再探，先把别的号收拾干净。
+    """
+    now = time.time()
+    led = _ledger_read()
+    out = []
+    for uid, rec in led.items():
+        if not isinstance(rec, dict) or rec.get("status") != "limited":
+            continue
+        try:
+            ca = int(rec.get("clear_at") or 0)
+        except Exception:
+            ca = 0
+        if ca and ca > now:
+            continue          # 还没到它自己声明的重置时刻，不算滞留，老实显示限流中
+        out.append((uid, ca, rec.get("name") or "", bool(cur_uid) and uid == cur_uid))
+    out.sort(key=lambda x: x[3])      # 当前号排最后
+    return out
+
+
+def heal_ledger_once(cfg, st=None, model=None, dry=False, max_probe=None):
+    """把「重置时刻已过、但台账还挂着 limited」的号真探一遍，并按探测结论回写台账。
+
+    返回 {"targets":n, "scanned":n, "healed":[uid], "still":[uid], "skipped":[str]}
+    """
+    global _HEALING
+    out = {"targets": 0, "scanned": 0, "healed": [], "still": [], "skipped": []}
+    if _HEALING:
+        out["skipped"].append("上一轮自愈还没跑完")
+        return out
+    _HEALING = True
+    try:
+        cur_uid = ""
+        try:
+            if st:
+                cur_uid = st.get("current_uid") or ""
+            if not cur_uid and WM:
+                cur_uid = WM.current_uid() or ""
+        except Exception:
+            cur_uid = ""
+        model = model or _active_model(cfg.get("probe_model") or "kimi-k3.1-pro")
+        targets = _heal_targets(cur_uid)
+        out["targets"] = len(targets)
+        if not targets:
+            return out
+        if max_probe is None:
+            try:
+                max_probe = int(cfg.get("ledger_heal_max_probe") or 3)
+            except Exception:
+                max_probe = 3
+        try:
+            gap = float(cfg.get("ledger_heal_gap") or 3)
+        except Exception:
+            gap = 3.0
+        log("限流台账自愈：%d 个号「重置时刻已过但仍挂 limited」，本轮最多探 %d 个（模型 %s）"
+            % (len(targets), max_probe, model))
+        # 自愈要的是「此刻」的结论，不吃上次失败节流（quota_fail_ttl），否则刚探失败过的号
+        # 半小时内都会被 probe_quota 直接顶回来，等于没探。
+        pcfg = dict(cfg)
+        pcfg["quota_fail_ttl"] = 0
+        first = True
+        for uid, ca, name, is_cur in targets:
+            if out["scanned"] >= max_probe:
+                out["skipped"].append("%s(本轮配额用完)" % uid[:8])
+                continue
+            if dry:
+                out["skipped"].append("%s(dry)" % uid[:8])
+                continue
+            if gap > 0 and not first:
+                time.sleep(gap)
+            first = False
+            out["scanned"] += 1
+            try:
+                pct, rst, note = probe_quota(pcfg, uid, model, ttl=0)
+            except Exception as e:
+                out["still"].append(uid)
+                log("台账自愈：%s(%s) 探测异常 %s: %s"
+                    % (uid[:12], name or "-", type(e).__name__, str(e)[:100]))
+                continue
+            if probe_note_alive(note, pct):
+                _ledger_write(uid, "ok")
+                out["healed"].append(uid)
+                log("台账自愈：%s(%s) 上半月的滞留记录早过期，真实探测出流正常（%s）→ 台账翻回可用"
+                    % (uid[:12], name or "-", note or ("pct=%s" % pct)))
+            else:
+                new_ca, new_txt = 0, ""
+                ts = _qreset_ts(rst)
+                if ts:
+                    new_ca = int(ts)
+                    new_txt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+                _ledger_write(uid, "limited", new_ca, new_txt,
+                              note="复测：仍不可用（%s）" % (note or "-"))
+                out["still"].append(uid)
+                log("台账自愈：%s(%s) 复测仍不可用（%s）→ 保留限流标记%s"
+                    % (uid[:12], name or "-", note or "-",
+                       "，重置 %s" % new_txt if new_txt else ""))
+        log("台账自愈完成：扫到 %d 个滞留号，探了 %d 个，翻回可用 %d 个，仍不可用 %d 个"
+            % (out["targets"], out["scanned"], len(out["healed"]), len(out["still"])))
+        return out
+    finally:
+        _HEALING = False
 
 
 _SWEEPING = False
@@ -1603,6 +1797,22 @@ def main():
                   % (_LAST_SWEEP_STAT["skipped_fail"], _LAST_SWEEP_STAT.get("fail_ttl") or QUOTA_FAIL_TTL))
         return 0
 
+    # 手动台账自愈：python workmom_guard.py --heal-ledger [--dry-run]
+    # 专门清「重置时刻已过、但台账还挂着 limited」的假滞留（面板显示「待复测」那种）。
+    # 有真实探测做依据才写，探不通就保留原状，不会把真限流的号洗白。
+    if "--heal-ledger" in args:
+        log("手动限流台账自愈（%s）" % ("演练，不发请求" if dry else "真探一遍"))
+        r = heal_ledger_once(cfg, st, dry=dry)
+        print("滞留号 %d 个，探了 %d 个，翻回可用 %d 个，仍不可用 %d 个"
+              % (r["targets"], r["scanned"], len(r["healed"]), len(r["still"])))
+        for u in r["healed"]:
+            print("  + 自愈可用: %s" % u)
+        for u in r["still"]:
+            print("  - 仍不可用: %s" % u)
+        for u in r["skipped"]:
+            print("  · 跳过: %s" % u)
+        return 0
+
     if already_running():
         log("已有守护进程在跑（%s），退出" % LOCK_FILE)
         return 0
@@ -1800,6 +2010,30 @@ def main():
                             _SWEEPING = False
 
                     threading.Thread(target=_sweep_bg, daemon=True).start()
+
+            # 5.6) 限流台账自愈 —— 台账只在真实流量经过时才会被 relay 写回 ok，
+            #      非当前号（今天的 raymond-B 就是）没有流量，12-05 那条 429 会一直挂着，
+            #      面板于是永远显示「待复测」。这里定期把「重置时刻已过」的滞留号
+            #      真探一遍，按探测结论回写台账，账本自己会修好，不用人肉改 JSON。
+            if not dry:
+                try:
+                    heal_gap = float(cfg.get("ledger_heal_secs") or 1800)
+                except Exception:
+                    heal_gap = 1800.0
+                global _HEALING
+                if (heal_gap > 0
+                        and time.time() - (st.get("last_ledger_heal_at") or 0) >= heal_gap
+                        and not _HEALING):
+                    st["last_ledger_heal_at"] = time.time()
+                    save_state(st)
+
+                    def _heal_bg(c=cfg):
+                        try:
+                            heal_ledger_once(c, None)
+                        except Exception as e:
+                            log("台账自愈异常: %s: %s" % (type(e).__name__, e))
+
+                    threading.Thread(target=_heal_bg, name="wm-ledger-heal", daemon=True).start()
 
             # 6) 模型存活自检 —— 面板把 current_model 钉在一个已被上游下线的模型上时（hy4-free 那次），
             #    反代会一直吐 11102。这里定期探一次，还活着就啥也不干，死了就自动回退并告警。

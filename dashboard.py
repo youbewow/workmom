@@ -381,6 +381,37 @@ def quota_of(uid, model, qby, probe, ttl=1800):
     return None, "", "", False
 
 
+def probe_alive(uid, model, probe, ttl=1800):
+    """探测缓存里有没有一条「新鲜、且证明这个号是活的」记录。
+
+    0.9.4：上游新版 SSE 不再吐 usage.quota，探针经常只能拿到「流正常但没 quota」
+    （percent=None）。旧的 limited 判定只认 percent<99.5 才肯放行，于是真探过、真出流、
+    根本没被额度墙拦住的号，会被永久钉在「待复测」上（raymond-B 今天就是这样）。
+    这里把判定补齐：探测日志说它是活的，就当它是活的。
+    """
+    hit = (probe or {}).get("%s|%s" % (uid, model))
+    if not isinstance(hit, dict):
+        return False
+    try:
+        at = float(hit.get("at") or 0)
+    except Exception:
+        return False
+    if not at or (time.time() - at) > ttl:
+        return False              # 探测结果过期，别拿两小时前的结论撑场面
+    rst = _reset_ts(hit.get("reset") or hit.get("reset_at"))
+    if rst and rst <= time.time():
+        return False              # 它自己声明的重置时刻已过，这条不再代表当下
+    if hit.get("alive") is True:
+        return True
+    if hit.get("percent") is not None:
+        try:
+            return float(hit.get("percent")) < 99.5
+        except Exception:
+            return False
+    n = str(hit.get("note") or "")
+    return n.startswith("流里没有 quota") or n == "流式探测"
+
+
 def port_alive(port=PORT):
     s = socket.socket()
     s.settimeout(0.6)
@@ -1458,6 +1489,10 @@ class App:
             elif status == "limited":
                 if pct is not None and pct < 99.5:
                     st_txt = "可用"      # 已有新鲜额度数据证明它没满，旧的限流标记作废
+                elif probe_alive(uid, cur_model, probe):
+                    # 0.9.4：上游不吐 usage.quota 时 pct 永远是 None，光等 pct 会把
+                    # 「真探过、真出流」的号永久钉在「待复测」。探测说它活着就算可用。
+                    st_txt = "可用"
                 elif clear_at and clear_at <= time.time():
                     st_txt = "待复测"
                 else:
