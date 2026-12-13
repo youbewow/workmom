@@ -1702,3 +1702,175 @@ def do_rollback(snap_id=""):
             "payload": _table("登录位回滚", "回滚后需要刷新 WB 页面才真正生效（面板会自动触发刷新）",
                               [_col("k", "项", 120, "left"), _col("v", "值", 520, "left")],
                               rows, summary=msg, raw=res)}
+
+
+# ==================================================================
+# DSH 模型桥（0.9.7）
+# 面板上点几下，把 workmom 反代里的模型加进 / 换进 / 删出 DeepSeek Harness。
+# 全部真活在 wm_dsh.py 里，这里只做动作层胶水：参数清洗 + 异常兜底。
+# ==================================================================
+
+def _dshm():
+    import wm_dsh
+    return wm_dsh
+
+
+def dsh_snapshot(profile=None, provider=None):
+    """面板首屏：profile 列表 / provider 列表 / 当前模型 / DSH 进程 / 备份。"""
+    try:
+        return _dshm().snapshot(profile or None, provider or None)
+    except Exception as e:
+        log("[dsh] 快照失败\n" + traceback.format_exc())
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e),
+                "profiles": [], "providers": [], "models": [], "backups": []}
+
+
+def do_dsh_apply(add=None, replace=None, remove=None, provider=None, profile=None):
+    """写盘：加 / 换 / 删。一次提交，校验不过自动回滚。"""
+    def _clean_add(lst):
+        out = []
+        for a in (lst or []):
+            if isinstance(a, str):
+                a = {"id": a}
+            if not isinstance(a, dict):
+                continue
+            mid = str(a.get("id") or "").strip()
+            if not mid:
+                continue
+            out.append({"id": mid, "name": str(a.get("name") or mid).strip(),
+                        "image": bool(a.get("image", True)),
+                        "thinking": str(a.get("thinking") or "").strip() or None,
+                        "ctx": a.get("ctx") or None, "maxtok": a.get("maxtok") or None})
+        return out
+
+    def _clean_rep(lst):
+        out = []
+        for r in (lst or []):
+            if not isinstance(r, dict):
+                continue
+            old = str(r.get("old") or "").strip()
+            new = str(r.get("new") or "").strip()
+            if old and new:
+                out.append({"old": old, "new": new,
+                            "name": str(r.get("name") or "").strip() or None})
+        return out
+
+    def _clean_rm(lst):
+        return [str(x).strip() for x in (lst or []) if str(x).strip()]
+
+    t0 = time.time()
+    try:
+        res = _dshm().apply_models(profile or None, provider or None,
+                                   add=_clean_add(add), replace=_clean_rep(replace),
+                                   remove=_clean_rm(remove))
+    except Exception as e:
+        log("[dsh] 写盘失败\n" + traceback.format_exc())
+        return {"ok": False, "msg": "写配置失败：%s: %s" % (type(e).__name__, e)}
+    res["msg"] = str(res.get("msg") or "") + " · 耗时 %.1fs" % (time.time() - t0)
+    res["reload"] = True
+    return res
+
+
+def do_dsh_probe(ids=None, provider=None, profile=None, limit=6):
+    """探活：串行打 /v1/chat/completions，比对响应 model 判断是否回落。"""
+    want = [str(x).strip() for x in (ids or []) if str(x).strip()]
+    base = None
+    try:
+        snap = _dshm().read_provider(profile or None, provider or None)
+        base = snap.get("baseURL") or None
+        if not want:
+            want = [m["id"] for m in snap.get("models") or []]
+    except Exception:
+        pass
+    if not want:
+        return {"ok": False, "msg": "没有可探测的模型"}
+    want = want[:max(1, min(int(limit or 6), 12))]
+    t0 = time.time()
+    try:
+        results = _dshm().probe_many(want, base_url=base or "http://127.0.0.1:18793/v1")
+    except Exception as e:
+        return {"ok": False, "msg": "探测失败：%s: %s" % (type(e).__name__, e)}
+    n_ok = sum(1 for r in results if r.get("state") == "ok")
+    n_fb = sum(1 for r in results if r.get("state") == "fallback")
+    msg = "探测 %d 个：可用 %d、回落 %d、其它 %d · 耗时 %.1fs" % (
+        len(results), n_ok, n_fb, len(results) - n_ok - n_fb, time.time() - t0)
+    rows = []
+    for r in results:
+        st = {"ok": "可用", "fallback": "回落", "http": "报错", "bad": "异常",
+              "err": "连不上", "skip": "跳过"}.get(r.get("state"), r.get("state") or "-")
+        rows.append([r.get("id") or "-", st, r.get("used") or "-",
+                     "%sms" % (r.get("ms") or "-"), r.get("note") or "-"])
+    return {"ok": n_ok > 0, "msg": msg, "results": results,
+            "payload": _table("DSH 模型探测",
+                              "回落=反代没这个模型，请求被静默改成了别的模型，加了也白加",
+                              [_col("m", "模型", 200, "left"), _col("st", "结论", 80),
+                               _col("used", "实际跑的", 180, "left"),
+                               _col("ms", "耗时", 70), _col("note", "说明", 420, "left")],
+                              rows, summary=msg, raw=results)}
+
+
+def do_dsh_restart():
+    """重启 DSH 客户端（先杀掉全部同名进程，再拉起 exe）。"""
+    try:
+        return _dshm().restart_dsh()
+    except Exception as e:
+        log("[dsh] 重启失败\n" + traceback.format_exc())
+        return {"ok": False, "msg": "重启 DSH 失败：%s: %s" % (type(e).__name__, e)}
+
+
+def dsh_restore(backup=None, profile=None):
+    """把某份备份还原回去（还原前也会给现状留一份）。"""
+    try:
+        return _dshm().restore_backup(backup or "", profile or None)
+    except Exception as e:
+        return {"ok": False, "msg": "回滚失败：%s: %s" % (type(e).__name__, e)}
+
+
+def dsh_backups():
+    try:
+        return {"ok": True, "backups": _dshm().list_backups(20)}
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e), "backups": []}
+
+
+def dsh_relay_list():
+    """反代 /v1/models 全量清单（小白点选要加进 DSH 的模型时用）。"""
+    base = _relay_base()
+    ids, src = [], ""
+    try:
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with op.open(base + "/v1/models", timeout=6) as r:
+            obj = json.loads(r.read().decode("utf-8", "replace"))
+        for it in ((obj or {}).get("data") or []):
+            if isinstance(it, dict) and it.get("id"):
+                ids.append(str(it["id"]))
+        src = "反代 /v1/models"
+    except Exception as e:
+        return {"ok": False, "msg": "反代没连上：%s: %s" % (type(e).__name__, e), "models": [], "base": base}
+    d = _relay_state_read() if callable(globals().get("_relay_state_read")) else {}
+    cur = None
+    try:
+        cur = ((d.get("tools") or {}).get("dsh") or {}).get("fields", {}).get("models")
+    except Exception:
+        cur = None
+    return {"ok": True, "models": ids, "n": len(ids), "base": base, "src": src,
+            "last_dsh_models": cur or []}
+
+
+def dsh_selftest(front="?"):
+    """前端 dsh.js 载入后自报家门：证明脚本已加载 + 后端接口全线可用。只读，不写 DSH 配置。"""
+    try:
+        m = _dshm()
+        s = m.snapshot()
+        base = _relay_base()
+        r = dsh_relay_list()
+        msg = ("[dsh] selftest front=%s module=%s provider=%s models=%d relay=%s n=%s"
+               % (front, getattr(m, "__name__", "?"), s.get("provider"), len(s.get("models") or []),
+                  base, r.get("n")))
+        log(msg)
+        return {"ok": True, "msg": msg, "provider": s.get("provider"),
+                "models": [x.get("id") for x in (s.get("models") or [])],
+                "relay_n": r.get("n"), "file": s.get("file"), "running": s.get("running")}
+    except Exception as e:
+        log("[dsh] selftest 失败：%s: %s" % (type(e).__name__, e))
+        return {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}

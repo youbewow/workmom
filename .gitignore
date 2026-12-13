@@ -44,3 +44,6 @@ backup/
 # 本地改前备份（dashboard.py.bak-时间戳 之类）不进仓库
 *.bak
 *.bak-*
+
+# 面板启动页副本（panel_html 按版本自动生成，用于绕过 WebView2 页面缓存）
+web/_boot_*.html

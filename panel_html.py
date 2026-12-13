@@ -32,12 +32,41 @@ LOG_FILE = os.path.join(LOGDIR, "panel_html.log")
 GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
+
+def _boot_html():
+    """按版本号复制一份启动页给 WebView2 用。
+
+    WebView2 会强缓存 file:// 页面，index.html 改了也不生效（实测：新加的按钮/脚本
+    在窗口里根本看不到）。用 _boot_<VERSION>.html 这种带版本的文件名，版本一变就等于
+    换了个 URL，缓存自然失效，不用去清 AppData 缓存。
+    """
+    dst = os.path.join(WEBDIR, "_boot_%s.html" % VERSION.replace(".", "_"))
+    try:
+        src_mtime = os.path.getmtime(INDEX_HTML)
+        if not (os.path.exists(dst) and os.path.getmtime(dst) >= src_mtime):
+            with open(INDEX_HTML, "rb") as f:
+                data = f.read()
+            tmp = dst + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, dst)
+    except Exception as e:
+        log("[boot] 生成启动页副本失败，回退用 index.html：%s" % e)
+        return INDEX_HTML
+    return dst
+
+def _index_url():
+    """页面 URL 带版本戳：WebView2 会缓存 file:// 页面，改 index.html 后必须换 URL 才生效。"""
+    p = INDEX_HTML.replace("\\", "/")
+    if not p.startswith("/"):
+        p = "/" + p
+    return "file://" + p + "?v=" + VERSION
 # 0.8.31：面板窗口/任务栏图标（此前 winforms 后端回落到 pythonw.exe 自带的 Python 图标）
 # 0.9.0：前端布局可调——分区高度拖动 + 表头列宽拖动（纯 web 侧，状态存 localStorage）
 ICON_FILE = os.path.join(BASE, "assets", "workmom_panel.ico")
 APP_USER_MODEL_ID = "Workmom.Panel"
 
-VERSION = "0.9.6"
+VERSION = "0.9.7"
 
 # 0.9.6：方案A 双认证目录适配（WorkBuddy 5.13.1 把登录位迁到 ~/.workbuddy/auth）
 #   workmom 现在同时认新旧两个认证目录，写回时双写并逐份指纹核对，升级前后都能无感切号
@@ -1072,6 +1101,29 @@ class Api(object):
     def refresh_models(self):
         return self._act("refresh_models", A.do_refresh_models, "读模型目录 + 逐个探活（20~30 秒）…")
 
+    # ---- DSH 模型桥（0.9.7）：把 workmom 反代模型加/换/删进 DSH ----
+    def dsh_snapshot(self, profile=None, provider=None):
+        return self._sync(lambda: A.dsh_snapshot(profile, provider))
+
+    def dsh_apply(self, add=None, replace=None, remove=None, provider=None, profile=None):
+        return self._sync(lambda: A.do_dsh_apply(add, replace, remove, provider, profile))
+
+    def dsh_probe(self, ids=None, provider=None, profile=None, limit=6):
+        return self._sync(lambda: A.do_dsh_probe(ids, provider, profile, limit))
+
+    def dsh_restart(self):
+        return self._act("dsh_restart", A.do_dsh_restart, "正在重启 DSH（10~25 秒）…")
+
+    def dsh_restore(self, backup=None, profile=None):
+        return self._sync(lambda: A.dsh_restore(backup, profile))
+
+    def dsh_backups(self):
+        return self._sync(lambda: A.dsh_backups())
+    def dsh_relay(self):
+        return self._sync(lambda: A.dsh_relay_list())
+    def dsh_selftest(self, front="?"):
+        return self._sync(lambda: A.dsh_selftest(front))
+
     # ---- 成长中心（抽奖/接任务/盲盒/首喵）----
     def growth(self):
         return self._act("growth", A.do_growth, "逐号跑成长中心（抽奖+任务+盲盒+首喵）…")
@@ -1428,6 +1480,7 @@ def _stamp_assets():
         rep = b'\\1?v=' + VERSION.encode("ascii", "ignore") + b'"'
         new = re.sub(rb'(href="style\.css)(\?v=[0-9A-Za-z.\-]+)?"', rep, raw)
         new = re.sub(rb'(src="app\.js)(\?v=[0-9A-Za-z.\-]+)?"', rep, new)
+        new = re.sub(rb'(src="dsh\.js)(\?v=[0-9A-Za-z.\-]+)?"', rep, new)
         if new != raw:
             tmp = INDEX_HTML + ".stamp.tmp"
             with open(tmp, "wb") as f:
@@ -1483,7 +1536,7 @@ def main():
 
     window = webview.create_window(
         "workmom · 账号面板 %s" % VERSION,
-        url=INDEX_HTML,
+        url=_boot_html(),
         js_api=api,
         width=w, height=h, x=x, y=y,
         min_size=(1000, 60),   # 0.9.2：高度下限放到 60，收起才能卷成一条工具栏（原来 600 会把收起顶回去）

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>workmom · 账号面板</title>
-<link rel="stylesheet" href="style.css?v=0.9.6">
+<link rel="stylesheet" href="style.css?v=0.9.7">
 </head>
 <body>
 
@@ -20,6 +20,7 @@
   </div>
   <div class="topbtns">
     <button id="btn-relay" class="btn relay" title="一键反代：给 ZCode / DSH / Claude Code / Codex CLI 自动接上本地反代">一键反代</button>
+    <button id="btn-dsh" class="btn" title="把 workmom 反代的模型加进 / 换进 / 删出 DeepSeek Harness">DSH 桥</button>
     <button id="btn-refresh" class="btn primary">立即刷新</button>
     <button id="btn-claim" class="btn claim" title="一键领取所有账号的今日签到积分（已领过的自动跳过，不问直接跑）">领积分</button>
     <button id="btn-dist" class="btn">积分分布</button>
@@ -36,6 +37,7 @@
         <button class="mi" data-act="models">模型清单</button>
         <button class="mi" data-act="refresh_models">刷新模型目录 + 探活</button>
         <button class="mi" data-act="model_check">模型体检（不换当前模型）</button>
+        <button class="mi" data-fn="dsh_bridge">DSH 模型桥（加 / 换 / 删模型）</button>
         <div class="menu-sec">报表</div>
         <button class="mi" data-act="credit_daily">每日积分消耗（7 天）</button>
         <button class="mi" data-act="token_stats">Token 用量（30 天）</button>
@@ -180,6 +182,7 @@
 
 <div id="toast-wrap" class="toast-wrap"></div>
 
-<script src="app.js?v=0.9.6"></script>
+<script src="app.js?v=0.9.7"></script>
+<script src="dsh.js?v=0.9.7"></script>
 </body>
 </html>
