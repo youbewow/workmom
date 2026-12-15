@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-workmom core  —— WorkBuddy 账号/模型控制核心（纯自研，不依赖 WorkDaddy）
+workmom core  —— 客户端账号/模型控制核心（纯自研，不依赖外部切号服务）
 
 能力：
-  1) 无感登录 WorkBuddy 账号（官方 OAuth state 轮询，全程不退出 WorkBuddy）
-  2) 无感切换账号（自研写登录文件 + CDP 刷新，不重启 WorkBuddy）
+  1) 无感登录客户端账号（官方 OAuth state 轮询，全程不退出客户端）
+  2) 无感切换账号（自研写登录文件 + CDP 刷新，不重启客户端）
   3) 自动领积分（每日签到，多域名兜底、幂等去重）
   4) 凭证保活（refresh_token 换新 accessToken，密文原位回写）
   5) 模型状态（当前模型独立持久化，与账号完全解耦）
 
 加密：WorkBuddy 5.6+ 的 workbuddy-desktop.info 里凭据字段是 $wbEncrypted 信封，
       内层 AES-256-GCM（sym-v1 帧 + 自定义 AAD），密钥 = SHA256(atRestSecretKey)，
-      atRestSecretKey 只能通过 WorkBuddy 自身的 electron binding 取（ELECTRON_RUN_AS_NODE 探针）。
+      atRestSecretKey 只能通过客户端自身的 electron binding 取（ELECTRON_RUN_AS_NODE 探针）。
 """
 
 import base64
@@ -53,9 +53,9 @@ _WB_IMAGE = "WorkBuddy.exe"
 
 
 def _wb_exe_from_registry():
-    """从注册表找 WorkBuddy：App Paths → 卸载信息 DisplayIcon / InstallLocation。
+    """从注册表找客户端：App Paths → 卸载信息 DisplayIcon / InstallLocation。
 
-    WorkBuddy 允许自定义安装目录（D:\\xxx 这类），靠枚举常见路径必然漏，
+    客户端允许自定义安装目录（D:\\xxx 这类），靠枚举常见路径必然漏，
     但装过它的机器在卸载信息里一定留着 DisplayIcon 完整路径且与盘符、目录名无关，
     所以把它作为首选探测手段。只读，无副作用。
     """
@@ -155,7 +155,7 @@ def _wb_exe_from_common_paths():
 
 
 def _wb_exe_from_process():
-    """从正在运行的 WorkBuddy 进程取 exe 路径。最准，但要拉起 PowerShell，放最后兜底。"""
+    """从正在运行的客户端进程取 exe 路径。最准，但要拉起 PowerShell，放最后兜底。"""
     if os.name != "nt":
         return ""
     try:
@@ -175,7 +175,7 @@ def _wb_exe_from_process():
 
 
 def _guess_wb_exe():
-    """探测 WorkBuddy 主程序路径；探测不到返回空串。
+    """探测客户端主程序路径；探测不到返回空串。
 
     顺序：注册表（对自定义安装盘最有效）→ 常见目录 → 运行中进程（慢，兜底）。
     结果缓存，避免 server / dashboard / guard 反复探测。
@@ -214,7 +214,7 @@ DEF = {
     "checkin_concurrency": 3,
     # ---- 兜底重启策略：只动属于本应用 CDP 端口的实例，别家的实例默认不碰 ----
     "cdp_wait": 120,                  # 重启后等 CDP 就绪的上限（秒）
-    "restart_kill_foreign": False,    # 存在别的调试端口实例（如 WorkDaddy 的 9222）时也一起杀
+    "restart_kill_foreign": False,    # 存在别的调试端口实例（如外部切号服务的 9222）时也一起杀
     "restart_kill_portless": True,    # 无调试端口的普通启动实例（手动双击起的）允许接管
     "restart_fail_cooldown": 600,     # 重启失败后多少秒内不再重试，避免两个守护互相拉锯
     # ---- 切号前快照体检（0.5.8）：失效快照一律拒绝写回，避免把官方登录位怼成掉线 ----
@@ -223,10 +223,10 @@ DEF = {
     # 体检端点：有效 token 返回 200（业务码 12151 属正常），失效 token 直接被网关打 401；
     # 不耗额度、不发消息、不轮换凭证，是当前能找到的最轻的活性判据
     "switch_probe_path": "/v2/plugin/login/account",
-    # ---- 积分有效期（0.6.0）：按资源包解析每段积分的到期日，跟 WorkDaddy 一个口径 ----
+    # ---- 积分有效期（0.6.0）：按资源包解析每段积分的到期日，跟外部切号服务一个口径 ----
     "credit_expiry_warn_days": 7,     # 多少天内到期算"快过期"，面板高亮 + 优先消耗排序用
     "credit_segment_body": True,      # 查余额时带上资源明细查询体（不带只能拿到总余额，看不到到期日）
-    # ---- 派喵喵去旅游（0.6.0）：成长中心 Buddy 旅行，接口口径照 WorkDaddy ----
+    # ---- 派喵喵去旅游（0.6.0）：成长中心 Buddy 旅行，接口口径照外部切号服务 ----
     "growth_host": "",                # 成长中心域名，留空则按 token issuer + 官方双域名自动探测
     "buddy_ttl": 90,                  # 旅行状态缓存秒数
     "buddy_concurrency": 3,           # 批量查/批量派时的并发数
@@ -356,7 +356,7 @@ def _dir_preferred_name(d):
 
 
 def _dir_settled(d):
-    """该目录是否「已被 WorkBuddy 认作当前认证存储」。
+    """该目录是否「已被客户端认作当前认证存储」。
 
     严格对齐 5.13.1 resolveSettledState：目录内有登录位（target-present）或已有
     <name>.info.migrated 标记（already-migrated）即视为已落定。
@@ -389,7 +389,7 @@ _WB_VER_CACHE = {"at": 0.0, "ver": ""}
 
 
 def wb_running_version(refresh=False, ttl=300.0):
-    """当前在跑的 WorkBuddy 版本号（从 versions\\<ver>\\WorkBuddy-app.exe 路径里取）。
+    """当前在跑的客户端版本号（从 versions\\<ver>\\客户端-app.exe 路径里取）。
 
     为什么认证目录要靠它判：双写之后两个目录里都有登录位、mtime 还只差几毫秒，
     光看文件完全分不出「现在到底是 5.12.3 在读旧目录」还是「5.13.1 在读新目录」。
@@ -423,11 +423,11 @@ def _wb_ver_tuple(ver):
 
 
 def auth_dir():
-    """WorkBuddy 认证目录（登录位所在目录）：按「谁真的在读」判定，不凭空偏向新目录。
+    """客户端认证目录（登录位所在目录）：按「谁真的在读」判定，不凭空偏向新目录。
 
     判定顺序：
       1) 新目录里有 .migrated 标记 → 5.13.1 已完成迁移接管，新目录
-      2) 当前在跑的 WorkBuddy 版本 ≥ 5.13 → 新目录；< 5.13 → 旧目录（最硬的证据）
+      2) 当前在跑的客户端版本 ≥ 5.13 → 新目录；< 5.13 → 旧目录（最硬的证据）
       3) 版本探不到 → 只有一边落定就用那边；两边都落定（双写常态）→ 旧目录
     两个目录都没落定也返回旧目录：不凭空在新目录造登录位，保持 5.12.x 现状。
     """
@@ -757,10 +757,10 @@ def auth_mirror_state():
 
 
 # ---------------------------------------------------------- 登出标记生命周期
-# WorkBuddy 是「标记优先冻结」语义：只要 <auth>.logged-out 还在，它一律忽略登录文件。
+# 客户端是「标记优先冻结」语义：只要 <auth>.logged-out 还在，它一律忽略登录文件。
 # 所以只把备份原字节写回登录位、不清这个标记，WB 刷新/重启后仍按未登录处理，
 # 表现就是「切完还停在旧号」或者「一下被踢去登录页」——而不是登录文件写错了。
-# 2026-12-10 对照 WorkDaddy switchTo() 才看清：它写完登录位紧跟 retireLogoutMarker()
+# 2026-12-10 对照外部切号服务 switchTo() 才看清：它写完登录位紧跟 retireLogoutMarker()
 # 把标记改名归档，这就是整套无感切号里我们一直缺的收尾动作。
 LOGOUT_MARKER_SUFFIX = ".logged-out"
 AUTH_SIDE_FILES = ("logout-origin.json",)
@@ -802,7 +802,7 @@ def _retire_one(path, prefix=".retired"):
 
 
 def retire_logout_marker(authfile="", side_files=False):
-    """清掉 WorkBuddy 的登出标记，返回 (是否清过, 说明)。
+    """清掉客户端的登出标记，返回 (是否清过, 说明)。
 
     side_files=True 时顺带归档 logout-origin.json 与 *.observation.json：
     这两个是事故归因记录，留着不影响登录，但会污染下一次排查的判据。
@@ -840,7 +840,7 @@ def retire_logout_marker(authfile="", side_files=False):
 
 
 # ---------------------------------------------------------- 第五路：登录态账本（只读）
-# WorkBuddy 5.12.3 的 auth 目录里除了登录位，还有一份登录态观测账本：
+# 客户端 5.12.3 的 auth 目录里除了登录位，还有一份登录态观测账本：
 #   <auth>.info.<sha256(origin)[:16]>.observation.json
 # 由 main/auth-loss-observation.js 的 establish() 维护，只在 WB 主进程真正
 # 「建立/换到某个会话」时改写 identity.userId 与 updatedAt，含义就是
@@ -983,7 +983,7 @@ def ensure_dirs():
 # ------------------------------------------------------------ 切号全局互斥（A1）
 # 事故模型：面板点切号的同时 guard 因为额度/6004 也在自动换号，两个线程各写各的登录位、
 # 各刷各的页面，结果是「A 写的文件 + B 的清标记 + C 的 reload」交叉执行，
-# 最后谁都不知道 WB 现在到底登录的是谁。WorkDaddy 用 assertAccountSwitchIdle() 挡这个，
+# 最后谁都不知道 WB 现在到底登录的是谁。外部切号服务用 assertAccountSwitchIdle() 挡这个，
 # 我们这里用跨进程文件锁挡，锁必须覆盖「备份→写回→清标记→刷新→收尾」全程。
 SWITCH_LOCK_FILE = os.path.join(DATA, "switch.lock")
 SWITCH_LOCK_TTL = 1200        # 单次切号最长持有秒数，超了视为僵尸锁可被接管
@@ -1474,7 +1474,7 @@ _PROBE_SRC = r"""try {
 def _probe_bin(exe):
     """密钥探针要的是真正的 Electron 主体，不是启动器。
 
-    WorkBuddy 5.12.3 起安装目录变成「launcher + versions\\<版本>\\WorkBuddy-app.exe」：
+    客户端 5.12.3 起安装目录变成「launcher + versions\\<版本>\\客户端-app.exe」：
     主 exe 只有 0.5MB，把参数整个吞掉去打 activation-log，根本不认 ELECTRON_RUN_AS_NODE，
     于是探针 stdout 里永远没有 WORKMOM_KEY —— 取不到 at-rest 密钥，本地备份里的 token
     一个都解不开，签到/喵喵/额度全变 HTTP 401。这里自动往 versions 里找主体。
@@ -1757,7 +1757,7 @@ def _atomic_write(path, data):
             os.fsync(f.fileno())
         # P0 硬化：Windows 上 rename 失败绝大多数不是「真没权限」，而是杀软实时扫描或
         # 别的进程短暂持有句柄导致的瞬时错误（ERROR_ACCESS_DENIED / SHARING_VIOLATION /
-        # LOCK_VIOLATION）。WorkDaddy 的 atomic-file-write.js 为此重试到 80 次，
+        # LOCK_VIOLATION）。外部切号服务的 atomic-file-write.js 为此重试到 80 次，
         # 这里对齐；非 Windows 平台瞬时错误面小，只做少量重试。
         delay = 0.02
         attempts = 80 if os.name == "nt" else 6
@@ -2011,7 +2011,7 @@ def auth_watch_tick(stable_gap=0.4):
 
 
 def _auth_watch_tick_inner(stable_gap=0.4):
-    """登录位漂移感知 + 备份自愈（对标 WorkDaddy 的 cdp-auth 自动备份，但不依赖 CDP 事件流）。
+    """登录位漂移感知 + 备份自愈（对标外部切号服务的 cdp-auth 自动备份，但不依赖 CDP 事件流）。
 
     要解决的坑：WB 自己在后台轮换 accessToken、或重启/重登后重写了一整份登录文件，
     而我们 accounts/<uid>.info 里的备份还是旧凭证 —— 切回来就用过期 token，
@@ -2125,7 +2125,7 @@ def auth_watch_state():
 
 
 def import_external_backups():
-    """首次运行把 WorkDaddy 的历史备份导入本应用（只补缺，不覆盖本地）。"""
+    """首次运行把外部切号服务的历史备份导入本应用（只补缺，不覆盖本地）。"""
     ensure_dirs()
     wd = cfg().get("wd_dir") or ""
     src = os.path.join(wd, "data", "accounts") if wd else ""
@@ -2204,7 +2204,7 @@ class AuthWriteDisabled(RuntimeError):
 class SnapshotStaleError(RuntimeError):
     """快照里的登录态已被上游判死（401），拒绝写回官方登录位。
 
-    为什么要有这个异常：写回一个服务端已注销的快照，等于当场把 WorkBuddy 踢下线；
+    为什么要有这个异常：写回一个服务端已注销的快照，等于当场把客户端踢下线；
     更狠的是官方端发现凭证非法会清 auth 文件，反过来把健康账号的登录态也污染掉。
     """
 
@@ -2610,7 +2610,7 @@ def write_login_from_backup(uid, force=False, probe=None):
                 pass
             log("拒绝写回 %s：快照登录态已失效（%s）" % (uid[:8], reason))
             raise SnapshotStaleError(
-                "该账号快照登录态已失效（%s）。写回去会让 WorkBuddy 当场掉登录，已拦住；"
+                "该账号快照登录态已失效（%s）。写回去会让客户端当场掉登录，已拦住；"
                 "请重新登录这个号再切。" % reason)
         if r.get("alive") is None:
             log("快照 %s 体检没结论（%s），按原逻辑继续写回" % (uid[:8], r.get("msg")))
@@ -2788,7 +2788,7 @@ def _page_ws(timeout=8):
         targets = json.loads(r.read().decode("utf-8", "replace"))
     pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
     if not pages:
-        raise RuntimeError("CDP 里没有可用页面（WorkBuddy 启动时带 --remote-debugging-port=%d 吗？）"
+        raise RuntimeError("CDP 里没有可用页面（客户端启动时带 --remote-debugging-port=%d 吗？）"
                            % c["cdp_port"])
     pages.sort(key=lambda t: 1 if "index.html" in (t.get("url") or "") else 0, reverse=True)
     return pages[0]["webSocketDebuggerUrl"]
@@ -2924,7 +2924,7 @@ def reload_wb_page(uid="", wait=45):
 
 
 def wd_api_switch(uid, timeout=180):
-    """可选退路：WorkDaddy daemon 在跑时借它的 /api/switch（它内部也带 CDP 刷新）。"""
+    """可选退路：外部切号服务 daemon 在跑时借它的 /api/switch（它内部也带 CDP 刷新）。"""
     wd = cfg().get("wd_dir") or ""
     tok = ""
     appdata = os.environ.get("APPDATA") or ""
@@ -2940,7 +2940,7 @@ def wd_api_switch(uid, timeout=180):
         except Exception:
             continue
     if not tok:
-        return False, {"error": "WorkDaddy daemon 不可用（无 token）"}
+        return False, {"error": "外部切号服务 daemon 不可用（无 token）"}
     for port in (47832, 47833, 47834, 47835):
         base = "http://127.0.0.1:%d" % port
         try:
@@ -2963,7 +2963,7 @@ def wd_api_switch(uid, timeout=180):
             return False, {"error": str(d.get("error") or d.get("hint") or "切换未成功")[:160]}
         except Exception as e:
             return False, {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
-    return False, {"error": "WorkDaddy daemon 未监听"}
+    return False, {"error": "外部切号服务 daemon 未监听"}
 
 
 def seamless_switch(uid, reload=True, allow_restart=False, force=False):
@@ -3316,14 +3316,14 @@ def _seamless_switch_impl(uid, reload=True, allow_restart=False, force=False):
                                % (uid[:8], str(ack.get("renderer_uid") or "")[:8] or "未知",
                                   ack.get("why")))
         return True, out
-    log("自研 CDP 刷新未成（%s），试 WorkDaddy daemon 退路" % str(info.get("error"))[:120])
+    log("自研 CDP 刷新未成（%s），试外部切号服务 daemon 退路" % str(info.get("error"))[:120])
     journal_append("reload_failed", uid, error=str(info.get("error"))[:200])
     ok2, info2 = wd_api_switch(uid)
     if ok2:
         journal_append("done", uid, fallback="wd-api", secs=round(time.time() - t0, 1))
         return True, dict(info2, fallback="wd-api", secs=round(time.time() - t0, 1))
     if allow_restart:
-        log("两条无感路都失败，兜底重启 WorkBuddy")
+        log("两条无感路都失败，兜底重启客户端")
         if restart_wb():
             journal_append("done", uid, fallback="restart-wb", secs=round(time.time() - t0, 1))
             return True, {"uid": uid, "mode": "restart-wb", "secs": round(time.time() - t0, 1)}
@@ -3332,19 +3332,19 @@ def _seamless_switch_impl(uid, reload=True, allow_restart=False, force=False):
     return False, {"error": info.get("error") or info2.get("error") or "切换失败", "fallback_tried": True}
 
 
-# -------------------------------------------------- WorkBuddy 进程归属（防互杀）
+# -------------------------------------------------- 客户端进程归属（防互杀）
 _WB_PORT_RE = re.compile(r"--remote-debugging-port(?:=|\s+)(\d+)", re.I)
 _WB_PS_ARGS = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
 
 
 def _wb_processes():
-    """枚举 WorkBuddy 进程并解析各自的调试端口。
+    """枚举客户端进程并解析各自的调试端口。
 
     返回 [{"pid": int, "port": int|None, "cmd": str, "is_main": bool, "port_known": bool}]。
     is_main=False 的是 Electron 的 --type= 子进程；port_known=False 表示拿不到命令行
     （PowerShell 被策略禁用等），这时无法判断归属，只能按"无端口实例"处理。
     """
-    # 5.12.x 起安装目录变成 launcher + versions\<ver>\WorkBuddy-app.exe 结构：
+    # 5.12.x 起安装目录变成 launcher + versions\<ver>\客户端-app.exe 结构：
     # 真正在跑的是 WorkBuddy-app.exe，只按 WorkBuddy.exe 找会永远返回空（(none)），
     # 于是 kill 无从下手 → 重启必然 wb_exited → CDP 9226 永远起不来。
     ps = ("@(Get-CimInstance Win32_Process | "
@@ -3379,7 +3379,7 @@ def _wb_processes():
                 low = cmd.lower()
                 # Electron 渲染/GPU 等子进程带 --type=；app.asar 里的 daemon / sidecar 入口
                 # 是同一实例的附属进程（不带独立调试端口），都不算独立实例，
-                # 否则同一份 WorkBuddy 永远被判成 mixed
+                # 否则同一份客户端永远被判成 mixed
                 is_main = ("--type=" not in cmd) and ("app.asar" not in low)
                 items.append({"pid": pid, "cmd": cmd,
                               "port": int(m.group(1)) if m else None,
@@ -3419,7 +3419,7 @@ def _fmt_procs(items, limit=5):
 
 
 def wb_instances(port=None):
-    """按端口归属给当前 WorkBuddy 主进程分类，返回 (state, items)。
+    """按端口归属给当前客户端主进程分类，返回 (state, items)。
 
     state ∈ none / self / portless / foreign / mixed：
     self=只有本应用端口的实例；foreign=只有别家端口的实例；
@@ -3472,10 +3472,10 @@ def _save_restart_state(ok, reason="", detail="", port=None):
 
 
 def kill_workbuddy(port=None, kill_foreign=None, kill_portless=None, wait=25):
-    """按端口归属安全终止 WorkBuddy，返回 (ok, detail)。
+    """按端口归属安全终止客户端，返回 (ok, detail)。
 
     只杀属于本应用 CDP 端口的实例，以及默认允许接管的无端口实例；带别家调试端口的
-    实例默认不碰，避免 WorkDaddy(9222) 与 workmom(9226) 互杀。taskkill 返回码与进程
+    实例默认不碰，避免外部切号服务(9222) 与 workmom(9226) 互杀。taskkill 返回码与进程
     复查都检查，杀不死就如实返回失败而不是当成功。
     """
     c = cfg()
@@ -3528,7 +3528,7 @@ def kill_workbuddy(port=None, kill_foreign=None, kill_portless=None, wait=25):
 
 
 def restart_wb(config=None, force=False):
-    """兜底：重启 WorkBuddy（带 CDP 端口）。正常切号不需要。
+    """兜底：重启客户端（带 CDP 端口）。正常切号不需要。
 
     config 允许 guard 传入自己的配置；force=True 跳过失败冷却。只杀属于本应用端口的
     实例；杀不死 / 起不来都写进 data/restart-state.json 的 restart_fail_reason。
@@ -3546,7 +3546,7 @@ def restart_wb(config=None, force=False):
     if not exe or not os.path.exists(exe):
         detail = "WorkBuddy.exe 不存在: %s" % (exe or "(未配置)")
         _save_restart_state(False, "exe_missing", detail, port)
-        log("!! 重启 WorkBuddy 中止：%s" % detail)
+        log("!! 重启客户端中止：%s" % detail)
         return False
     # 失败冷却：上一次没成，冷却期内不再重复杀+重启，避免和别家守护拉锯
     # （guard 传进来的配置若没这几个键，一律回落到 DEF，不再默默退化成 0）
@@ -3565,11 +3565,11 @@ def restart_wb(config=None, force=False):
     ok, detail = kill_workbuddy(port)
     if not ok:
         _save_restart_state(False, "kill_blocked", detail, port)
-        log("!! 重启 WorkBuddy 中止：%s" % detail)
+        log("!! 重启客户端中止：%s" % detail)
         return False
     # 必须用真正的 Electron 主体启动：launcher（WorkBuddy.exe，仅 0.5MB）会把
     # --remote-debugging-port 整个吞掉，CDP 端口根本开不出来（和 0.8.5 修密钥探针
-    # 是同一个坑）。_probe_bin 往 versions\<最新版本>\ 里找 WorkBuddy-app.exe，
+    # 是同一个坑）。_probe_bin 往 versions\<最新版本>\ 里找客户端-app.exe，
     # 找不到才退回原始 exe。
     launch = _probe_bin(exe)
     log("   旧实例处理完成（%s），拉起 %s --remote-debugging-port=%d"
@@ -3583,7 +3583,7 @@ def restart_wb(config=None, force=False):
     except Exception as e:
         detail = "%s: %s" % (type(e).__name__, str(e)[:160])
         _save_restart_state(False, "spawn_failed", detail, port)
-        log("!! 启动 WorkBuddy 失败: %s" % detail)
+        log("!! 启动客户端失败: %s" % detail)
         return False
     t0 = time.time()
     next_proc_check = t0 + 20
@@ -3593,7 +3593,7 @@ def restart_wb(config=None, force=False):
                 r.read()
             secs = time.time() - t0
             _save_restart_state(True, "", "cdp ready in %.1fs" % secs, port)
-            log("WorkBuddy 已重启，CDP %d 就绪（%.1fs）" % (port, secs))
+            log("客户端已重启，CDP %d 就绪（%.1fs）" % (port, secs))
             return True
         except Exception:
             pass
@@ -3611,7 +3611,7 @@ def restart_wb(config=None, force=False):
                 detail = ("拉起后 %ds 进程已消失（当前实例 %s），未监听 CDP %d"
                           % (int(now - t0), _fmt_procs(alive), port))
                 _save_restart_state(False, "wb_exited", detail, port)
-                log("!! WorkBuddy 启动后立即退出：%s" % detail)
+                log("!! 客户端启动后立即退出：%s" % detail)
                 return False
         time.sleep(1)
 
@@ -4095,7 +4095,7 @@ def _http_json(url, method="GET", body=None, headers=None, timeout=25):
 
 
 def oauth_start():
-    """第一步：申请 state + 授权链接（不退出、不打断当前 WorkBuddy）。"""
+    """第一步：申请 state + 授权链接（不退出、不打断当前客户端）。"""
     c = cfg()
     host = str(c["api_host"]).rstrip("/")
     platform = c.get("oauth_platform") or "workbuddy"
@@ -4821,7 +4821,7 @@ def parse_credits(payload):
 
 
 # ================================================================ 积分有效期（0.6.0）
-# 口径对齐 WorkDaddy scripts/credit-segments.js：一个账号下可能挂着多个资源包，
+# 口径对齐外部切号服务 scripts/credit-segments.js：一个账号下可能挂着多个资源包，
 # 每包的余量 / 总额 / 到期时间各自独立。过期时间取候选字段里"最早的非空值"——
 # 月度基础包同时有扣费有效期（DeductionEndTime）和计费周期结束（CycleEndTime），
 # 积分只在两者交集内可用，取最早才不会被月底清零坑到。
@@ -5857,7 +5857,7 @@ def fetch_credits(uid, force=False, ttl=CREDIT_LIVE_TTL, save=True, deadline=0.0
             if cr is None and segs:
                 cr = round(sum(s["remaining"] for s in segs), 2)
             # 0.6.0：有余额但拆不出积分段时（接口偶尔只回汇总项），补一段“其他积分”，
-            # 有效期留空，面板显示“有效期未知”，对齐 WorkDaddy daemon.js 的 other-credit 兜底。
+            # 有效期留空，面板显示“有效期未知”，对齐外部切号服务 daemon.js 的 other-credit 兜底。
             if segs and cr is not None:
                 try:
                     segs_sum = round(sum(s["remaining"] for s in segs), 2)
@@ -6071,7 +6071,7 @@ def keepalive_tick(interval_days=KEEPALIVE_DAYS, log=None):
 
 
 # ================================================================ 派喵喵去旅游（0.6.0）
-# 接口口径照 WorkDaddy scripts/growth-daily.js + builtin/automations/buddy-travel.json：
+# 接口口径照外部切号服务 scripts/growth-daily.js + builtin/automations/buddy-travel.json：
 #   GET  /activity/growth/buddy/travel/status     喵喵在不在家、回来没、今天还能派几次
 #   GET  /activity/growth/buddy/info  /list       有没有领养、当前带的是哪只
 #   POST /activity/growth/buddy/switch            没选 Buddy 时先选一只，body {instance_id}
@@ -6163,7 +6163,7 @@ def _growth_json(uid, path, method="GET", payload=None, host=None, timeout=12):
                 "token", "auth", "expired", "login", "unauthor", "forbidden",
                 "credential", "permission", "鉴权", "登录", "过期"))
             if e.code == 401 or (e.code == 403 and auth_like):
-                return None, "凭证失效（HTTP %s），先在 WorkBuddy 里重新登录这个号" % e.code
+                return None, "凭证失效（HTTP %s），先在客户端里重新登录这个号" % e.code
             last = (msg[:120] if msg else "HTTP %s" % e.code)
             continue
         except Exception as e:

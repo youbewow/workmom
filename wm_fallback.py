@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """wm_fallback —— 备用 provider 兜底（0.8.29 R8）
 
-问题：账号池全挂（额度全满 / 全 401 / 上游大面积 5xx / WorkBuddy 卡死）时，反代只会
+问题：账号池全挂（额度全满 / 全 401 / 上游大面积 5xx / 客户端卡死）时，反代只会
 回一个错误，调用方直接断粮。R8 要做的是：直连全失败且 CDP 回落也失败时，把这次请求
 转发给一个外部 OpenAI 兼容端点（DeepSeek / 智谱 / 任意中转），把回答捞回来。
 
@@ -83,7 +83,7 @@ def settings():
 
 
 def pick_model(want, cfg=None):
-    """把 WorkBuddy 侧模型名映射到备用侧模型名。没配映射就用 fallback_model。"""
+    """把客户端侧模型名映射到备用侧模型名。没配映射就用 fallback_model。"""
     cfg = cfg or settings()
     want = str(want or "").strip()
     if want and want in cfg["models"]:

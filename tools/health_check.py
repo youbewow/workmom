@@ -302,9 +302,9 @@ def _pid_names(pids):
 
 
 def check_ports():
-    """端口互杀体检：9226 必须归 WorkBuddy，被别的进程抢走就会互杀。"""
-    want = {str(_cfg().get("relay_port", 18793)): "继电器", "9226": "WorkBuddy CDP",
-            "9222": "WorkDaddy CDP"}
+    """端口互杀体检：9226 必须归客户端，被别的进程抢走就会互杀。"""
+    want = {str(_cfg().get("relay_port", 18793)): "继电器", "9226": "客户端 CDP",
+            "9222": "外部切号服务 CDP"}
     try:
         lm = _listen_map()
     except Exception as exc:  # noqa: BLE001
@@ -325,7 +325,7 @@ def check_ports():
         if port == "9226":
             low = ",".join(names.get(p, "").lower() for p in pids)
             if "workbuddy" not in low:
-                bad.append("9226 被非 WorkBuddy 进程占用：%s" % who)
+                bad.append("9226 被非客户端进程占用：%s" % who)
     detail = "；".join(msgs)
     if bad:
         add("端口", FAIL, detail + " —— " + "；".join(bad))

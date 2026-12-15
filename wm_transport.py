@@ -3,14 +3,14 @@
 
 背景
 ----
-旧实现把上游调用塞进 WorkBuddy 渲染进程（CDP -> window.wb.http.post），
+旧实现把上游调用塞进客户端渲染进程（CDP -> window.wb.http.post），
 带来四个硬伤：
 
   P0-1 伪流式：wb.http.post 是「整段 await 回字符串」，页面里既不走 XHR 也不走
        window.fetch（实测两者 hook 计数恒为 0，走的是 Electron 主进程 IPC），
        所以页面侧根本挂不到传输层；Python 侧只能等全文到齐再按 512 字符切片吐。
   P0-2 恒串行：server.py 用一个全局 LOCK 包住整个 CDP eval 往返，并发恒为 1。
-  P0-3 卡死：渲染进程主线程一卡，所有请求一起挂，只能重启 WorkBuddy。
+  P0-3 卡死：渲染进程主线程一卡，所有请求一起挂，只能重启客户端。
   P0-0 错误失真：上游 429/code 6004 被统一翻成 502 空壳，客户端当网关故障处理，
        用户看不到「额度超限、X 点重置」。
 
@@ -156,7 +156,7 @@ def parse_error(status, body_bytes, headers=None):
         wa = headers.get("WWW-Authenticate") or ""
         detail = "凭证已失效或无权访问上游"
         if "invalid_token" in wa:
-            detail = "账号凭证失效（invalid_token），请重新登录 WorkBuddy 或让中转刷新 token"
+            detail = "账号凭证失效（invalid_token），请重新登录客户端或让中转刷新 token"
         return UpstreamError(http=401, status=status, code=code or "invalid_token",
                              type="authentication_error", message=detail, raw=raw,
                              fallbackable=False)
@@ -211,7 +211,7 @@ class _TokenManager(object):
         if not uid:
             raise UpstreamError(http=502, code="no_account",
                                 type="api_error",
-                                message="未找到 WorkBuddy 登录账号，请先登录 WorkBuddy 桌面端",
+                                message="未找到客户端登录账号，请先登录客户端桌面端",
                                 fallbackable=False)
         r = WM.ensure_fresh_token(uid, force=force)
         token = ""

@@ -1,15 +1,27 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 9786fb266a4a0ba7e741af4014ef6d27_f5d24b10f3f411f195f5525400f8a581
-    ReservedCode1: v2W5raqDi3n2HFb5LOmge/FPWUcqP8Tt+Uo84NYs6txKO2rdIuEBkkEItQ3bbEDOG8NBhdmMO//8qTLaToLIPj6oxsKDGm7kyD6wW0P/aG2Az6U6ojEGhsJPr4Yt1Afs4DDnqldRKGUOlc4r5UmHI9OOmaVaRBpYV5n5XQ8sIWS3WL2kc5Aj2FGvuMU=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 9786fb266a4a0ba7e741af4014ef6d27_f5d24b10f3f411f195f5525400f8a581
-    ReservedCode2: v2W5raqDi3n2HFb5LOmge/FPWUcqP8Tt+Uo84NYs6txKO2rdIuEBkkEItQ3bbEDOG8NBhdmMO//8qTLaToLIPj6oxsKDGm7kyD6wW0P/aG2Az6U6ojEGhsJPr4Yt1Afs4DDnqldRKGUOlc4r5UmHI9OOmaVaRBpYV5n5XQ8sIWS3WL2kc5Aj2FGvuMU=
----
-
 ﻿# 更新记录
+## 0.9.8 - 2026-12-16
+
+**首个开源发布：去品牌明写 + 模型严格不降级 + Token 用量报表**
+
+一、反代与模型（0.9.x 主线）
+- **strict_model 红线落地**：`server.py` 移除模型降级救援逻辑，`_model_chain` 严格模式只返回请求模型，`/health` 暴露 `strict_model`；请求什么模型就只发给什么模型，不再"悄悄换一个能用的"。
+- **反代与账号解耦**：本地反代层把「账号」和「模型」拆成两个互不干扰的维度，换账号不改模型、改模型不动账号；实际生效模型通过 `X-WM-Model-Used` 回传，可逐请求核验。
+- **DSH 模型桥接**（0.9.7）：一键新增 / 替换 / 删除 DSH provider 内的模型，不用手改配置。
+
+二、面板
+- **Token 用量报表重做**：改读 `logs/usage.jsonl`，按日、按模型统计输入/输出 tokens 与费用约值，新增「约值(元)」列，价目表内置。
+- 0.9.1 分区高度可拖动、表头列宽可拖动、双击复位，布局持久化到 localStorage，窗口过矮自动收敛保证账号表可用。
+- 0.9.2 顶栏一键收起，窗口卷成一条工具栏。
+- 0.9.3 「已过期」标签由警示正红改为柔和砖灰红，避免误读成账号掉线。
+- 0.9.4 账本过期行自愈；面板改显示探活结果。
+- 0.9.5 `save_oauth_account` 清 `meta.stale`，无感登录后不留陈旧标记。
+- 0.9.6 双认证目录适配：客户端 5.13.1 把登录位迁到新版目录，新旧两个目录都能认。
+
+三、开源准备
+- **去品牌明写**：界面文案、日志输出、文档、注释四层统一替换（客户端品牌名收敛为"客户端"，外部切号服务收敛为"外部切号服务"），只保留功能必需字符串（可执行文件名、安装路径、注册表键、`X-WorkDaddy-Token` 等），不影响任何实际功能。
+- 清掉 CHANGELOG 与 `docs/ROADMAP.md` 头部的 AIGC 元数据块和「内容由AI生成」提示行。
+- 发布前校验：`py_compile` 14 个模块全过、`node --check` 两个前端文件通过、`pytest -q` 23 passed / 1 deselected。
+
 ## 0.8.30 — 2026-12-12
 
 **切号收尾修正 + 第五路「WB 内部认账」校验 + 12/10 强制登出真因复核**
@@ -123,11 +135,11 @@ AIGC:
 一、为什么要做（先纠正上一版错在哪）
 - 上一版收尾时给的结论是「任务动作用的是 `pythonw.exe`，无窗口；自动触发 `Last Result=0`」——两句都是真的，可用户还是看见黑框在闪。错在**只核了任务的直接动作，没核它的孙进程**。
 - 机制：`pythonw.exe` 自己没有控制台。当它（或它拉起的 `server.py`）去调用任意 **console 子系统程序**（`py.exe`、`python.exe`、`powershell.exe`、`tasklist.exe`、`taskkill.exe`、`icacls.exe`、`schtasks.exe`、`node.exe`）而又没传 `CREATE_NO_WINDOW` 时，Windows 会为这个子进程**新建一个控制台窗口**——哪怕 stdout/stderr 已经重定向到管道也照样弹。
-- 量化：`wm_watch.py` 每 5 分钟一次 ensure，光是「`py -0p` 找解释器」+「`python.exe -c "import cryptography,requests"` 探依赖」就是**两个黑框**，另外 `schtasks` 回读、`tasklist`/`taskkill` 判活与杀进程、`icacls` 查 ACL、`powershell` 查 WorkBuddy 进程各有一份。加起来就是用户说的「时不时闪一个命令行」。
+- 量化：`wm_watch.py` 每 5 分钟一次 ensure，光是「`py -0p` 找解释器」+「`python.exe -c "import cryptography,requests"` 探依赖」就是**两个黑框**，另外 `schtasks` 回读、`tasklist`/`taskkill` 判活与杀进程、`icacls` 查 ACL、`powershell` 查客户端进程各有一份。加起来就是用户说的「时不时闪一个命令行」。
 
 二、改了什么
 - 统一注入 `creationflags=0x08000000`（`CREATE_NO_WINDOW`），共 11 处：
-  - `workmom_core.py`：`icacls` 查 ACL、`icacls` 加固、`node` 密钥探针、`powershell` 查 WorkBuddy 进程、`tasklist` 判活、`taskkill` 结束进程
+  - `workmom_core.py`：`icacls` 查 ACL、`icacls` 加固、`node` 密钥探针、`powershell` 查客户端进程、`tasklist` 判活、`taskkill` 结束进程
   - `wm_watch.py`：`py -0p` 解释器发现、依赖探测 `python -c`、`schtasks` 回读
   - `workmom_guard.py`：`tasklist` 判活、`node switch.js` 切号
   - `server.py`：启动前依赖自检 `python -c`
@@ -236,7 +248,7 @@ AIGC:
    - 反代：探 `http://127.0.0.1:<relay_port>/health` 并校验 `app == "workmom"`。活着什么都不做；端口空 → 拉起 `server.py`；端口被人占着但不是 workmom → **不抢占**，只记冲突报警。
    - 面板：用 Win32 `EnumWindows` 枚举可见顶层窗口、标题含 `workmom` 即视为活着，没有则拉起 `panel_html.py`。
    - 状态写 `data/watch.json`，流水写 `logs/watch.log`。
-   - 刻意不做：不启动/重启 WorkBuddy（会和 CDP 端口打架）、不动 `config.json`、不动硬闸、不碰认证目录任何文件。
+   - 刻意不做：不启动/重启客户端（会和 CDP 端口打架）、不动 `config.json`、不动硬闸、不碰认证目录任何文件。
    - 支持 `--check`（只体检不起进程）、`--ensure`、`--print-task`（打印计划任务注册命令，不执行）。
 
 三、真实验证（本机实测，非推断）
@@ -374,7 +386,7 @@ AIGC:
 ## 0.8.18 — 2026-12-10
 **P0/P1 硬化：跨进程锁与令牌单飞、切号流水账与回落检测、登录位漂移自愈**
 
-一、原子写对齐 WorkDaddy 的 Windows 语义（`workmom_core.py::_atomic_write`）
+一、原子写对齐外部切号服务的 Windows 语义（`workmom_core.py::_atomic_write`）
 - `os.replace` 的失败不再只当 `PermissionError`：新增 `_WIN_TRANSIENT_CODES = {1,5,32,33,145,152,1104}`（ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION / TOO_MANY_OPENED 等）。
 - Windows 下重试 80 次、指数退避 0.02→0.25s；`winerror=5` 首次尝试顺手摘掉只读位再重试；非 Windows 只做 6 次。
 - 解决场景：杀软实时扫描、Explorer 缩略图、别的进程短暂持有句柄导致的「明明能写却报拒绝」。
@@ -399,7 +411,7 @@ AIGC:
 五、切号后回落检测（`post_switch_verify`）
 - 切完等 `switch_rollback_probe_secs`（默认 3s）再回读：uid 变回旧号 → 判 `rollback`（WB 把登录位覆盖回去了）；uid 对但登录位指纹变了 → 判 `relogin_rewrite`。两者都写进流水账，`done` 事件带 `rollback` 字段。
 
-六、登录位漂移感知 + 备份自愈（`auth_watch_tick`，对标 WorkDaddy 的 cdp-auth 自动备份）
+六、登录位漂移感知 + 备份自愈（`auth_watch_tick`，对标外部切号服务的 cdp-auth 自动备份）
 - 解决的真问题：WB 自己在后台轮换 accessToken / 手动重登 / 重启重写登录文件后，`accounts/<uid>.info` 还是旧凭证，切回来就用过期 token（表现为切过去立刻掉线）。
 - 做法：比对登录位指纹与 `meta[uid].authFp`；变化后 0.4s 复采确认不是写一半；只在「备份缺失」或「登录位令牌比备份更新」时整份同步，绝不把刚刷新的新 token 盖回旧的。
 - 只读登录位、只写 `accounts/` 备份 → 不动登录位，**不受 `auth_write_disabled` 硬闸影响**；与刷新共用 `token:<uid>` 锁，防整份覆盖与 CAS 回写互相踩。
@@ -413,7 +425,7 @@ AIGC:
 
 
 ## 0.8.17 — 2026-12-10
-**A 组：切号加锁、登录位动态解析、刷新判据硬化（对着 WorkDaddy 源码逐条补齐）**
+**A 组：切号加锁、登录位动态解析、刷新判据硬化（对着外部切号服务源码逐条补齐）**
 
 A1 切号全局互斥（`workmom_core.py`）：
 - 新增 `SWITCH_LOCK_FILE = data/switch.lock`、`SWITCH_LOCK_TTL`、`_pid_alive()`、`switch_lock_state()`、`_acquire_switch_lock()`、`_release_switch_lock()`、`switch_guard()`。
@@ -438,8 +450,8 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 
 
 ## 0.8.16 — 2026-12-10
-**补上 WorkDaddy 的收尾动作：写回登录位后退役 .logged-out 标记（切号链路真正闭环）**
-事故后我们一直按「WB 5.12.3 检测到登录位被外部改写即强制登出」理解，把写回/切号/保活全闸了。对照 WorkDaddy `switchTo()` 才看清真实语义：WB 是**标记优先冻结**——`<auth>.logged-out` 存在期间它一律忽略登录文件，标记退役后才重新读。事故里我们是人工清了标记，却没把「清标记」写进切号链路，所以切完看着还停在旧号。
+**补上外部切号服务的收尾动作：写回登录位后退役 .logged-out 标记（切号链路真正闭环）**
+事故后我们一直按「WB 5.12.3 检测到登录位被外部改写即强制登出」理解，把写回/切号/保活全闸了。对照外部切号服务 `switchTo()` 才看清真实语义：WB 是**标记优先冻结**——`<auth>.logged-out` 存在期间它一律忽略登录文件，标记退役后才重新读。事故里我们是人工清了标记，却没把「清标记」写进切号链路，所以切完看着还停在旧号。
 
 核心（workmom_core.py）：
 - 新增 `LOGOUT_MARKER_SUFFIX` / `logout_marker_path()` / `_retire_one()` / `retire_logout_marker()` / `logout_marker_state()`；退役方式=先 `os.replace` 改名归档再 unlink，三次重试后直删，失败只记日志不抛。
@@ -447,7 +459,7 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 - `seamless_switch()`：刷新后仍非目标 uid 时，再清一次标记（WB 自己也可能在写回之后补落一次）并重刷一轮，不重启 WB。
 - `__main__` 自检多打一行 `logout_marker:`。
 
-面板：`panel_actions.do_clear_logout_marker()`（带标记状态表，可顺带归档 logout-origin.json 与 *.observation.json）、`panel_html` 的 `clear_logout_marker()` / `logout_marker_state()`、前端「清 WorkBuddy 登出标记」按钮；`VERSION` 0.8.15→0.8.16（破 WebView2 缓存）。
+面板：`panel_actions.do_clear_logout_marker()`（带标记状态表，可顺带归档 logout-origin.json 与 *.observation.json）、`panel_html` 的 `clear_logout_marker()` / `logout_marker_state()`、前端「清客户端登出标记」按钮；`VERSION` 0.8.15→0.8.16（破 WebView2 缓存）。
 
 实测（全程不碰真实登录位）：临时目录造 `.logged-out` + `logout-origin.json` + `*.observation.json` → retire 全部清掉、登录文件本体完好；幂等再调返回「不存在」；`do_clear_logout_marker` 在真实环境返回「当前没有登出标记，无需清理」。`auth_write_disabled` 仍为 true，硬闸未动。
 
@@ -594,8 +606,8 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 **四、体检脚本补端口互杀检查（tools/health_check.py）**
 - 新增 `check_ports()`：`netstat -ano` 取 LISTENING 表 + `tasklist` 映射进程名，输出
   `18793 / 9226 / 9222` 各自由谁在听。判据：继电器端口必须有人听；`9226` 必须是
-  `WorkBuddy*` 进程，被别的进程抢走直接判 FAIL（这就是历史上 9222/9226 互杀的现场）。
-- 实测输出：`18793=pythonw.exe(51252)；9226=WorkBuddy-app.exe(49408)；9222 空闲`。
+  `客户端*` 进程，被别的进程抢走直接判 FAIL（这就是历史上 9222/9226 互杀的现场）。
+- 实测输出：`18793=pythonw.exe(51252)；9226=客户端-app.exe(49408)；9222 空闲`。
 
 **自测与回退**
 - `python -m py_compile panel_html.py` 通过；`build_snapshot(light=True/False)` 实跑正常，
@@ -647,9 +659,9 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 **回退**：把 `current_quota()` 里那段 `q` 为空的兜底调用删掉即回到 0.8.10 行为。
 
 ## 0.8.10 — 2026-12-06
-**积分条配色 1:1 照 WorkDaddy**
+**积分条配色 1:1 照外部切号服务**
 
-- 条色改回 WorkDaddy 主绿 `#22c55e`，空槽 `#e8e8eb` 70% 不透明。
+- 条色改回外部切号服务主绿 `#22c55e`，空槽 `#e8e8eb` 70% 不透明。
 - 透明度沿用 `creditOpacity(days) = 0.05 + 0.95 * clamp(days-1, 0, 29) / 29`：剩余越少越淡，越多越实。
 - 删除 `t-na` 灰档（表示「无数据」的那一档去了，缺数据直接不画条）。
 - 到期标签统一 `#8a8f99`，只有已过期才红色加粗。
@@ -667,7 +679,7 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 **HTML 面板落地：pywebview 自渲染，零注入，Tk 面板保留回退**
 
 - 新增 `panel_html.py` + `web/`（`index.html` / `app.js` / `style.css`）浅色面板，
-  pywebview + WebView2 自渲染，不碰 WorkBuddy 页面、不走 CDP、不注入。
+  pywebview + WebView2 自渲染，不碰客户端页面、不走 CDP、不注入。
 - 账号按「最近到期」升序排列，到期分 7 档（0 / 1 / 3 / 7 / 14 / 30 天以上）。
 - 0.8.8 配色回退原四色体系：红 `#d13438` / 黄 `#b26a00` / 青 `#0e7490` / 绿 `#15803d`，
   去掉橙 / 琥珀 / 橄榄三色，同色相内用 alpha 区分档位。
@@ -742,9 +754,9 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 **回退开关**：`probe_avoid_current=false` + `quota_skip_current=false` 即回到 0.7.0 行为；`probe_gap_ms=0` 关闭节流。
 
 ## 0.7.0 — 2026-12-04
-**把 WorkDaddy 里还有用的五块搬进来（成长中心 / 每日积分消耗 / Token 用量 / 逐号保活），并补一个「刷新可用模型」**
+**把外部切号服务里还有用的五块搬进来（成长中心 / 每日积分消耗 / Token 用量 / 逐号保活），并补一个「刷新可用模型」**
 
-新增模块 `workmom_extras.py`（只用标准库，不依赖 WorkDaddy 进程与数据），面板第二行加 5 个按钮。
+新增模块 `workmom_extras.py`（只用标准库，不依赖外部切号服务进程与数据），面板第二行加 5 个按钮。
 
 **一、成长中心一键（抽奖 / 成长任务 / 盲盒 / 首喵）**
 - 接口：`GET /v2/activity/growth/lottery/chances`、`POST /v2/activity/growth/lottery/draw`、`GET /v2/activity/growth/tasks`、`POST /activity/growth/tasks/accept`、`POST /v2/activity/growth/buddy/open`、`POST /activity/growth/buddy/first`。
@@ -756,21 +768,21 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 - 面板「每日积分消耗」弹窗：近 N 天逐号明细 + 当日合计，保留天数由 `credit_daily_keep_days` 控制。
 
 **三、Token 用量统计**
-- 扫本地 WorkBuddy 会话 jsonl（`walkJsonl` → `parseRecords` → `sessionAccount` → `aggregateRecords`），按账号 / 按天 / 按模型聚合，区分 input / output / cache-read / cache-write；按 mtime 排序 + 缓存，1800+ 文件约 3 秒。
+- 扫本地客户端会话 jsonl（`walkJsonl` → `parseRecords` → `sessionAccount` → `aggregateRecords`），按账号 / 按天 / 按模型聚合，区分 input / output / cache-read / cache-write；按 mtime 排序 + 缓存，1800+ 文件约 3 秒。
 - 面板「Token 用量」弹窗给总表与分日表；会话目录可用 `token_stats_dir` 覆盖。
 
 **四、逐号会话保活**
 - 切号 → 新建会话发固定提示词（默认 `1+1=`）→ `session.wait` 等回执 → 恢复原号；实测 9 个号全发约 5.6 秒，单号返回 `1+1=2`。
-- 默认**关闭**（`keepchat.enabled=false`），因为会在 WorkBuddy 里真实建会话。`interval_days` 控制同一号多少天内不重发。
+- 默认**关闭**（`keepchat.enabled=false`），因为会在客户端里真实建会话。`interval_days` 控制同一号多少天内不重发。
 - 踩坑：官方 `/v2/chat/completions` 对 `stream=false` 直接回 `400 code 11101 Non-stream chat request is currently not supported`，改成 SSE 流式（`stream=true, max_tokens=16`）逐行取 delta。
 
 **五、刷新可用模型（本次用户直接提的需求）**
-- 背景：WorkBuddy 客户端 `product.json` 已经有新模型（58 个定义），但面板只显示旧白名单，看不到。
+- 背景：客户端客户端 `product.json` 已经有新模型（58 个定义），但面板只显示旧白名单，看不到。
 - `discover_models()` 读客户端模型目录 → `probe_models()` 逐个经本地反代发 1-token ping（带 `X-WM-Model`，并校验响应里的 model 等于请求 model，防静默降级）→ `refresh_models(apply=True, probe=True)` 把结果写回 `config.json` 的 `known_models`，面板右上角常驻显示 `当前模型｜可用 N｜未验 M｜目录 K 个`。
 - 顺带修掉真因：`server.py` 的 `_model_whitelist()` 只认旧的固定名单，新模型即使客户端有也会被反代拦成降级；现在把 `product.json` 的 chat 模型并入白名单（带缓存），实测 `deepseek-v4-flash / glm-5.2 / minimax-m3-pay / kimi-k2.7` 均能原样透传。
 - 本轮实测：`known_models` 从 14 扩到 27，完整探活 `alive 21 / dead 19 / 未验 6`，新增 `deepseek-v4-flash / minimax-m2.7 / minimax-m3-pay / glm-5.3-flashx / glm-5.2 / kimi-k2.8-preview / kimi-k2.7 / kimi-k2.6 / kimi-k2.5 / hunyuan-chat` 等。
 - 保护：探活链路本身不通（没登录号 / 反代没起）时**不回写** `known_models`，只做目录发现并沿用上次体检结论，避免把 27 个已验证模型冲成「可用 0｜未验 46」。启动时也改为 `catalog_only_scan()`，只刷客户端目录、不动白名单。
-- **反代不可用时自动降级：备份账号直连官方探活**。WorkBuddy 处于登出 / `workbuddy-desktop.info` 被置成 `logged-out` 时，反代拿不到 `current_uid`，探活会整体 502。此时 `refresh_models()` 会 `_pick_direct_uid()` 从 `accounts/` 备份里挑一个能刷新的号，用它的 token 直连官方 `/v2/chat/completions`（SSE、`max_tokens=4`）并发探活（`probe_models_direct(workers=6)`），台账里用 `probe_via="direct:<uid前8位>"` 标记通道。实测登出状态下 11.6 秒拿全 46 个结论。
+- **反代不可用时自动降级：备份账号直连官方探活**。客户端处于登出 / `workbuddy-desktop.info` 被置成 `logged-out` 时，反代拿不到 `current_uid`，探活会整体 502。此时 `refresh_models()` 会 `_pick_direct_uid()` 从 `accounts/` 备份里挑一个能刷新的号，用它的 token 直连官方 `/v2/chat/completions`（SSE、`max_tokens=4`）并发探活（`probe_models_direct(workers=6)`），台账里用 `probe_via="direct:<uid前8位>"` 标记通道。实测登出状态下 11.6 秒拿全 46 个结论。
 - **直连模式不虚胖白名单**：直连报「模型不存在 / 不给用」只记 `direct_dead`（软死），不当成真死、也不把目录里 25 个没验证的模型塞进 `known_models`；直连模式下 `known_models` 只保留「当前模型 + 直连确认可用 + 历史上反代确认过可用」的部分。实测 `known 21 / alive 21 / dropped 25`。
 - **新增「模型清单」按钮 + 右上角标签可点**：弹窗按状态分组列全部模型（模型 / 状态 / 回包码 / 耗时 / 备注），当前模型带 ★，表头写清探活通道（本机反代 / 备份账号直连）、目录数、白名单数、可用数。刷新成功后自动弹这个清单，不用再自己翻 `config.json`。
 - **状态口径统一**：右上角标签直连模式下显示 `可用 21｜不可用 25`（`dead ∪ direct_dead`），反代模式仍是 `可用 N｜未验 M`；`catalog_only_scan()` 现在继承 `probe_via / direct_dead / probe_error` 和上次探活结论，开机那次只在刷目录，不会再把它算成「未验 0」或「不可用 0」。
@@ -779,12 +791,12 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 
 **验证**：`py_compile` 全过；无头实例化面板逐个调用 5 个新入口 + 真实刷新模型，ERRORS=0；真跑成长中心 9 号耗时 7.7 秒；Token 扫描 1884 文件 3.16 秒；逐号保活 9/9 成功。
 
-**模型清单实测（2026-12-04 21:18，WorkBuddy 当前登出）**：反代探活不可用 → 备份账号 `669399fb` 直连 → `refresh_models` 用时约 11.6 秒，`known_models` 21 个（新增 0 / 移除 0），标签 `当前 kimi-k3.1-pro｜可用 21｜不可用 25｜目录 42 个`；点「模型清单」弹窗 46 行（21 可用 + 25 不可用），可用清单含 `kimi-k3.1-pro / kimi-k3-2 / kimi-k3-1 / deepseek-v4.1-flash / deepseek-v4-pro / deepseek-v4-flash / deepseek-v3-2-volc / glm-5.3 / glm-5.3-flash / glm-5.3-flashx / glm-5.2 / step-5-preview / hy4-preview / wb-lite / minimax-m2.7 / minimax-m3-pay / kimi-k2.8-preview / kimi-k2.7 / kimi-k2.6 / kimi-k2.5 / hunyuan-chat`。
+**模型清单实测（2026-12-04 21:18，客户端当前登出）**：反代探活不可用 → 备份账号 `669399fb` 直连 → `refresh_models` 用时约 11.6 秒，`known_models` 21 个（新增 0 / 移除 0），标签 `当前 kimi-k3.1-pro｜可用 21｜不可用 25｜目录 42 个`；点「模型清单」弹窗 46 行（21 可用 + 25 不可用），可用清单含 `kimi-k3.1-pro / kimi-k3-2 / kimi-k3-1 / deepseek-v4.1-flash / deepseek-v4-pro / deepseek-v4-flash / deepseek-v3-2-volc / glm-5.3 / glm-5.3-flash / glm-5.3-flashx / glm-5.2 / step-5-preview / hy4-preview / wb-lite / minimax-m2.7 / minimax-m3-pay / kimi-k2.8-preview / kimi-k2.7 / kimi-k2.6 / kimi-k2.5 / hunyuan-chat`。
 
 ## 0.6.0 — 2026-12-04
-**把 WorkDaddy 的「积分有效过期时间」和「派喵喵去旅游」搬进来，面板配色对标 WorkDaddy**
+**把外部切号服务的「积分有效过期时间」和「派喵喵去旅游」搬进来，面板配色对标外部切号服务**
 
-移植方式：抽 WorkDaddy（`credit-segments.js` / `account-credit-cache.js` / `credit-rotation.js` / `growth-daily.js`）的接口逻辑，重写成 workmom 自己的模块。**不依赖 WorkDaddy 的进程、脚本、数据目录**，它卸了 workmom 照样跑。
+移植方式：抽外部切号服务（`credit-segments.js` / `account-credit-cache.js` / `credit-rotation.js` / `growth-daily.js`）的接口逻辑，重写成 workmom 自己的模块。**不依赖外部切号服务的进程、脚本、数据目录**，它卸了 workmom 照样跑。
 
 **积分有效期（能看清哪天过期，还会照着它挑号）**
 - 余额不再只有总额：`extract_credit_segments()` 从余额响应里抽出每段资源明细（余额 / `expiresAt` / 来源编码 / 不限量标记），`merge_credit_segments()` 合并同到期日的段，`nearest_expiry()` / `credit_expiry_days()` / `summarize_credit_days()` 出最近到期与到期分桶。
@@ -800,8 +812,8 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
   1. **HTTP 403 不等于凭证失效**：上游对「还没到站」也回 403（`{"code":403,"msg":"not arrived yet"}`）。旧实现把 401/403 一律判成「凭证失效→去重新登录」，9 个号全报错。现在先读 body 的 `msg`，只有 401 或 403 且含 token/auth/expired/login/unauthor/forbidden/鉴权/登录/过期 等字样才判失效，其他 403 当业务提示继续。
   2. **「没到站 / 无可领奖励」不算失败**：`not arrived yet`、`no unclaimed travel` 统一按 `skip=True` 处理，提示「还没回站，预计 MM-DD HH:MM 回来」，不污染 ok/bad 计数。
 
-**界面对标 WorkDaddy**
-- 配色换成 WorkDaddy 暗色系：`BG=#0a0a0c`、`PANEL=#131316`、`HEAD=#1b1b20`、`FG=#e6e6e9`、`MUTED=#9a9aa2`、`LINE=#2c2c33`、`ACCENT=#7f77dd`、`BLUE=#62a8ff`、`CYAN=#3ff3e3`、`YELLOW=#f0a347`、`RED=#e64c4c`、`GREEN=#22c55e`；散落的旧 Catppuccin 硬编码色（`#45475a` / `#313244`）统一换成常量。
+**界面对标外部切号服务**
+- 配色换成外部切号服务暗色系：`BG=#0a0a0c`、`PANEL=#131316`、`HEAD=#1b1b20`、`FG=#e6e6e9`、`MUTED=#9a9aa2`、`LINE=#2c2c33`、`ACCENT=#7f77dd`、`BLUE=#62a8ff`、`CYAN=#3ff3e3`、`YELLOW=#f0a347`、`RED=#e64c4c`、`GREEN=#22c55e`；散落的旧 Catppuccin 硬编码色（`#45475a` / `#313244`）统一换成常量。
 - 账号表 12 列 → 14 列；窗口默认 `1420x820`、最小 `1180x680`。
 - 「积分到期分布」弹窗初版挂在 `DIM` 这个不存在的颜色常量上（`NameError` 被 Tk 回调吞掉，窗口一闪就没）。改用 `HEAD`。
 
@@ -813,14 +825,14 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 
 **切号前不看快照死活：一个被注销的号，能把健康的号一起带下线**
 
-- 现象：从 Liuzizi 切回主号，WorkBuddy 立刻掉登录，客户端日志一路
+- 现象：从 Liuzizi 切回主号，客户端立刻掉登录，客户端日志一路
   `business API 401 → [AuthRefresh] started → unauthorized → Logging out`；
   更糟的是官方端发现凭证非法会清 `workbuddy-desktop.info`，于是**当前健康的那个号也被污染**，
   只能重登。反复切 Liuzizi 就反复重演。
 - 根因：换号链路（`backup_current()` → `write_login_from_backup(uid)`）只校验备份文件里的
   `account.uid` 跟目标 uid 一致，**从不问上游这份 token 还认不认**。快照里存的不是"过期凭证"，
   而是**服务端已注销的会话**——JSON 结构完好、uid 也对、exp 还是未来时间，于是被原字节写回
-  官方登录位，WorkBuddy 一读就 401，接着自己登出、清文件。
+  官方登录位，客户端一读就 401，接着自己登出、清文件。
 
 - 现在：写回前先体检，`0.5.8` 的三道闸。
   1. **本地判定**：从快照解出 `auth`，取 `accessToken` 的 JWT `exp`（不是 JWT 就退回 `expiresAt`
@@ -836,7 +848,7 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 
 - 落到界面上：
   - 面板双击切号失败时不再显示"无感切号没成"，而是直接说清楚：
-    「✘ 没切：X 的快照登录态已被服务端注销，写回去你现在就掉线，已拦住。要切它，先在 WorkBuddy 里
+    「✘ 没切：X 的快照登录态已被服务端注销，写回去你现在就掉线，已拦住。要切它，先在客户端里
     重新登录这个号。」
   - 账号列表里被判死的号名字前带 `⚠` 并沿用限流配色，扫一眼就知道这号得重登，别再点。
   - 守护进程自动巡检（`switch_next` / `try_one`）切之前同样体检，死号整条跳过并写日志
@@ -858,18 +870,18 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 
 ## 0.5.7 — 2026-11-29
 
-**兜底重启是"全杀"：WorkDaddy 和 workmom 互相以为对方死了，反复杀同一个 WorkBuddy**
+**兜底重启是"全杀"：外部切号服务和 workmom 互相以为对方死了，反复杀同一个客户端**
 
-- 现象：WorkBuddy 窗口隔一阵自己消失又自己回来，事件日志里没有任何崩溃记录；
-  同时装着 WorkDaddy 的机器上尤其明显，两个守护各自的 CDP 探活都判"对方挂了"。
+- 现象：客户端窗口隔一阵自己消失又自己回来，事件日志里没有任何崩溃记录；
+  同时装着外部切号服务的机器上尤其明显，两个守护各自的 CDP 探活都判"对方挂了"。
 - 根因：
   1. `workmom_core.restart_wb()` 用 `taskkill /F /IM WorkBuddy.exe` 杀**全部**实例，
      不分辨那个实例是谁拉起来的、带的是谁的调试端口；
   2. 杀完直接 `Popen` 新实例，不看 `taskkill` 返回码——杀不死也当成功，然后白等 120 秒；
-  3. WorkDaddy 固定 9222、workmom 固定 9226，于是一个杀一个拉，窗口反复闪。
+  3. 外部切号服务固定 9222、workmom 固定 9226，于是一个杀一个拉，窗口反复闪。
 
 - 现在：
-  - 重启前先枚举 WorkBuddy 进程并解析命令行里的 `--remote-debugging-port`，**端口等于自己的
+  - 重启前先枚举客户端进程并解析命令行里的 `--remote-debugging-port`，**端口等于自己的
     `cdp_port` 才算自己的实例**；别家端口（9222 之类）默认不碰（`restart_kill_foreign=false`），
     没带端口的普通实例默认接管（`restart_kill_portless=true`）。守护进程（daemon/sidecar 附属进程）
     不算独立实例，避免误判成"多个实例抢占"。
@@ -888,7 +900,7 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 **面板余额是九天前的账，refresh 到期从不顺延：号看着好好的，第 30 天集体掉线**
 
 0.5.5 之前余额只在跑 `--quota-check` 时才写一次快照，面板刷新只重读快照，从不打接口；
-同时 `refreshExpiresIn` 被 WorkBuddy 自己天天改，但库里 `refreshExpiresAt` 只在登录时写一次，
+同时 `refreshExpiresIn` 被客户端自己天天改，但库里 `refreshExpiresAt` 只在登录时写一次，
 到点全账号一起失效，没有任何地方去续它。
 
 - 现象一：面板上 8 个号的余额从 11-19 起一动不动，其中两个号实际已经花掉一半，面板仍显示满额；
@@ -1193,7 +1205,7 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 
 **P0 三项全部补齐：能真流式、能并发、卡死能自愈，另把「限流看不到原因」连根拔掉**
 
-这一版把文档里承认过的几个硬边界全动了。核心改动是**新增一条直连传输通道**：不再绕 WorkBuddy
+这一版把文档里承认过的几个硬边界全动了。核心改动是**新增一条直连传输通道**：不再绕客户端
 渲染进程的 `window.wb.http.post`，而是自己拿账号 token 直接打上游（本机实测上游本身就是
 `text/event-stream` 真流式，之前是反代自己把它拍平了）。
 
@@ -1218,7 +1230,7 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
 - 实测 3 路同时流式：墙钟 **4.69s**，三路各自 3.66/4.01/4.69s，串行相加需 12.37s —— 确认并行
 - `transport=auto` 时直连不可用会自动回落 CDP，老用户环境（比如 token 读不出来）不会因此挂掉
 
-### P0-3 渲染进程卡死自愈（原来只能手动重启 WorkBuddy）
+### P0-3 渲染进程卡死自愈（原来只能手动重启客户端）
 
 - 新增看门狗线程（`_probe_cdp` / `_watchdog`），三层探活：端口能不能连 → 页面能不能拿到 → 
   在页面里 `Runtime.evaluate` 一个 `1+1` 能不能回（第三层才抓得到「主线程卡死」这种半死状态）
@@ -1226,7 +1238,7 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
   - `off` —— 关掉，纯直连用户不需要
   - `report` —— **默认**，只把状态挂到 `/health` 的 `cdp_health`（`ok` / `fail_streak` / `last_err`）
   - `restart` —— 连续 2 次探活失败**且**直连 5 分钟内没有一次成功，才 `taskkill` + 带
-    `--remote-debugging-port` 重启 WorkBuddy
+    `--remote-debugging-port` 重启客户端
 - 加了双保险避免误杀：只失败一次不动手；直连正健康时不动手（渲染进程死了但直连还能干活，就不该打扰你）
 - `/health` 不再对 CDP 做长连接探活（旧版渲染进程卡死时连 `/health` 都跟着超时），改成读看门狗
   缓存，超过 120s 才现场探一次且上限 4 秒
@@ -1270,7 +1282,7 @@ A3 刷新判据硬化（`workmom_core.py` + `workmom_guard.py`）：
     H 用量账本落盘 / I CDP 探活 / J Web 面板
 - 用法：`python tests/test_relay.py`（自起实例）、`python tests/test_relay.py 18800`（换端口）、
   `python tests/test_relay.py --url http://127.0.0.1:18793`（只测已跑着的，不动进程）
-- 联网依赖：需要本机 WorkBuddy 已登录（会真打上游），不联网时只有离线项（F2/F3/J）能过
+- 联网依赖：需要本机客户端已登录（会真打上游），不联网时只有离线项（F2/F3/J）能过
 - 本机实跑结果：**13 / 13 通过**
 
 ### 其他
@@ -1314,7 +1326,7 @@ setup 自检增强：
 
 实测（副本 + `relay_port=18899`）：首次运行自动拉起并绑 18899，`/health` 正常，退出码 0；
 重复运行识别「已在运行」不重复启动；双开同一端口退出码 2 并给出说明；
-`relay_port` 指向 WorkBuddy 的 9226 时准确报「已被别的程序占用」，退出码 1。
+`relay_port` 指向客户端的 9226 时准确报「已被别的程序占用」，退出码 1。
 
 陌生人路径实测（从 GitHub 匿名 `Download ZIP` 解压，目录内**没有 `.git`**，等同外部用户）：
 `setup.bat -y` 七步全绿、耗时 7.4s、退出码 0，自动认出 `D:\Nworkbuddy\WorkBuddy.exe`，
@@ -1325,12 +1337,12 @@ ZIP 包内 `*.vbs` / `*.bat` 被 GitHub 按 `.gitattributes` 正确还原成 CRL
 
 **一键安装：把「怎么用」从五个手工步骤压成双击一次**
 
-以前 clone 下来要自己找 WorkBuddy 路径、自己带参数重启 WB、自己装依赖、自己复制改 config，
+以前 clone 下来要自己找客户端路径、自己带参数重启 WB、自己装依赖、自己复制改 config，
 这四件事劝退了绝大多数人。0.4.0 全部接管。
 
 新增：
 - `setup.bat` / `setup.py` —— 一键初始化，七步走完：检查 Python 版本与目录完整性 → 装依赖 →
-  **自动定位 WorkBuddy** → 生成 `config.json` 与 `pythonw.txt` → 检查 CDP 端口 → 跑反代 `/health` 自检 →
+  **自动定位客户端** → 生成 `config.json` 与 `pythonw.txt` → 检查 CDP 端口 → 跑反代 `/health` 自检 →
   建桌面快捷方式。
   - 幂等：可反复执行，已改过的配置项不会被覆盖
   - 解析失败的 `config.json` 改名 `.broken` 留证，**不删除**
@@ -1345,8 +1357,8 @@ ZIP 包内 `*.vbs` / `*.bat` 被 GitHub 按 `.gitattributes` 正确还原成 CRL
 - `config.example.json` 的 `wb_exe` 由示例路径改为空串
 
 安全约束：
-- 关闭 WorkBuddy 有副作用（会丢未保存内容），`setup` 检测到 CDP 端口不通时**只询问、不擅自执行**；
-  WorkBuddy 正在运行时这个问题的默认答案是「否」，并打印手动启动命令供复制
+- 关闭客户端有副作用（会丢未保存内容），`setup` 检测到 CDP 端口不通时**只询问、不擅自执行**；
+  客户端正在运行时这个问题的默认答案是「否」，并打印手动启动命令供复制
 
 文档：
 - README 第一节重写为「装起来（两步）」：双击 `setup.bat` → 双击桌面 `workmom`。
@@ -1365,7 +1377,7 @@ ZIP 包内 `*.vbs` / `*.bat` 被 GitHub 按 `.gitattributes` 正确还原成 CRL
 - `server.py`：`CDP_PORT` 不再写死 9226，改为读 `config.json` 的 `cdp_port`（此前改 config 无效，9226 被占用的机器直接不可用）；
   同理 `upstream_path` 也走 config
 - `server.py`：新增 CDP 调用总超时（`cdp_timeout_sec`，默认 300 秒）。以前 `Runtime.evaluate` 默认 30 分钟超时，
-  WorkBuddy 渲染进程卡死时客户端会静默挂半小时；现在超时抛 `CdpTimeout`，**不重试**，直接返回 `504` + `type:"cdp_timeout"` + 分步排查提示
+  客户端渲染进程卡死时客户端会静默挂半小时；现在超时抛 `CdpTimeout`，**不重试**，直接返回 `504` + `type:"cdp_timeout"` + 分步排查提示
 - `workmom_core.py` / `workmom_guard.py`：读 `config.json` 与 `pythonw.txt` 改 `utf-8-sig`。
   Windows 记事本 / PowerShell 存盘默认带 BOM，旧的 `utf-8` 硬读会解析失败并被 `except` 静默吞掉，
   表现为「改了 config 却不生效」，排查极难
@@ -1398,9 +1410,9 @@ ZIP 包内 `*.vbs` / `*.bat` 被 GitHub 按 `.gitattributes` 正确还原成 CRL
 
 ## 0.2.0 — 2026-11-12
 
-**账号与模型解耦，彻底摆脱 WorkDaddy 依赖**
+**账号与模型解耦，彻底摆脱外部切号服务依赖**
 
-- `workmom_core.py` 用 Python 重写 WorkDaddy 的三大能力：无感登录（官方 OAuth + 轮询）、
+- `workmom_core.py` 用 Python 重写外部切号服务的三大能力：无感登录（官方 OAuth + 轮询）、
   无感切号（写登录文件 + 清 accountSnapshot + CDP reload）、每日自动领积分（多域名兜底 + 幂等去重）
 - 模型状态独立持久化到 `data/current_model.json`：换账号不改模型、改模型不动账号
 - 新增 `.info` 信封加解密（AES-256-GCM + 自定义 AAD），密钥由 `ELECTRON_RUN_AS_NODE` 探针向官方代码取
@@ -1411,7 +1423,6 @@ ZIP 包内 `*.vbs` / `*.bat` 被 GitHub 按 `.gitattributes` 正确还原成 CRL
 
 **首版：本地反代 + 自动切号守护**
 
-- `server.py` 经 CDP 复用 WorkBuddy 登录态，在 `127.0.0.1:18793` 提供 OpenAI 兼容接口
+- `server.py` 经 CDP 复用客户端登录态，在 `127.0.0.1:18793` 提供 OpenAI 兼容接口
 - `workmom_guard.py` 盯 `/relay_state`，遇 429/6004 自动按额度队列换号
 - `dashboard.py` 总控面板、`start_all.vbs`/`stop_all.bat` 一键启停、`boot_silent.vbs` 开机静默自启
-*（内容由AI生成，仅供参考）*

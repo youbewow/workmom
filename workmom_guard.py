@@ -1,13 +1,13 @@
 ﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WorkBuddy 账号自动轮换守护进程（配合 wb-k3relay 反代）
+客户端账号自动轮换守护进程（配合 wb-k3relay 反代）
 =========================================================
 
 干什么：
   反代 18793 一旦把上游的 429 / code:6004（kimi-k3.1-pro 额度墙）暴露出来，
-  本守护进程会自动按队列把 WorkBuddy 切到下一个还有额度的账号：
-      选号 → node switch.js <uid> → 重启 WorkBuddy(带 9226) → 等 CDP → 探 pro 验证
+  本守护进程会自动按队列把客户端切到下一个还有额度的账号：
+      选号 → node switch.js <uid> → 重启客户端(带 9226) → 等 CDP → 探 pro 验证
   验证通过就停手；下一个号也爆就继续往下走；整队全爆则退避 15 分钟再来。
 
 为什么零成本：
@@ -73,7 +73,7 @@ DEF = {
     "relay_base": "http://127.0.0.1:18793",
     "probe_model": "kimi-k3.1-pro",
     "probe_timeout": 150,
-    # WorkBuddy（本机路径请写进 config.json，或保留空串让核心模块自动探测）
+    # 客户端（本机路径请写进 config.json，或保留空串让核心模块自动探测）
     "wb_exe": "",
     "cdp_port": 9226,
     "cdp_wait": 120,
@@ -83,7 +83,7 @@ DEF = {
     "restart_kill_foreign": False,
     "restart_kill_portless": True,
     "restart_fail_cooldown": 600,
-    # WorkDaddy（可选的切号退路工具，留空表示不用）
+    # 外部切号服务（可选的切号退路工具，留空表示不用）
     "wd_dir": "",
     # 轮换队列：按额度由多到少、按最近使用由少到多排的
     # 本机实际队列请写到 data/guard_queue.json（格式见下），源码里不放任何账号信息：
@@ -100,7 +100,7 @@ DEF = {
     # 0 = 关闭（退回老逻辑：只有真限流了才换）
     "quota_switch_percent": 92,
     "quota_switch_min_secs": 900,   # 两次「额度换号」最小间隔，防抖
-    # 0.6.0 移植 WorkDaddy 的 credit-rotation：切号时优先烧快到期的积分。
+    # 0.6.0 移植外部切号服务的 credit-rotation：切号时优先烧快到期的积分。
     # 同一额度档内，最近到期早的号排前面；到期未知/不限量的排最后。
     # false 则退回「只看额度、按队列顺序」的老行为。
     "credit_expiry_first": True,
@@ -296,7 +296,7 @@ def node_exe(cfg):
 
 
 def do_switch(cfg, uid, dry=False):
-    """调 WorkDaddy 的 switch.js 把登录信息换成目标账号。"""
+    """调外部切号服务的 switch.js 把登录信息换成目标账号。"""
     js = os.path.join(cfg["wd_dir"], "scripts", "switch.js")
     if not os.path.exists(js):
         log("!! 找不到 switch.js: %s" % js)
@@ -319,11 +319,11 @@ def do_switch(cfg, uid, dry=False):
     return False
 
 
-# ------------------------------------------------------- 无感切号（不重启 WorkBuddy）
-# 为什么能不重启：WorkBuddy 的登录态是渲染进程从 auth 文件 + URL 的 accountSnapshot
+# ------------------------------------------------------- 无感切号（不重启客户端）
+# 为什么能不重启：客户端的登录态是渲染进程从 auth 文件 + URL 的 accountSnapshot
 # 首屏 hydrate 的。换掉登录文件后，只要经 CDP 让页面重新加载（并清掉 URL 里的旧
 # accountSnapshot），渲染进程就会用新号重建 window.wb，反代的下一次请求重连即可。
-# 两条路：① 优先复用 WorkDaddy 常驻 daemon 的本地 API（/api/switch，它内部已经处理
+# 两条路：① 优先复用外部切号服务常驻 daemon 的本地 API（/api/switch，它内部已经处理
 # 了原生登录态切换、accountSnapshot、Page.reload、定时任务同步）；② daemon 不在时
 # 自己来（switch.js 换文件 + 自研 CDP 刷新）。
 WD_API_PORTS = (47832, 47833, 47834, 47835)
@@ -352,7 +352,7 @@ CLEAR_SNAPSHOT_JS = r"""(function () {
 
 
 def wd_api_token(cfg):
-    """读 WorkDaddy daemon 的本地 API token（64 位 hex，只落在用户数据目录）。"""
+    """读外部切号服务 daemon 的本地 API token（64 位 hex，只落在用户数据目录）。"""
     appdata = os.environ.get("APPDATA", "") or ""
     local = os.environ.get("LOCALAPPDATA", "") or ""
     cands = [
@@ -379,7 +379,7 @@ def _wd_api_get(url, tok, timeout=5):
 
 
 def wd_api_base(cfg, refresh=False, timeout=3):
-    """探出 WorkDaddy daemon 的本地 API 端口（默认 47832 起）。"""
+    """探出外部切号服务 daemon 的本地 API 端口（默认 47832 起）。"""
     if not refresh and _WD_API_BASE.get("base"):
         return _WD_API_BASE["base"]
     tok = wd_api_token(cfg)
@@ -411,11 +411,11 @@ def wd_api_current_uid(cfg):
 
 
 def wd_api_switch(cfg, uid, reload_page=True, timeout=180):
-    """走 WorkDaddy 本地 API 切号：daemon 内部做原生/文件切换 + CDP 刷新页面，不重启客户端。"""
+    """走外部切号服务本地 API 切号：daemon 内部做原生/文件切换 + CDP 刷新页面，不重启客户端。"""
     base = wd_api_base(cfg)
     if not base:
         return False, {"mode": "workdaddy-api",
-                       "error": "WorkDaddy 本地 API 不可达（daemon 未运行或 token 读不到）"}
+                       "error": "外部切号服务本地 API 不可达（daemon 未运行或 token 读不到）"}
     body = {"uid": uid, "reload": bool(reload_page)}
     req = urllib.request.Request(
         base + "/api/switch", data=json.dumps(body).encode("utf-8"), method="POST",
@@ -443,7 +443,7 @@ def _wb_page_ws(cfg, timeout=8):
         targets = json.loads(r.read().decode("utf-8", "replace"))
     pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
     if not pages:
-        raise RuntimeError("CDP 里没有可用页面（WorkBuddy 是否带 --remote-debugging-port=%d 启动？）"
+        raise RuntimeError("CDP 里没有可用页面（客户端是否带 --remote-debugging-port=%d 启动？）"
                            % cfg["cdp_port"])
     pages.sort(key=lambda t: 1 if "index.html" in (t.get("url") or "") else 0, reverse=True)
     return pages[0]["webSocketDebuggerUrl"]
@@ -549,14 +549,14 @@ def reload_wb_page(cfg, uid="", wait=45):
 
 
 def do_switch_headless(cfg, uid, dry=False, allow_restart=False):
-    """无感切号总入口：daemon API 优先，失败退自研 CDP 刷新，全程不杀 WorkBuddy。
+    """无感切号总入口：daemon API 优先，失败退自研 CDP 刷新，全程不杀客户端。
     allow_restart=True 时两条无感路都失败才退到重启（给无人值守的自动守护用）。
 
     0.5.8 起切之前先体检快照登录态：上游 401 的直接跳过该号，绝不写进官方登录位
     —— 自动巡检半夜切到一个已注销的号，比不切更糟（当场掉线 + 号被清）。
     """
     if dry:
-        log("[dry-run] 无感切号到 %s（WorkDaddy API 优先，退自研 CDP 刷新）" % uid)
+        log("[dry-run] 无感切号到 %s（外部切号服务 API 优先，退自研 CDP 刷新）" % uid)
         return True, {"mode": "dry-run"}
     try:
         pr = WM.probe_backup_token(uid)
@@ -573,9 +573,9 @@ def do_switch_headless(cfg, uid, dry=False, allow_restart=False):
         log("   快照 %s 体检通过（%s，%sms）" % (uid[:8], pr.get("msg"), pr.get("ms")))
     ok, info = wd_api_switch(cfg, uid)
     if ok:
-        log("   无感切号成功（WorkDaddy API，reloaded=%s）" % info.get("reloaded"))
+        log("   无感切号成功（外部切号服务 API，reloaded=%s）" % info.get("reloaded"))
         return True, info
-    log("   WorkDaddy API 切号没成（%s），改用自研 CDP 刷新" % str(info.get("error"))[:160])
+    log("   外部切号服务 API 切号没成（%s），改用自研 CDP 刷新" % str(info.get("error"))[:160])
     if not do_switch(cfg, uid):
         return False, {"mode": "switch.js", "error": "switch.js 换登录文件失败"}
     ok2, info2 = reload_wb_page(cfg, uid)
@@ -583,7 +583,7 @@ def do_switch_headless(cfg, uid, dry=False, allow_restart=False):
         log("   无感切号成功（自研 CDP 刷新，%s）" % info2.get("nickname"))
         return True, info2
     if allow_restart:
-        log("   两条无感路都没成（%s），退到重启 WorkBuddy" % str(info2.get("error"))[:120])
+        log("   两条无感路都没成（%s），退到重启客户端" % str(info2.get("error"))[:120])
         if restart_wb(cfg):
             return True, {"mode": "restart-wb"}
     return False, info2
@@ -592,7 +592,7 @@ def do_switch_headless(cfg, uid, dry=False, allow_restart=False):
 def restart_wb(cfg, dry=False, force=False):
     """兜底重启：委托核心模块按端口归属安全重启。
 
-    只杀属于本应用 CDP 端口的实例（带别家端口的实例默认不碰，避免和 WorkDaddy 互杀）；
+    只杀属于本应用 CDP 端口的实例（带别家端口的实例默认不碰，避免和外部切号服务互杀）；
     taskkill 返回码、进程复查、失败原因落盘统一由 workmom_core 处理，
     和面板 / server 共用同一套实现和同一份 restart-state.json。
     """
@@ -607,12 +607,12 @@ def restart_wb(cfg, dry=False, force=False):
             pass
         return False
     if dry:
-        log("[dry-run] 将重启 WorkBuddy: %s --remote-debugging-port=%d" % (exe, cfg["cdp_port"]))
+        log("[dry-run] 将重启客户端: %s --remote-debugging-port=%d" % (exe, cfg["cdp_port"]))
         return True
     try:
         import workmom_core as _wm
     except Exception as e:
-        log("!! 核心模块不可用，无法重启 WorkBuddy: %s" % e)
+        log("!! 核心模块不可用，无法重启客户端: %s" % e)
         return False
     ok = _wm.restart_wb(cfg, force=force)
     if not ok:
@@ -638,7 +638,7 @@ def wait_cdp(cfg):
 
 
 def rate_limited_until(cfg, uid):
-    """查 WorkDaddy 的 model_rate_limit_records，返回该号 kimi 系被锁到的 unix 秒（无则 0）。"""
+    """查外部切号服务的 model_rate_limit_records，返回该号 kimi 系被锁到的 unix 秒（无则 0）。"""
     db = os.path.join(cfg["wd_dir"], "data", "credit-usage.db")
     if not os.path.exists(db):
         return 0
@@ -676,7 +676,7 @@ def verify(cfg, rounds=3, gap=8):
 
 def try_one(cfg, uid, dry=False):
     """切到指定 uid 并验证 pro 是否可用。返回 (ok, info)
-    无感优先：换登录态 + 刷新页面即可，不重启 WorkBuddy；只有两条无感路都废了才退重启。"""
+    无感优先：换登录态 + 刷新页面即可，不重启客户端；只有两条无感路都废了才退重启。"""
     log("→ 尝试账号 %s" % uid)
     until = rate_limited_until(cfg, uid)
     if until and until > time.time():
@@ -1492,7 +1492,7 @@ def sweep_quotas(cfg, rs=None, force=False, hard=False):
 def _credit_expiry_map():
     """读本地积分缓存（data/credit-live-cache.json），拿每个号的「最近到期时间」。
 
-    0.6.0：这是 WorkDaddy credit-rotation 的移植点。积分是**会过期**的资源，
+    0.6.0：这是外部切号服务 credit-rotation 的移植点。积分是**会过期**的资源，
     挑号只看额度不看到期，等于把快到期的分放着烂掉、去烧有效期长的分。
     这里只读面板已经刷好的本地缓存，零上游请求、零 token。
 
@@ -1542,7 +1542,7 @@ def _queue_quota_rank(cfg, model, cur=""):
     now = int(time.time())
     tm = model or ""
     known, unknown, full = [], [], []
-    # 0.6.0：到期优先（WorkDaddy credit-rotation 移植）。额度档内先烧快到期的分。
+    # 0.6.0：到期优先（外部切号服务 credit-rotation 移植）。额度档内先烧快到期的分。
     exp = _credit_expiry_map() if cfg.get("credit_expiry_first", True) else {}
     FAR = 4102416000000          # 2100-01-01：到期未知 / 不限量一律当最远，排最后
 
@@ -1871,7 +1871,7 @@ def main():
             # 2) CDP 掉了 → 重启 WB（同样的冷却约束）
             if (hl := relay_health(cfg)) and str(hl.get("cdp", "")).startswith("error"):
                 if time.time() - (st.get("last_wb_fix_at") or 0) > cfg["cooldown"]:
-                    log("CDP 异常(%s)，重启 WorkBuddy" % str(hl.get("cdp"))[:80])
+                    log("CDP 异常(%s)，重启客户端" % str(hl.get("cdp"))[:80])
                     st["last_wb_fix_at"] = time.time()
                     save_state(st)
                     restart_wb(cfg, dry)

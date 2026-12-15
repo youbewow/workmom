@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""workmom_extras —— 0.7.0 T0 能力包（移植自 WorkDaddy，按 workmom 口径重写）
+"""workmom_extras —— 0.7.0 T0 能力包（移植自外部切号服务，按 workmom 口径重写）
 
 包含五块，全部独立于 workmom_core 的既有逻辑，core 一行没用的东西都不动：
   1. 成长中心：抽奖 / 任务自动接取 / 盲盒 / 首只喵喵领取
   2. 每日积分消耗账本：官方 usage 分页接口 → 按天不可变日账
-  3. Token 用量统计：扫本地 WorkBuddy 会话 jsonl，按天 × 模型聚合
+  3. Token 用量统计：扫本地客户端会话 jsonl，按天 × 模型聚合
   4. 逐号会话保活：按账号直接发固定提示词（不切号，默认关闭）
   5. 模型目录发现与刷新：读客户端 product.json + 反代探活 → 回写 known_models
 
@@ -150,7 +150,7 @@ def _greq(uid, paths, method="GET", payload=None, timeout=15):
                     "token", "auth", "expired", "login", "unauthor", "forbidden",
                     "credential", "permission", "鉴权", "登录", "过期"))
                 if e.code == 401 or (e.code == 403 and auth_like):
-                    return None, base, "凭证失效（HTTP %s），先在 WorkBuddy 里重新登录这个号" % e.code
+                    return None, base, "凭证失效（HTTP %s），先在 客户端 里重新登录这个号" % e.code
                 last = (msg[:120] if msg else "HTTP %s" % e.code)
                 continue
             except Exception as e:
@@ -180,9 +180,9 @@ P_BUDDY_INFO = ["/activity/growth/buddy/info", "/v2/activity/growth/buddy/info"]
 P_BUDDY_LIST = ["/activity/growth/buddy/list", "/v2/activity/growth/buddy/list"]
 P_TRAVEL_STATUS = ["/activity/growth/buddy/travel/status", "/v2/activity/growth/buddy/travel/status"]
 
-# WorkDaddy 里锁死不许自动接的任务（要真人操作/限定的那类）
+# 外部切号服务里锁死不许自动接的任务（要真人操作/限定的那类）
 LOCKED_TASK_CODES = {"first_buddy", "RichMeow_Chat"}
-# 允许自动接取的任务码（与 WorkDaddy AUTOMATABLE_TASK_CODES 对齐，超集另外按接口实际返回兜底）
+# 允许自动接取的任务码（与外部切号服务 AUTOMATABLE_TASK_CODES 对齐，超集另外按接口实际返回兜底）
 KNOWN_TASK_CODES = {
     "create_canvas", "template_5", "expert_5", "Expert_team_use_3", "automation_1",
     "playbook_prompt", "Expert_lighthouse", "Buddy_App", "Buddy_App_QQ", "Hp_Appearance",
@@ -1250,7 +1250,7 @@ def probe_models(models, workers=2, timeout=12):
 
 
 def _pick_direct_uid(max_try=None, skip_current=None, skip=None, want=None):
-    """挑一个能用备份凭证换到 token 的账号（不依赖 WorkBuddy 当前是否登录）。
+    """挑一个能用备份凭证换到 token 的账号（不依赖客户端当前是否登录）。
 
     0.7.1：默认跳过当前登录账号 —— 探活不该拿正在跑业务的号去打，只有备份号全废了
     才退一步用当前号，避免把主登录会话打成风控。
@@ -1485,7 +1485,7 @@ def refresh_models(apply=True, probe=True, keep_unknown=True, timeout=12, worker
             return True, "relay", f1
 
         if seed.get("alive") is None:
-            # 反代探活不通（多半是 WorkBuddy 当前没登录）：改用备份账号凭证直连官方
+            # 反代探活不通（多半是客户端当前没登录）：改用备份账号凭证直连官方
             # R9：不再死盯前 5 个号。第一轮按池子全量挑；凭证换不到就把它记进 skip，第二轮再排一遍，
             # 这样第 6 个及以后的号也有机会，不会像 new-api #2367 那样 5 次用完就全败。
             duid, dtok, derr = _pick_direct_uid()
@@ -1609,7 +1609,7 @@ def refresh_models(apply=True, probe=True, keep_unknown=True, timeout=12, worker
 def catalog_only_scan():
     """只刷新客户端模型目录（毫秒级），保留上次探活的 alive/dead 结论，不写 known_models。
 
-    面板开机用它：既能立刻看到 WorkBuddy 客户端当前有哪些模型，又不会把
+    面板开机用它：既能立刻看到客户端当前有哪些模型，又不会把
     未验证的模型塞进 known_models、也不会冲掉上次体检结果。
     """
     disc = discover_models()

@@ -25,9 +25,9 @@ body {
   --cyan: #0e7490;
   --line: #d0d5dd;
   --h-model: 172px; --h-stab: 112px;
-  /* 积分条主色：1:1 取 WorkDaddy inject.js 的 --wbs-primary:#22c55e */
+  /* 积分条主色：#22c55e */
   --credit-theme: #22c55e;
-  /* 积分条空槽底色：WorkDaddy --wb-bg-tertiary #e8e8eb（70% 透明度 mix） */
+  /* 积分条空槽底色：#e8e8eb（70% 透明度 mix） */
   --credit-track: #e8e8eb;
 }
 
@@ -153,7 +153,7 @@ table.grid tbody td.name .warn { color: var(--red); margin-right: 3px; }
 #acct-scroll { position: relative; }
 
 /* =================================================================
-   积分到期条 —— 架构 / 尺寸 / 透明度方向严格照抄 WorkDaddy inject.js
+   积分到期条 —— 架构 / 尺寸 / 透明度方向
    .wbs-credit-bar:  flex / gap 2px / height 5px / border-radius 0
    .wbs-credit-segment: min-width 3px / height 5px / hover scaleY(1.35)
    颜色: color-mix(主题色 calc(alpha*100%), transparent)
@@ -163,7 +163,7 @@ table.grid tbody td.name .warn { color: var(--red); margin-right: 3px; }
   display: flex; align-items: stretch;
   gap: 2px; width: 100%; height: 5px; min-height: 5px;
   border-radius: 0;
-  /* WorkDaddy：background:color-mix(in srgb,var(--wb-bg-tertiary,#e8e8eb) 70%,transparent) */
+  /* 空槽底色：background:color-mix(in srgb,var(--wb-bg-tertiary,#e8e8eb) 70%,transparent) */
   background: color-mix(in srgb, var(--credit-track) 70%, transparent);
   overflow: hidden;
 }
@@ -176,16 +176,16 @@ table.grid tbody td.name .warn { color: var(--red); margin-right: 3px; }
 }
 .credit-seg:hover { z-index: 3; filter: brightness(1.12); transform: scaleY(1.35); }
 .credit-seg.unlim { background: color-mix(in srgb, var(--credit-theme) 100%, transparent); }
-/* 0.8.10 到期紧迫度配色：整条 1:1 照抄 WorkDaddy，不再有任何分档色相。
-   · 颜色只有一种：--wbs-primary #22c55e（WorkDaddy 的积分条主绿）；
+/* 0.8.10 到期紧迫度配色：整条统一口径，不再有任何分档色相。
+   · 颜色只有一种：--wbs-primary #22c55e（积分条主绿）；
    · 深浅只有一种规则：inject.js creditOpacity(days)
      = 0.05 + 0.95*clamp(days-1,0,29)/29
      即剩余天数少 → 淡，剩余天数多 → 实（1 天内 0.05，30 天+ 1.00）；
-   · 所以一条条从左到右是「浅 → 实」，跟 WorkDaddy 面板里的观感完全一致。
-   长期有效（无到期时间）WorkDaddy 返回 alpha=1，这里也不特殊处理不上灰，
+   · 所以一条条从左到右是「浅 → 实」。
+   长期有效（无到期时间）返回 alpha=1，这里也不特殊处理不上灰，
    不再有 .t-na 之类的分档覆盖。 */
 .credit-label { font-size: 11.5px; color: #8a8f99; line-height: 1.1; }
-/* 标签文字：WorkDaddy 的到期文字走 --wb-color-text-secondary #8a8f99，
+/* 标签文字：到期文字走 --wb-color-text-secondary #8a8f99，
    不做色相梯度；只有「已过期」用警示红加粗，其余一律中性灰。 */
 .credit-label.exp0 { color: #b08a86; font-weight: 500; }  /* 0.9.3：已过期不再用警示正红，改柔和砖灰红，避免误读成账号掉线 */
 .credit-label.unlim { color: var(--credit-theme); }

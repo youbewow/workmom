@@ -6,7 +6,7 @@
     python tools\\cdp_probe.py --shot a.png
 
 设计原则：
-- 只做读/点，不写登录态，不碰 WorkBuddy，不改数据。
+- 只做读/点，不写登录态，不碰客户端，不改数据。
 - 所有结论都打一行 "SELFTEST ..."，方便日志留痕。
 """
 import argparse

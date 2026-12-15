@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-workmom —— WorkBuddy 账号 / 模型 总控面板
+workmom —— 客户端账号 / 模型 总控面板
 
-功能（全部自研，不依赖 WorkDaddy 桌面 UI）：
-  · 无感登录 WorkBuddy 账号：面板里点「+ 无感登录新号」，浏览器授权完自动入库
-  · 无感切换账号：双击账号行，写登录文件 + CDP 刷新页面，不重启 WorkBuddy
+功能（全部自研，不依赖外部切号服务桌面 UI）：
+  · 无感登录客户端账号：面板里点「+ 无感登录新号」，浏览器授权完自动入库
+  · 无感切换账号：双击账号行，写登录文件 + CDP 刷新页面，不重启客户端
   · 自动领积分：启动时自动补领今日积分，也可一键领全部 / 双击单号领
   · 模型切换：双击模型行即切模型，与账号完全解耦
         —— 模型状态存 data/model_state.json，切账号不动它
@@ -17,7 +17,7 @@ workmom —— WorkBuddy 账号 / 模型 总控面板
 
 数据源：workmom 自己的 data/credit-live-cache.json（积分分段与到期）、
         data/credit-usage.db + rate_limit_ledger.json + 反代 /relay_state + data/*.json。
-        0.6.0 起积分由 workmom 直接向上游查询，不再只读复用 WorkDaddy 的缓存
+        0.6.0 起积分由 workmom 直接向上游查询，不再只读复用外部切号服务的缓存
 """
 import json
 import os
@@ -109,7 +109,7 @@ def sync_accounts():
     return len(ACCOUNTS)
 
 
-# 0.6.0：整套配色对标 WorkDaddy 面板（暗色 + 紫色主色），避免两套工具观感割裂
+# 0.6.0：整套配色对标外部切号服务面板（暗色 + 紫色主色），避免两套工具观感割裂
 BG = "#f4f5f7"        # 窗口底色：浅灰白
 PANEL = "#ffffff"     # 表格 / 卡片底：纯白
 HEAD = "#e8ebf0"      # 表头 / 按钮底：浅灰
@@ -123,10 +123,10 @@ ACCENT = "#6455d6"    # 品牌紫
 CYAN = "#0e7490"      # 30天内到期
 LINE = "#d0d5dd"      # 分隔线 / 选中底
 
-# 0.8.10 到期紧迫度配色：照 WorkDaddy，只保留一个主绿，不分色相
+# 0.8.10 到期紧迫度配色：照外部切号服务，只保留一个主绿，不分色相
 # 与 web/style.css 的 --credit-theme / --credit-label 同一口径，改一处要同步另一处
-CREDIT_GREEN = "#22c55e"   # WorkDaddy --wbs-primary，积分条与到期文字主色
-CREDIT_TEXT = "#8a8f99"    # WorkDaddy --wb-color-text-secondary，到期文字次要灰
+CREDIT_GREEN = "#22c55e"   # 外部切号服务 --wbs-primary，积分条与到期文字主色
+CREDIT_TEXT = "#8a8f99"    # 外部切号服务 --wb-color-text-secondary，到期文字次要灰
 COOL_INDIGO = CREDIT_TEXT  # 兼容旧引用：已过期以外的常规档位统一中性灰
 COOL_BLUE = CREDIT_TEXT
 COOL_CYAN = CREDIT_TEXT
@@ -157,10 +157,10 @@ BUDDY_AT = {"at": 0}
 
 
 def load_credits(budget=None):
-    """实时余额优先（官方 get-user-resource），取不到才回落 WorkDaddy 旧缓存。
+    """实时余额优先（官方 get-user-resource），取不到才回落外部切号服务旧缓存。
 
     0.6.0 起同时把每个账号的积分段（余量 + 到期时间）带出来，写进 CREDIT_INFO，
-    面板据此展示「最近到期」列与到期分布，口径对齐 WorkDaddy credit-segments.js。
+    面板据此展示「最近到期」列与到期分布，口径对齐外部切号服务 credit-segments.js。
     0.8.20：budget 秒是整批硬预算，到点未回的号直接按 stale 处理，用旧值顶上。
     """
     out = {}; stale = set(); asof = {}; info = {}
@@ -191,7 +191,7 @@ def load_credits(budget=None):
         v = old.get(u); c = (v.get("credits") if isinstance(v, dict) else None)
         if isinstance(c, (int, float)):
             out[u] = float(c)
-        # 0.7.6：workmom 自己的缓存写的是 segments，只有 WorkDaddy 旧缓存用 creditSegments，两个都认
+        # 0.7.6：workmom 自己的缓存写的是 segments，只有外部切号服务旧缓存用 creditSegments，两个都认
         segs0 = ((v.get("segments") if isinstance(v, dict) else None)
                  or (v.get("creditSegments") if isinstance(v, dict) else None) or [])
         segs = []
@@ -462,7 +462,7 @@ def fmt_exp(exp_ms):
 
 
 def fmt_cr_exp(exp_ms):
-    """积分最近一次蒸发的时刻 → "12-17 00:52"（对齐 WorkDaddy 的到期显示）。"""
+    """积分最近一次蒸发的时刻 → "12-17 00:52"（对齐外部切号服务的到期显示）。"""
     if not exp_ms:
         return "—"
     try:
@@ -520,7 +520,7 @@ BUDDY_TEXT = {
 
 
 def fmt_buddy(rec):
-    """喵喵旅行状态 → 一行短文本（对齐 WorkDaddy 旅行状态文案）。"""
+    """喵喵旅行状态 → 一行短文本（对齐外部切号服务旅行状态文案）。"""
     if not isinstance(rec, dict) or not rec:
         return "—"
     if rec.get("err"):
@@ -580,7 +580,7 @@ def fmt_left_precise(days):
 def credit_tip_text(uid, ent, name=""):
     """「积分最近到期」悬浮明细（0.7.6）：这号有多少积分、还有多久到期、逐段到期分布。
 
-    口径对齐 WorkDaddy 的积分段 tooltip：总额 + 每段金额 / 到期时刻 / 剩余时间。
+    口径对齐外部切号服务的积分段 tooltip：总额 + 每段金额 / 到期时刻 / 剩余时间。
     """
     title = name or (uid or "")[:8]
     if not isinstance(ent, dict) or not ent:
@@ -1078,7 +1078,7 @@ class App:
         self.rowmap = {}
         self.mmodel = {}                  # 模型表 iid -> model
 
-        root.title("%s · WorkBuddy 账号与模型总控" % WM.APP_NAME)
+        root.title("%s · 客户端 账号与模型总控" % WM.APP_NAME)
         root.geometry("1420x820")
         root.configure(bg=BG)
         root.minsize(1180, 680)
@@ -1244,7 +1244,7 @@ class App:
             self.stat_labels[key] = lb
 
         # ---------- 账号表 ----------
-        tk.Label(root, text="账号额度 · 积分到期 · 喵喵旅行　（双击某一行 = 无感切到那个号，不重启 WorkBuddy）",
+        tk.Label(root, text="账号额度 · 积分到期 · 喵喵旅行　（双击某一行 = 无感切到那个号，不重启 客户端）",
                  bg=BG, fg=FG, font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=16, pady=(2, 4))
 
         wrap1 = tk.Frame(root, bg=BG)
@@ -1267,7 +1267,7 @@ class App:
         self.t1.tag_configure("ok", foreground=GREEN)
         self.t1.tag_configure("limited", foreground=RED)
         self.t1.tag_configure("now", background=HEAD)
-        # 到期紧迫度配色：0.8.10 照 WorkDaddy —— 只有一个主绿 + 中性灰，不分色相；
+        # 到期紧迫度配色：0.8.10 照外部切号服务 —— 只有一个主绿 + 中性灰，不分色相；
         # 已过期用警示红加粗，与 web/style.css 的 .credit-label.exp0 保持一致
         self.t1.tag_configure("exp0", foreground=RED)
         self.t1.tag_configure("exp1", foreground=CREDIT_TEXT)
@@ -1693,7 +1693,7 @@ class App:
 
     def start_switch(self, uid, name, force=False):
         self._start_busy("切号中…",
-                         "→ 无感切到 %s%s（写登录文件 + CDP 刷新页面，不重启 WorkBuddy）"
+                         "→ 无感切到 %s%s（写登录文件 + CDP 刷新页面，不重启 客户端）"
                          % (name, "（强制）" if force else ""))
         threading.Thread(target=self._switch_worker, args=(uid, name, force), daemon=True).start()
 
@@ -1708,7 +1708,7 @@ class App:
             if not ok:
                 if info.get("need_relogin"):
                     self.msgq.put(("done", "✘ 没切：%s 的快照登录态已被服务端注销，写回去你现在就掉线，"
-                                           "已拦住。要切它，先在 WorkBuddy 里重新登录这个号。"
+                                           "已拦住。要切它，先在 客户端 里重新登录这个号。"
                                    % (info.get("nickname") or name), RED))
                     return
                 self.msgq.put(("done", "无感切号没成：%s —— 想走老路就点右上「重启 WB(兜底)」"
@@ -1810,7 +1810,7 @@ class App:
                 pass
 
     # ---------------------------------------------------------------- 无感登录
-    # ================================================== 0.7.0 T0 移植（对标 WorkDaddy）
+    # ================================================== 0.7.0 T0 移植（对标外部切号服务）
     def _boot_models_scan(self):
         """开机只刷客户端模型目录（不探活、不改 known_models），几百毫秒出结果。"""
         if X is None:
@@ -1919,7 +1919,7 @@ class App:
         for m in dead:
             rows.append(_row(m, "不可用"))
         if via == "relay":
-            channel = "本机反代（WorkBuddy 当前登录态）"
+            channel = "本机反代（客户端 当前登录态）"
         elif via.startswith("direct"):
             channel = "备份账号直连官方（%s）" % via.split(":")[-1]
         else:
@@ -1941,7 +1941,7 @@ class App:
 
     # ------------------------------------------------ 刷新可用模型（随时看有哪些模型）
     def refresh_models_manual(self):
-        """重新读 WorkBuddy 客户端模型目录 + 逐个探活，回写 known_models，面板随即可见。"""
+        """重新读客户端模型目录 + 逐个探活，回写 known_models，面板随即可见。"""
         if not self._need_extras():
             return
         if getattr(self, "_mrefresh_busy", False):
@@ -1952,7 +1952,7 @@ class App:
             self.btn_models.config(state="disabled")
         except Exception:
             pass
-        self.set_bar("→ 正在读 WorkBuddy 模型目录 + 逐个探活（约 20~30 秒）……", YELLOW)
+        self.set_bar("→ 正在读 客户端 模型目录 + 逐个探活（约 20~30 秒）……", YELLOW)
         threading.Thread(target=self._mrefresh_worker, daemon=True).start()
 
     def _mrefresh_worker(self):
@@ -2095,7 +2095,7 @@ class App:
                 % (t.get("days"), self._fmt_tok(tt.get("in")), self._fmt_tok(tt.get("out")),
                    self._fmt_tok(tt.get("cread")), self._fmt_tok(tt.get("cwrite")),
                    tt.get("requests") or 0, t.get("files") or 0, float(t.get("cost_sec") or 0)))
-        self._popup_table("Token 用量（本地 WorkBuddy/CodeBuddy 会话）", note,
+        self._popup_table("Token 用量（本地 客户端/CodeBuddy 会话）", note,
                           ("day", "in", "out", "cread", "cwrite", "hit", "req"),
                           ("日期", "输入", "输出", "缓存读", "缓存写", "命中率", "请求"),
                           rows, (120, 96, 96, 96, 86, 78, 70))
@@ -2168,7 +2168,7 @@ class App:
             self.set_bar("授权流程还在跑，先等它出结果……", YELLOW)
             return
         self._oauth_busy = True
-        self.set_bar("→ 正在申请授权链接（不会打断当前 WorkBuddy 登录）……", YELLOW)
+        self.set_bar("→ 正在申请授权链接（不会打断当前 客户端 登录）……", YELLOW)
         self.btn_login.config(state="disabled")
         threading.Thread(target=self._oauth_worker, daemon=True).start()
 
@@ -2176,7 +2176,7 @@ class App:
         try:
             state, url = WM.oauth_start()
             WM.open_url(url)
-            self.msgq.put(("bar", "浏览器已打开授权页（state=%s…），请在网页里登录目标 WorkBuddy 账号，登录完会自动入库……"
+            self.msgq.put(("bar", "浏览器已打开授权页（state=%s…），请在网页里登录目标 客户端 账号，登录完会自动入库……"
                            % state[:8], YELLOW))
             deadline = time.time() + 300
             while time.time() < deadline:
@@ -2438,7 +2438,7 @@ class App:
 
     # ---------------------------------------------------------------- 到期分布
     def show_credit_popup(self):
-        """积分到期分布弹窗（对标 WorkDaddy 的「积分到期分布」）。"""
+        """积分到期分布弹窗（对标外部切号服务的「积分到期分布」）。"""
         try:
             bk = WM.summarize_credit_days(CREDIT_INFO)
         except Exception:
@@ -2536,14 +2536,14 @@ class App:
             self.set_bar("正在忙，等这次跑完再点。", YELLOW)
             return
         self._start_busy("重启 WB 中…",
-                         "→ 兜底重启 WorkBuddy（约 20~90 秒，期间反代拿不到号）", YELLOW)
+                         "→ 兜底重启 客户端（约 20~90 秒，期间反代拿不到号）", YELLOW)
         threading.Thread(target=self._restart_worker, daemon=True).start()
 
     def _restart_worker(self):
         try:
             ok = WM.restart_wb()
             if ok:
-                self.msgq.put(("done", "✔ WorkBuddy 已带 CDP %d 重启完成" % int(WM.cfg()["cdp_port"]), GREEN))
+                self.msgq.put(("done", "✔ 客户端 已带 CDP %d 重启完成" % int(WM.cfg()["cdp_port"]), GREEN))
             else:
                 st = WM.restart_state() if hasattr(WM, "restart_state") else {}
                 why = (st.get("restart_fail_reason") or "未知原因")

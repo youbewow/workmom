@@ -1,12 +1,12 @@
 ﻿# -*- coding: utf-8 -*-
-"""workmom HTML 面板（0.8.0 批1）—— pywebview + WebView2 自渲染，不注入 WorkBuddy。
+"""workmom HTML 面板（0.8.0 批1）—— pywebview + WebView2 自渲染，不注入客户端。
 
 设计要点
 --------
 1. 数据全部在进程内直接复用 dashboard.py 的模块级取数函数（sync_accounts / load_* /
    quota_of / checkin_state / credit_tip_text ...），口径与旧 Tk 面板 100% 一致，
    不存在"两套算法对不上"的问题。
-2. 不开新端口、不走 HTTP、不做注入、不碰 WorkBuddy 进程。
+2. 不开新端口、不走 HTTP、不做注入、不碰客户端进程。
 3. 不写登录文件。唯一会写登录态的动作是用户双击切号，走的是和旧面板同一个
    workmom_core.seamless_switch()。
 4. 报错不再不可见：excepthook / threading.excepthook / 前端 onerror 全部落到
@@ -66,7 +66,7 @@ def _index_url():
 ICON_FILE = os.path.join(BASE, "assets", "workmom_panel.ico")
 APP_USER_MODEL_ID = "Workmom.Panel"
 
-VERSION = "0.9.7"
+VERSION = "0.9.8"
 
 # 0.9.6：方案A 双认证目录适配（WorkBuddy 5.13.1 把登录位迁到 ~/.workbuddy/auth）
 #   workmom 现在同时认新旧两个认证目录，写回时双写并逐份指纹核对，升级前后都能无感切号
@@ -181,7 +181,7 @@ except Exception:
 
 
 # ---------------------------------------------------------------------------
-# 账号名：WorkBuddy 5.12.3 起把 nickname/phone 换成了 $wbEncrypted 信封，
+# 账号名：客户端 5.12.3 起把 nickname/phone 换成了 $wbEncrypted 信封，
 # workmom_core 取不到密钥就把它 str() 成了 "{'$wbEncrypted': 1, 'envelope': ...}"。
 # 明文只在 meta（load_meta）里还留着，所以名字以 meta 为准，加密串一律拒绝显示。
 # ---------------------------------------------------------------------------
@@ -215,7 +215,7 @@ def nick_of(uid, meta=None):
 
 # ---------------------------------------------------------------------------
 # 积分条：width = 金额占比，颜色 = 到期紧迫度
-#   0.8.10 起不再自己发明配色，整条 1:1 照抄 WorkDaddy：
+#   0.8.10 起不再自己发明配色，整条 1:1 照抄外部切号服务：
 #     · 色：单一主绿 #22c55e（= inject.js 的 --wbs-primary），全条同一色相；
 #     · alpha：creditOpacity(days) = 0.05 + 0.95*clamp(days-1,0,29)/29，
 #       剩余天数少 → 淡，剩余天数多 → 实（近到期 0.05，30 天+ 1.00）；
@@ -253,12 +253,12 @@ def credit_tier(exp_ms, days=None):
 
 
 def credit_alpha(exp_ms):
-    """1:1 照抄 WorkDaddy inject.js 的 creditOpacity(days)：
+    """1:1 照抄外部切号服务 inject.js 的 creditOpacity(days)：
 
         return 0.05 + 0.95 * Math.max(0, Math.min(29, Number(days) - 1)) / 29;
 
     含义：剩余天数越少 → 越淡（1 天内 0.05，几乎贴到槽底色）；剩余天数越多
-    → 越实（30 天及以上 1.00 全实）。无到期时间（长期有效）WorkDaddy 直接
+    → 越实（30 天及以上 1.00 全实）。无到期时间（长期有效）外部切号服务直接
     返回 1，这里保持一致。不引入任何红 / 橙 / 黄色相，只有同一种绿在深浅。
     """
     if not exp_ms:
@@ -288,7 +288,7 @@ def seg_amount(seg):
 
 
 def credit_segments(uid, ent):
-    """把缓存里的 segments 转成前端要的 [{w, alpha, tip}]，排序照抄 WorkDaddy：
+    """把缓存里的 segments 转成前端要的 [{w, alpha, tip}]，排序照抄外部切号服务：
     有到期时间的按时间升序在前，无到期时间的排最后。"""
     if not isinstance(ent, dict):
         return []
@@ -314,7 +314,7 @@ def credit_segments(uid, ent):
         elif "code_" in src:
             src = "code_" + src.split("code_")[-1].split("_")[0]
         tier = credit_tier(exp, WM.credit_expiry_days(exp) if exp else None)
-        tip = "%s credits\n%s%s\n紧迫度 %s（WorkDaddy 口径 alpha=%s，剩余越多越实）" % (
+        tip = "%s credits\n%s%s\n紧迫度 %s（alpha=%s，剩余越多越实）" % (
             D.fmt_credits(amt), when, ("　" + src) if src else "",
             TIER_TEXT.get(tier, "—"), credit_alpha(exp))
         out.append({"w": round(w, 4), "alpha": credit_alpha(exp), "tier": tier, "tip": tip})
@@ -1007,7 +1007,7 @@ class Api(object):
                            % int(info.get("wait_s") or 0))
                 elif info.get("need_relogin"):
                     msg = ("✘ 没切：%s 的快照登录态已被服务端注销，写回去你现在就掉线，已拦住。"
-                           "要切它，先在 WorkBuddy 里重新登录这个号。" % tgt)
+                           "要切它，先在客户端里重新登录这个号。" % tgt)
                 else:
                     msg = "无感切号没成：%s —— 想走老路就点「重启 WB(兜底)」" % str(
                         info.get("error") or info)[:150]
@@ -1121,6 +1121,12 @@ class Api(object):
         return self._sync(lambda: A.dsh_backups())
     def dsh_relay(self):
         return self._sync(lambda: A.dsh_relay_list())
+    def dsh_whitelist(self):
+        return self._sync(lambda: A.dsh_whitelist())
+    def dsh_whitelist_add(self, ids=None, dry_run=False, to_dsh=False, provider=None, profile=None):
+        return self._act("dsh_wl_add",
+                         lambda: A.do_dsh_whitelist_add(ids, dry_run, to_dsh, provider, profile),
+                         "探活 + 写白名单（每个模型 5~40 秒）…")
     def dsh_selftest(self, front="?"):
         return self._sync(lambda: A.dsh_selftest(front))
 
@@ -1169,14 +1175,14 @@ class Api(object):
         return self._act("cat_" + m, lambda: A.do_cat(m),
                          "只领喵喵奖励（逐号）…" if m == "claim" else "派喵喵去旅行 + 到站领奖…")
 
-    # ---- 重启 WorkBuddy ----
+    # ---- 重启客户端 ----
     def restart_wb(self):
-        return self._act("restart_wb", A.do_restart_wb, "重启 WorkBuddy（20~90 秒）…")
+        return self._act("restart_wb", A.do_restart_wb, "重启客户端（20~90 秒）…")
 
-    # ---- 清 WorkBuddy 登出标记（标记在 = WB 忽略登录文件，切号白切）----
+    # ---- 清客户端登出标记（标记在 = WB 忽略登录文件，切号白切）----
     def clear_logout_marker(self):
         return self._act("clear_logout_marker", A.do_clear_logout_marker,
-                         "清理 WorkBuddy 登出标记…")
+                         "清理登出标记…")
 
     def logout_marker_state(self):
         return self._sync(WM.logout_marker_state)

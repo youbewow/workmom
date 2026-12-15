@@ -1,6 +1,6 @@
 /* workmom HTML 面板 0.8.0 批1
    前端只做渲染与交互，所有数据来自 Python 进程内 api.get_snapshot()，
-   不调 HTTP、不读文件、不碰 WorkBuddy。 */
+   不调 HTTP、不读文件、不碰客户端。 */
 "use strict";
 
 var API = null;              // window.pywebview.api
@@ -351,7 +351,7 @@ function cntCls(txt) {
   return "c-green";
 }
 
-/* 积分到期条：架构照抄 WorkDaddy（flex 分段 + 金额比例宽度 + 天数控制透明度） */
+/* 积分到期条：flex 分段 + 金额比例宽度 + 天数控制透明度 */
 function creditCellHtml(r) {
   var segs = r.segs || [];
   var label = r.cr_exp_txt || "—";
@@ -371,8 +371,8 @@ function creditCellHtml(r) {
 
   var bars = segs.map(function (g) {
     var st = "--credit-alpha:" + g.alpha + ";flex:" + g.w + " 1 0;";
-    // 0.8.10：条 1:1 照 WorkDaddy —— 单色主绿 #22c55e，只有 alpha 深浅，
-    // alpha 由后端 creditOpacity(days) 给出（剩余少=淡，剩余多=实），无分档色相
+    // 0.8.10：整条单色主绿 #22c55e，只有 alpha 深浅，
+    // alpha 由后端按剩余天数线性给出（剩余少=淡，剩余多=实），无分档色相
     var tcls = g.tier ? " t-" + g.tier : "";
     return '<span class="credit-seg' + tcls + '" style="' + st + '" data-tip="' +
            esc(g.tip || "") + '"></span>';
@@ -729,7 +729,7 @@ function showDist() {
     });
   }
   html.push("<h4>口径</h4>");
-  html.push('<div class="kv"><b>颜色</b><span>0.8.10：完全按 WorkDaddy 来 —— 积分条单一主绿 #22c55e（WorkDaddy 的 --wbs-primary），没有任何红/橙/黄/蓝分档色相；深浅直接沿用 WorkDaddy 的 creditOpacity(days) = 0.05 + 0.95×(剩余天数-1)/29，所以剩余天数少的那段淡、剩余多的那段实（1 天内 5%、10 天≈35%、13 天≈44%、20 天≈67%、30 天以上 100%），观感与 WorkDaddy 面板一致</span></div>');
+  html.push('<div class="kv"><b>颜色</b><span>0.8.10：积分条统一用单一主绿 #22c55e，不做红/橙/黄/蓝分档色相；深浅按剩余天数线性递减 —— alpha = 0.05 + 0.95×(剩余天数-1)/29（1 天内 5%、10 天≈35%、13 天≈44%、20 天≈67%、30 天以上 100%），剩余越少越淡、越多越实</span></div>');
   html.push('<div class="kv"><b>段宽</b><span>按每段金额占该号总积分比例，最小 0.8%</span></div>');
   html.push('<div class="kv"><b>排序</b><span>段按到期时间升序，无到期时间的排最后</span></div>');
   html.push('<div class="kv"><b>数据时间</b><span>' + esc(d.asof || SNAP.asof || "—") + '</span></div>');
@@ -793,7 +793,7 @@ var ACTIONS = {
   model_check:    { label: "模型体检",       fn: function () { return API.model_check(); } },
   sweep:          { label: "额度巡检",       fn: function () { return API.sweep(false); } },
   sweep_hard:     { label: "额度巡检（硬探）", fn: function () { return API.sweep(true); } },
-  restart_wb:     { label: "重启 WorkBuddy", fn: function () { return API.restart_wb(); } },
+  restart_wb:     { label: "重启客户端", fn: function () { return API.restart_wb(); } },
   clear_logout_marker: { label: "清登出标记", fn: function () { return API.clear_logout_marker(); } },
   oauth:          { label: "无感登录新号",   fn: function () { return API.oauth(); } },
   rollback:       { label: "回到上一个可用登录位", fn: function () { return API.rollback(""); } },
@@ -937,16 +937,16 @@ function setActionUI(on) {
 }
 
 /* ------------------------------------------------ 动作 */
-// 会真的发请求/动 WorkBuddy 的动作，先问一句再跑；只读动作（积分汇总）直接跑
+// 会真的发请求/动客户端的动作，先问一句再跑；只读动作（积分汇总）直接跑
 // claim 例外：老马天天点、已经提到顶部独立按钮，再问一遍纯属挡路，直接跑
 var NEED_CONFIRM = {
   growth:         "会对每个号跑一遍成长中心（抽奖/接任务/开盲盒），耗额度，几十秒起步。",
   cat_depart:     "会给每个号派喵喵出门旅行，之后要等它到站才能领奖。",
   cat_claim:      "会给每个号领喵喵到站的奖励，没到站的号会跳过。",
   keepchat:       "会给每个号真发一条保活消息，耗额度，慢的话几分钟。",
-  restart_wb:     "会重启 WorkBuddy 本体，重启期间面板取不到数，20~90 秒。",
+  restart_wb:     "会重启客户端本体，重启期间面板取不到数，20~90 秒。",
   sweep_hard:     "硬探额度会忽略失败节流，把每个模型都真打一遍，慢且费额度。",
-  rollback:       "会把最近一份登录位快照原样写回活跃登录位（覆盖当前登录文件），写完自动刷新 WorkBuddy。"
+  rollback:       "会把最近一份登录位快照原样写回活跃登录位（覆盖当前登录文件），写完自动刷新客户端。"
 };
 
 function askConfirm(key) {

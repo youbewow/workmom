@@ -160,7 +160,7 @@ def anthropic_to_openai(req):
             else:
                 messages.append({"role": "user", "content": conv})
 
-    body = {"messages": messages, "stream": True}
+    body = {"messages": messages, "stream": True, "model": req.get("model") or ""}
 
     # tools
     tools = []
@@ -450,7 +450,7 @@ def responses_to_openai(req):
             else:
                 continue
 
-    body = {"messages": messages, "stream": True}
+    body = {"messages": messages, "stream": True, "model": req.get("model") or ""}
 
     tools = []
     for t in _as_list(req.get("tools")):

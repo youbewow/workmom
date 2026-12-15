@@ -26,7 +26,7 @@ wm_watch.py — workmom 幂等自愈体检器（0.8.23 新增）
   python wm_watch.py --print-task    # 打印计划任务注册命令，不执行
 
 边界（刻意不做的事）：
-  - 不启动 / 重启 WorkBuddy 本体（那是切号链路的事，误拉会让 CDP 端口打架）。
+  - 不启动 / 重启客户端本体（那是切号链路的事，误拉会让 CDP 端口打架）。
   - 不动 config.json，不动硬闸 auth_write_disabled。
   - 不改任何登录位文件，不碰认证目录。
 """

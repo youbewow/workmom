@@ -1,14 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 9786fb266a4a0ba7e741af4014ef6d27_12f812c8f56311f1b65e52540072b1e8
-    ReservedCode1: TZc0SmKJkMrZ1u0mM+N1vi4yzb0txcJLsrVaAJEfiAWmVNAJGL/2JoH5Z26buKdEETGdKkuvwcUnSFuDhJiT2SEEvWJrlY6DjLZ/OsX+W8kBfHlAF3noWmU5T8KI3HwFobocqeFYUw/MvoWTANXsJoB2Rox7eH4mOpgrUwzfXlb8Ti06W762Ira8IIY=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 9786fb266a4a0ba7e741af4014ef6d27_12f812c8f56311f1b65e52540072b1e8
-    ReservedCode2: TZc0SmKJkMrZ1u0mM+N1vi4yzb0txcJLsrVaAJEfiAWmVNAJGL/2JoH5Z26buKdEETGdKkuvwcUnSFuDhJiT2SEEvWJrlY6DjLZ/OsX+W8kBfHlAF3noWmU5T8KI3HwFobocqeFYUw/MvoWTANXsJoB2Rox7eH4mOpgrUwzfXlb8Ti06W762Ira8IIY=
----
-
 # workmom 开源完善计划书
 
 > 定位：不售卖，只把工具做到同赛道顶尖，然后开源。
@@ -434,4 +423,3 @@ P2-9 + P2-10 + P2-11 开源三件套
 | 仓库 remote | 无 |
 | CI | 无 |
 | 已知性能数字 | 切号 5.1s（其余无） |
-*（内容由AI生成，仅供参考）*

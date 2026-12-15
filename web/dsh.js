@@ -118,6 +118,17 @@
       + '      <button class="dsh-mini" id="dsh-reload">重读配置</button>'
       + '    </div>'
       + '    <div class="dsh-tip" id="dsh-file">-</div>'
+      + '    <div class="dsh-sec">反代白名单（新模型能不能被认出来）<span class="grow"></span>'
+      + '      <button class="dsh-mini" id="dsh-wl-refresh">刷新</button></div>'
+      + '    <div class="dsh-tip" id="dsh-wl-tip">反代认不出模型名就会静默回落成默认模型，还照样返回 200。加进白名单前必须探活。</div>'
+      + '    <div class="dsh-row">'
+      + '      <span class="dsh-lab">加白名单</span>'
+      + '      <input class="dsh-in sm2" id="dsh-wl-in" placeholder="新模型名，如 glm-5.4（空格/逗号可填多个）">'
+      + '      <button class="dsh-mini" id="dsh-wl-add">探活并加入</button>'
+      + '      <label class="dsh-tip" style="margin:0;white-space:nowrap"><input type="checkbox" id="dsh-wl-todsh"> 顺手写进 DSH</label>'
+      + '    </div>'
+      + '    <div id="dsh-wl-gaps" class="dsh-tip"></div>'
+      + '    <div id="dsh-wl-box" style="max-height:150px;overflow:auto"></div>'
       + '    <div class="dsh-sec">反代里能用的模型<span class="grow"></span>'
       + '      <button class="dsh-mini" id="dsh-relay">看反代清单</button></div>'
       + '    <div id="dsh-relaybox" hidden></div>'
@@ -160,6 +171,9 @@
     $("dsh-restore").addEventListener("click", restoreBackup);
     $("dsh-reset").addEventListener("click", function () { load(true); logline("已丢弃未保存改动"); });
     $("dsh-relay").addEventListener("click", showRelayModels);
+    $("dsh-wl-refresh").addEventListener("click", loadWhitelist);
+    $("dsh-wl-add").addEventListener("click", addWhitelist);
+    $("dsh-wl-in").addEventListener("keydown", function (e) { if (e.key === "Enter") addWhitelist(); });
   }
 
   function sel() {
@@ -300,7 +314,7 @@
   /* ---------------- 动作 ---------------- */
   function setBusy(b, msg) {
     BUSY = b;
-    ["dsh-save", "dsh-probe", "dsh-restart", "dsh-restore", "dsh-reload", "dsh-add"].forEach(function (id) {
+    ["dsh-save", "dsh-probe", "dsh-restart", "dsh-restore", "dsh-reload", "dsh-add", "dsh-wl-add", "dsh-wl-refresh"].forEach(function (id) {
       var el = $(id); if (el) el.disabled = b;
     });
     if (b && msg) status(msg);
@@ -470,11 +484,86 @@
     }).catch(function (e) { setBusy(false); logline("取反代清单异常：" + e); });
   }
 
+  /* ---------------- 反代白名单 ----------------
+     为什么要这块：反代（server.py）只认白名单里的模型名，客户端一上新模型，
+     反代认不出就把请求静默回落成默认模型，还回 200 —— 客户端看着"能用"，其实答的
+     是另一个模型。所以加白名单必须探活，探活不过自动撤回。
+  --------------------------------------------- */
+  function loadWhitelist() {
+    var A = api();
+    if (!A || !A.dsh_whitelist) { logline("面板后端没有 dsh_whitelist 接口（面板是不是没重启？）"); return; }
+    A.dsh_whitelist().then(function (r) {
+      if (!r || r.ok === false) { logline("读白名单失败：" + ((r && r.msg) || "未知")); return; }
+      var tip = $("dsh-wl-tip");
+      if (tip) {
+        tip.innerHTML = "白名单 <b>" + (r.count || 0) + "</b> 个"
+          + (r.file ? "（" + esc(r.file).replace(/^.*[\\\/]/, "") + "）" : "")
+          + "，客户端模型目录 <b>" + ((r.catalog || []).length) + "</b> 个"
+          + (r.catalog_source ? "（" + esc(r.catalog_source).replace(/^.*versions[\\\/]/, "") + "）" : "");
+      }
+      var box = $("dsh-wl-box");
+      if (box) {
+        var html = "";
+        (r.models || []).forEach(function (id) {
+          var inDsh = (r.dsh_models || []).indexOf(id) >= 0;
+          html += '<span class="dsh-chip have" title="' + esc(inDsh ? "已在 DSH 清单里" : "白名单已有") + '">'
+            + esc(id) + (inDsh ? "<i>DSH</i>" : "") + "</span>";
+        });
+        box.innerHTML = html || '<div class="dsh-tip">白名单是空的？先看 config.json 里 known_models。</div>';
+      }
+      var gp = $("dsh-wl-gaps");
+      var gaps = r.gaps || [];
+      if (gp) {
+        if (!gaps.length) {
+          gp.innerHTML = "客户端里的模型反代都认得，没有缺口。";
+        } else {
+          gp.innerHTML = "客户端有、白名单还没有（<b>" + gaps.length + "</b> 个，点一下填进输入框）：";
+          gaps.forEach(function (id) {
+            gp.innerHTML += '<button class="dsh-chip" data-wl="' + esc(id) + '">' + esc(id) + "</button>";
+          });
+          gp.querySelectorAll("[data-wl]").forEach(function (b) {
+            b.addEventListener("click", function () {
+              var inp = $("dsh-wl-in");
+              if (!inp) return;
+              inp.value = inp.value.trim() ? (inp.value.trim() + " " + b.dataset.wl) : b.dataset.wl;
+              inp.focus();
+            });
+          });
+        }
+      }
+    }).catch(function (e) { logline("读白名单异常：" + e); });
+  }
+
+  function addWhitelist() {
+    var A = api();
+    if (!A || !A.dsh_whitelist_add) { logline("面板后端没有 dsh_whitelist_add 接口（面板是不是没重启？）"); return; }
+    var raw = ($("dsh-wl-in") && $("dsh-wl-in").value || "").trim();
+    if (!raw) { logline("先在输入框里填模型名"); if ($("dsh-wl-in")) $("dsh-wl-in").focus(); return; }
+    var ids = raw.split(/[\s,，、;；]+/).filter(function (x) { return !!x; });
+    var toDsh = !!($("dsh-wl-todsh") && $("dsh-wl-todsh").checked);
+    logline("白名单：开始探活 " + ids.join("、") + (toDsh ? "（通过后写进 DSH）" : ""));
+    setBusy(true, "探活中，每个模型 5~40 秒…");
+    A.dsh_whitelist_add(ids, false, toDsh, null, null).then(function (r) {
+      setBusy(false);
+      if (!r || r.ok === false) { logline("白名单没加成：" + ((r && r.msg) || "未知")); loadWhitelist(); return; }
+      logline("白名单：" + (r.msg || "完成"));
+      var p = r.payload || {};
+      (p.failed || []).forEach(function (f) {
+        logline("  没通过 " + f.id + " → " + (f.state || "?") + "：" + (f.note || ""));
+      });
+      var inp = $("dsh-wl-in");
+      if (inp) inp.value = "";
+      loadWhitelist();
+      if (toDsh) load(true);
+    }).catch(function (e) { setBusy(false); logline("白名单异常：" + e); });
+  }
+
   /* ---------------- 开关 ---------------- */
   function open() {
     injectStyle(); injectBox();
     $("dsh-mask").hidden = false;
     load(true);
+    loadWhitelist();
   }
   function close() { if ($("dsh-mask")) $("dsh-mask").hidden = true; }
 

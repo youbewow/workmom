@@ -10,7 +10,7 @@ pytest 实际收集 0 个用例 —— 那等于没有测试。现在改成"分�
 | --- | --- | --- | --- |
 | `offline` | **绝不花钱** | 纯静态分析 / 纯内存数据，不连任何端口 | 默认就跑（`pytest` 不加参数包含它） |
 | `local` | **绝不花钱** | 需要本机真实文件（只读），如 `data/accounts/*.info`、`config.json` | `pytest -m local` |
-| `network` | **会烧额度** | 真打上游 WorkBuddy | `set WM_ALLOW_NETWORK=1` 后 `pytest -m network` |
+| `network` | **会烧额度** | 真打上游客户端 | `set WM_ALLOW_NETWORK=1` 后 `pytest -m network` |
 
 `pytest.ini` 里的默认值是 `addopts = -m "not network and not local"`，
 即：**裸跑 `pytest` 永远不会碰网络、不会碰你的真账号**。这是硬护栏，
@@ -44,7 +44,7 @@ pytest 实际收集 0 个用例 —— 那等于没有测试。现在改成"分�
 
 ## fake_wb 沙盒（`tests/fixtures/fake_wb/`）
 
-造一个假 WorkBuddy，让贡献者不用登自己的号也能测切号逻辑。
+造一个假客户端，让贡献者不用登自己的号也能测切号逻辑。
 
 - `info_factory.py` —— 生成结构等价的假 `.info`。实测本机 9 个真实账号后建模：
   account 段 **21 个必需键 + 4 个可选键**（`loginMethod` / `avatarUrl` /

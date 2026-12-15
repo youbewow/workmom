@@ -388,14 +388,163 @@ def credit_daily_payload(days=7):
         rows, summary="近 %s 天：%s credits" % (rep.get("days") or days, fmtc(rep.get("total") or 0)))}
 
 
-def token_stats_payload(days=30):
-    if XM is None:
-        return {"ok": False, "error": "workmom_extras 导入失败：%s" % XM_ERR}
+def _usage_log_path():
+    return os.path.join(LOGDIR, "usage.jsonl")
+
+
+def _pnum(d, keys):
+    for k in keys:
+        v = d.get(k)
+        if v is None or v == "":
+            continue
+        try:
+            return int(float(v))
+        except Exception:
+            continue
+    return 0
+
+
+# ---------------------------------------------------------------- Token 价值估算
+# 单价口径：各模型官方 API 公开价，单位 元 / 百万 tokens。
+# 输入取「缓存未命中」标准价（偏保守，实际有缓存命中会更便宜）。
+# 可用 config.json 覆盖，不用改代码：
+#   "pricing": {"default": [5.0, 20.0], "models": {"minimax-m4": [5.0, 20.0]}}
+_PRICING_BUILTIN = {
+    "deepseek-v4.1-flash": (2.0, 8.0),     # DeepSeek 官方 deepseek-flash 高峰价
+    "deepseek-v4-flash": (2.0, 8.0),       # 旧名，官方按 Flash 计费
+    "deepseek-v4-pro": (9.0, 27.0),        # DeepSeek 官方 v4-pro 高峰价
+    "minimax-m4": (5.0, 20.0),             # MiniMax 官方 M4
+    "minimax-m3.1": (1.0, 4.0),            # MiniMax M3.1-Flash
+    "minimax-m3": (4.2, 16.8),             # MiniMax M3 ≤512k 标准档
+    "minimax-m2.7": (1.0, 4.0),            # 老小模型，按 Flash 档近似
+    "minimax-m2.5": (1.0, 4.0),
+    "minimax-m2": (4.2, 16.8),
+    "kimi-k3.1-pro": (13.0, 68.0),         # Kimi 官方 k3.1-pro
+    "kimi-k3": (20.0, 100.0),              # Kimi 官方 k3
+    "glm-5.4": (8.0, 28.0),                # 智谱官方
+    "glm-5.3-flash": (0.8, 2.8),
+    "glm-5.3": (8.0, 28.0),
+}
+_PRICING_DEFAULT = (5.0, 20.0)
+# 缓存命中时的输入单价（元/百万 tokens），用于给出「实际扣费下限」参考
+_PRICING_CACHED = {
+    "deepseek-v4.1-flash": 0.30,   # DeepSeek 官方 缓存命中高峰价
+    "deepseek-v4-flash": 0.30,
+    "deepseek-v4-pro": 1.40,
+    "minimax-m4": 0.30,            # MiniMax 官方 缓存读取
+    "minimax-m3.1": 0.10,
+    "minimax-m3": 0.84,
+    "minimax-m2.7": 0.10,
+    "minimax-m2.5": 0.10,
+    "minimax-m2": 0.84,
+    "kimi-k3.1-pro": 1.30,         # Kimi 官方 缓存命中
+    "kimi-k3": 2.00,
+    "glm-5.4": 2.00,               # 智谱官方 缓存命中
+    "glm-5.3-flash": 0.23,
+    "glm-5.3": 2.00,
+}
+_PRICING_CACHE = {"at": 0.0, "table": None, "default": None}
+
+
+def _pricing_table():
+    """返回 (价格表, 兜底单价)。优先级：config.json 的 pricing 段 > 内置官方价。"""
+    now = time.time()
+    if _PRICING_CACHE["table"] is not None and now - _PRICING_CACHE["at"] < 30:
+        return _PRICING_CACHE["table"], _PRICING_CACHE["default"]
+    table = dict(_PRICING_BUILTIN)
+    dft = _PRICING_DEFAULT
+    cfg = {}
     try:
-        rep = XM.token_report(days) or {}
-    except Exception as e:
-        log("token_report 失败\n" + traceback.format_exc())
-        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        with open(os.path.join(BASE, "config.json"), "r", encoding="utf-8") as f:
+            cfg = json.load(f) or {}
+    except Exception:
+        cfg = {}
+    pr = cfg.get("pricing") if isinstance(cfg, dict) else None
+    if isinstance(pr, dict):
+        d = pr.get("default")
+        if isinstance(d, (list, tuple)) and len(d) >= 2:
+            try:
+                dft = (float(d[0]), float(d[1]))
+            except Exception:
+                pass
+        ms = pr.get("models")
+        if isinstance(ms, dict):
+            for k, v in ms.items():
+                if isinstance(v, (list, tuple)) and len(v) >= 2:
+                    try:
+                        table[str(k).strip().lower()] = (float(v[0]), float(v[1]))
+                    except Exception:
+                        continue
+    _PRICING_CACHE["at"] = now
+    _PRICING_CACHE["table"] = table
+    _PRICING_CACHE["default"] = dft
+    return table, dft
+
+
+def _price_of(model, table=None, dft=None):
+    """按模型名最长前缀匹配单价，返回 (输入价, 输出价, 是否命中官方价)。"""
+    if table is None:
+        table, dft = _pricing_table()
+    if dft is None:
+        dft = _PRICING_DEFAULT
+    m = str(model or "").strip().lower()
+    if not m:
+        return dft[0], dft[1], False
+    best = None
+    for key in table:
+        if m == key or m.startswith(key):
+            if best is None or len(key) > len(best):
+                best = key
+    if best is None:
+        return dft[0], dft[1], False
+    p = table[best]
+    return p[0], p[1], True
+
+
+def _cost_cny(tin, tout, price):
+    """按单价估算人民币价值（元），入参是原始整数 tokens。"""
+    try:
+        pin, pout = float(price[0]), float(price[1])
+    except Exception:
+        pin, pout = _PRICING_DEFAULT
+    return (float(tin or 0) * pin + float(tout or 0) * pout) / 1000000.0
+
+
+def _price_cached_of(model, table=None, dft=None):
+    """缓存命中时的输入单价；未知模型按未命中价的 15% 粗估。"""
+    if table is None:
+        table, dft = _pricing_table()
+    if dft is None:
+        dft = _PRICING_DEFAULT
+    m = str(model or "").strip().lower()
+    best = None
+    for key in _PRICING_CACHED:
+        if m == key or m.startswith(key):
+            if best is None or len(key) > len(best):
+                best = key
+    if best is not None:
+        return _PRICING_CACHED[best]
+    return round(_price_of(model, table, dft)[0] * 0.15, 4)
+
+
+def _money(v):
+    """金额显示：上万用「万」，百元以上一位小数，其余两位。"""
+    try:
+        v = float(v or 0)
+    except Exception:
+        return "¥0"
+    if v >= 10000:
+        return "¥%.2f万" % (v / 10000.0)
+    if v >= 100:
+        return "¥%.1f" % v
+    return "¥%.2f" % v
+
+
+def token_stats_payload(days=30):
+    """Token 用量报表：直接读反代真实记账 logs/usage.jsonl，按 天 x 模型 聚合，附价值估算。"""
+    path = _usage_log_path()
+    if not os.path.exists(path):
+        return {"ok": False, "error": "找不到反代记账文件：%s" % path}
 
     def big(n):
         try:
@@ -408,28 +557,162 @@ def token_stats_payload(days=30):
             n /= 1000.0
         return "%.1fT" % n
 
+    try:
+        days = max(1, int(days or 30))
+    except Exception:
+        days = 30
+    now = time.time()
+    cutoff = time.strftime("%Y-%m-%d", time.localtime(now - (days - 1) * 86400))
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+
+    agg = {}
+    by_model = {}
+    by_day = {}
+    lines_cnt = bad = hits = 0
+    min_day = max_day = ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                lines_cnt += 1
+                try:
+                    d = json.loads(ln)
+                except Exception:
+                    bad += 1
+                    continue
+                if not isinstance(d, dict):
+                    bad += 1
+                    continue
+                day = str(d.get("day") or "").strip()
+                if not day:
+                    day = str(d.get("at") or "").strip()[:10]
+                if not day:
+                    bad += 1
+                    continue
+                if not min_day or day < min_day:
+                    min_day = day
+                if not max_day or day > max_day:
+                    max_day = day
+                if day < cutoff:
+                    continue
+                ti = _pnum(d, ("in", "input", "input_tokens", "prompt_tokens"))
+                to = _pnum(d, ("out", "output", "output_tokens", "completion_tokens"))
+                model = str(d.get("model") or "").strip() or "unknown"
+                hits += 1
+                for box, key in ((agg, (day, model)), (by_model, model), (by_day, day)):
+                    a = box.get(key)
+                    if a is None:
+                        a = box[key] = [0, 0, 0]
+                    a[0] += ti
+                    a[1] += to
+                    a[2] += 1
+    except Exception as e:
+        log("读取 usage.jsonl 失败\n" + traceback.format_exc())
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    keys = sorted(agg.keys(), key=lambda k: (k[0], agg[k][0] + agg[k][1]), reverse=True)
     rows = []
     tot_in = tot_out = tot_req = 0
-    for it in (rep.get("table") or []):
-        tot_in += it.get("in") or 0
-        tot_out += it.get("out") or 0
-        tot_req += it.get("requests") or 0
+    tot_cost = 0.0
+    tot_cost_lo = 0.0
+    cost_by_model = {}
+    cost_by_day = {}
+    unknown_models = set()
+    price_table, price_default = _pricing_table()
+    for k in keys:
+        a = agg[k]
+        tot_in += a[0]
+        tot_out += a[1]
+        tot_req += a[2]
+        pin, pout, matched = _price_of(k[1], price_table, price_default)
+        cost = _cost_cny(a[0], a[1], (pin, pout))
+        tot_cost += cost
+        tot_cost_lo += _cost_cny(a[0], a[1], (_price_cached_of(k[1], price_table, price_default), pout))
+        cost_by_model[k[1]] = cost_by_model.get(k[1], 0.0) + cost
+        cost_by_day[k[0]] = cost_by_day.get(k[0], 0.0) + cost
+        if not matched and (a[0] + a[1]) > 0:
+            unknown_models.add(k[1])
         rows.append({
-            "day": str(it.get("day") or ""),
-            "in": big(it.get("in")), "out": big(it.get("out")),
-            "cr": big(it.get("cache_read")), "cw": big(it.get("cache_write")),
-            "hit": ("%.1f%%" % it["cache_hit"]) if it.get("cache_hit") is not None else "—",
-            "req": str(it.get("requests") or 0),
+            "day": k[0],
+            "model": k[1],
+            "in": big(a[0]),
+            "out": big(a[1]),
+            "sum": big(a[0] + a[1]),
+            "req": str(a[2]),
+            "cost": _money(cost),
         })
-    rows.reverse()
-    note = ("数据源：官方 usage 账单（token 明细）\n近 %s 天：输入 %s　输出 %s　请求 %s 次"
-            % (days, big(tot_in), big(tot_out), tot_req))
+
+    tk = sorted(by_model.items(), key=lambda kv: (kv[1][0] + kv[1][1], kv[1][2]), reverse=True)
+    note_lines = [
+        "数据源：反代真实记账 %s" % path,
+        "文件共 %d 条记录（%s ~ %s），近 %d 天命中 %d 条 / %d 天 / %d 个模型"
+        % (lines_cnt, min_day or "-", max_day or "-", days, hits, len(by_day), len(by_model)),
+        "近 %d 天合计：输入 %s　输出 %s　请求 %s 次　约值 %s"
+        % (days, big(tot_in), big(tot_out), tot_req, _money(tot_cost)),
+    ]
+    d0 = by_day.get(today)
+    if d0:
+        note_lines.append("今日 %s：输入 %s　输出 %s　请求 %s 次　约值 %s"
+                          % (today, big(d0[0]), big(d0[1]), d0[2],
+                             _money(cost_by_day.get(today, 0.0))))
+    else:
+        note_lines.append("今日 %s：暂无记录" % today)
+    note_lines.append("按模型合计（TOP %d）：" % min(len(tk), 8))
+    for name, a in tk[:8]:
+        pin, pout, _m = _price_of(name, price_table, price_default)
+        note_lines.append("　%s　输入 %s　输出 %s　请求 %s 次　约 %s（单价 %g/%g）"
+                          % (name, big(a[0]), big(a[1]), a[2],
+                             _money(cost_by_model.get(name, 0.0)), pin, pout))
+    if len(tk) > 8:
+        rest = [0, 0, 0]
+        for _n, a in tk[8:]:
+            rest[0] += a[0]
+            rest[1] += a[1]
+            rest[2] += a[2]
+        note_lines.append("　其余 %d 个模型　输入 %s　输出 %s　请求 %s 次"
+                          % (len(tk) - 8, big(rest[0]), big(rest[1]), rest[2]))
+    note_lines.append("按日合计（最近 %d 天，含约值）：" % min(len(by_day), 7))
+    for day in sorted(by_day.keys(), reverse=True)[:7]:
+        a = by_day[day]
+        note_lines.append("　%s　输入 %s　输出 %s　请求 %s 次　约 %s"
+                          % (day, big(a[0]), big(a[1]), a[2],
+                             _money(cost_by_day.get(day, 0.0))))
+    if bad:
+        note_lines.append("（跳过无法解析的行 %d 条）" % bad)
+    note_lines.append("—— 约值口径 ——")
+    note_lines.append("价值区间：未命中缓存约 %s（上限）　～　全程命中缓存约 %s（下限）"
+                      % (_money(tot_cost), _money(tot_cost_lo)))
+    note_lines.append("按各家官方 API 公开单价折算的「等价价值」，单位 元/百万 tokens，"
+                      "真实消耗落在这个区间内；它不是平台实际扣的积分（平台走 credits 计费）。")
+    if unknown_models:
+        note_lines.append("未匹配到官方单价的模型按兜底 %g/%g 估算：%s"
+                          % (price_default[0], price_default[1],
+                             "、".join(sorted(unknown_models)[:6])))
+    note_lines.append("要改单价：config.json 里加 \"pricing\": "
+                      "{\"default\": [输入价, 输出价], \"models\": {\"模型名\": [输入价, 输出价]}}，改完刷新面板即生效。")
+    note = "\n".join(note_lines)
+
     return {"ok": True, "payload": _table(
         "Token 用量", note,
-        [_col("day", "日期", 110, "left"), _col("in", "输入", 90), _col("out", "输出", 90),
-         _col("cr", "缓存读", 90), _col("cw", "缓存写", 80), _col("hit", "命中率", 80),
-         _col("req", "请求", 70)],
-        rows, summary="共 %d 天有记录" % len(rows))}
+        [_col("day", "日期", 100, "left"), _col("model", "模型", 160, "left"),
+         _col("in", "输入", 90), _col("out", "输出", 90),
+         _col("sum", "合计", 90), _col("req", "请求", 65),
+         _col("cost", "约值(元)", 95)],
+        rows,
+        summary="近 %d 天：输入 %s ／ 输出 %s ／ 请求 %s 次 ／ 约值 %s"
+                % (days, big(tot_in), big(tot_out), tot_req, _money(tot_cost)),
+        raw={"days": days, "source": path, "by_model": by_model, "by_day": by_day,
+             "cost_total": round(tot_cost, 4),
+             "cost_by_model": {k: round(v, 4) for k, v in cost_by_model.items()},
+             "cost_by_day": {k: round(v, 4) for k, v in cost_by_day.items()},
+             "pricing_default": list(price_default),
+             "pricing_used": {n: list(_price_of(n, price_table, price_default)[:2])
+                              for n in by_model.keys()},
+             "pricing_unknown": sorted(unknown_models)})}
+
+
 
 
 # ---------------------------------------------------------------- 4. 逐号保活
@@ -524,7 +807,7 @@ def do_claim():
         msg = "领积分完成：%d 个成功（其中 %d 个今天早领过了），%d 个失败 · 耗时 %.1fs" % (
             ok, already, bad, time.time() - t0)
         if dead:
-            msg += "｜%d 个号凭证失效(HTTP 401)，得先在 WorkBuddy 里重新登录这些号" % dead
+            msg += "｜%d 个号凭证失效(HTTP 401)，得先在客户端里重新登录这些号" % dead
         payload = _table("领今日积分", "只领今天的签到积分，已领过的会自动跳过\n" + msg,
                          BATCH_COLS, batch_rows(items), summary=msg, raw=res)
     else:
@@ -649,7 +932,7 @@ def credit_summary_payload():
         rows, summary="合计 %s credits · %d 个账号" % (fmtc(total), len(rows)))}
 
 
-# ---------------------------------------------------------------- 9. 重启 WorkBuddy
+# ---------------------------------------------------------------- 9. 重启客户端
 
 def do_restart_wb():
     t0 = time.time()
@@ -669,7 +952,7 @@ def do_restart_wb():
     return {"ok": ok, "msg": msg, "reload": True}
 
 
-# ------------------------------------------------ 9.5 清 WorkBuddy 登出标记
+# ------------------------------------------------ 9.5 清客户端登出标记
 # WB 只看 <auth>.logged-out 这个标记：标记在，登录文件写对了也没用（它直接忽略）。
 # 事故/切号残留时一键清，比为了它去重启 WB 划算得多。
 
@@ -697,7 +980,7 @@ def do_clear_logout_marker(side=False):
     except Exception:
         pass
     return {"ok": bool(done) or not before.get("exists"), "msg": msg, "reload": True,
-            "payload": _table("WorkBuddy 登出标记", "标记存在期间 WB 会忽略登录文件，表现为切号无效/被踢登录",
+            "payload": _table("登出标记", "标记存在期间 WB 会忽略登录文件，表现为切号无效/被踢登录",
                               [_col("k", "项", 120, "left"), _col("v", "值", 420, "left")],
                               rows, summary=msg, raw={"before": before, "detail": why})}
 
@@ -1855,6 +2138,60 @@ def dsh_relay_list():
         cur = None
     return {"ok": True, "models": ids, "n": len(ids), "base": base, "src": src,
             "last_dsh_models": cur or []}
+
+
+def dsh_whitelist():
+    """反代白名单现状 + 客户端有但白名单缺的模型（只读，弹窗打开就刷）。"""
+    try:
+        m = _dshm()
+        wl = m.relay_whitelist()
+        cat = m.wb_catalog()
+        gaps = m.whitelist_gaps()
+        cur = []
+        try:
+            s = m.snapshot()
+            cur = [x.get("id") for x in (s.get("models") or [])]
+        except Exception:
+            cur = []
+        return {"ok": True,
+                "models": wl.get("models") or [],
+                "count": wl.get("count") or 0,
+                "file": wl.get("file") or "",
+                "catalog": cat.get("models") or [],
+                "catalog_source": cat.get("source") or "",
+                "gaps": gaps.get("gaps") if gaps.get("ok") else [],
+                "dsh_models": cur}
+    except Exception as e:
+        log("[dsh] 白名单读取失败\n" + traceback.format_exc())
+        return {"ok": False, "msg": "%s: %s" % (type(e).__name__, e), "models": [], "gaps": []}
+
+
+def do_dsh_whitelist_add(ids=None, dry_run=False, to_dsh=False, provider=None, profile=None):
+    """把一个/多个模型加进反代白名单：探活通过才留，不通过自动撤回。
+
+    to_dsh=True 时，把真正通过的那几个再顺手写进 DSH 的 provider 模型清单。
+    """
+    try:
+        m = _dshm()
+        res = m.ensure_whitelist(ids or [], dry_run=dry_run)
+        if not res.get("ok"):
+            return {"ok": False, "msg": res.get("msg") or "加入白名单失败"}
+        msg = str(res.get("msg") or "")
+        payload = {"added": res.get("added") or [], "failed": res.get("failed") or [],
+                   "before": res.get("before") or [], "after": res.get("after") or [],
+                   "backup": res.get("backup") or "", "dry_run": bool(dry_run)}
+        if to_dsh and (res.get("added")):
+            add = [{"id": x} for x in res["added"]]
+            r2 = do_dsh_apply(add=add, provider=provider, profile=profile)
+            payload["dsh"] = r2
+            if r2.get("ok") is False:
+                return {"ok": False, "msg": msg + "；但写进 DSH 失败：" + str(r2.get("msg") or r2.get("error")),
+                        "payload": payload}
+            msg += "；已同步写进 DSH"
+        return {"ok": True, "msg": msg, "payload": payload, "reload": bool(res.get("added"))}
+    except Exception as e:
+        log("[dsh] 白名单加入失败\n" + traceback.format_exc())
+        return {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
 
 
 def dsh_selftest(front="?"):

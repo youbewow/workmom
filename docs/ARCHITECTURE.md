@@ -129,7 +129,7 @@ Anthropic 的 `thinking` 块上游不认，转发前丢弃；若上游返回 rea
 
 1. 请求头 `X-WM-Model: <模型名>` —— 临时覆盖，不改面板
 2. 面板当前模型 `data/current_model.json`
-3. 请求体里的 `model` —— **仅当**能被识别为 WorkBuddy 已知模型时才采用
+3. 请求体里的 `model` —— **仅当**能被识别为客户端已知模型时才采用
 4. 兜底 `default_model`
 
 所以客户端里写 `claude-sonnet-4-5`、`gpt-5-codex` 这类名字不会被当真，一律走面板选的模型。这是刻意的：
@@ -137,7 +137,7 @@ Anthropic 的 `thinking` 块上游不认，转发前丢弃；若上游返回 rea
 
 ## 五、账号与模型为什么能解耦
 
-- 账号态 = `data/accounts/<uid>.info`（抄的 WorkBuddy 登录文件）+ 当前 `auth` 文件指向谁
+- 账号态 = `data/accounts/<uid>.info`（抄的客户端登录文件）+ 当前 `auth` 文件指向谁
 - 模型态 = `data/current_model.json`
 - 两边的写路径完全不相交：切号只写登录文件 + reload 页面；切模型只写一个 JSON
 
@@ -145,11 +145,11 @@ Anthropic 的 `thinking` 块上游不认，转发前丢弃；若上游返回 rea
 
 ## 六、凭据与加密（workmom_core.py）
 
-WorkBuddy 的 `.info` 登录文件不是明文，是一棵被信封加密过的树：
+客户端的 `.info` 登录文件不是明文，是一棵被信封加密过的树：
 
 - 算法：AES-256-GCM，`sym-v1` 帧头 + 自定义 AAD（`envelope_aad`）
 - 密钥：`SHA256(atRestSecretKey)`
-- `atRestSecretKey` 拿不到磁盘文件，只能用 WorkBuddy 自带的 electron binding：以 `ELECTRON_RUN_AS_NODE` 起一个探针进程（`_PROBE_SRC` / `data/_keyprobe.js`），让官方代码自己把 key 吐出来
+- `atRestSecretKey` 拿不到磁盘文件，只能用客户端自带的 electron binding：以 `ELECTRON_RUN_AS_NODE` 起一个探针进程（`_PROBE_SRC` / `data/_keyprobe.js`），让官方代码自己把 key 吐出来
 - 解/加密只碰白名单字段 `CRED_KEYS`（accessToken / refreshToken / 设备信息等），其余原样保留，回写时用 `encrypt_tree(value, template)` 对着原结构封回去，避免把文件写坏
 - key 有缓存，失败后 60 秒再试（`KEY_RETRY_SECONDS`）
 
@@ -168,7 +168,7 @@ CDP Page.reload                  官方前端重新 hydrate，约 3 秒
 wb_profile() 校验当前 uid          确认真的换过来了
 ```
 
-全程 WorkBuddy 主进程不重启。失败时才退到 `wd_api_switch`（WorkDaddy API）或 `restart_wb()` 兜底。
+全程客户端主进程不重启。失败时才退到 `wd_api_switch`（外部切号服务 API）或 `restart_wb()` 兜底。
 
 **为什么 0.5.8 非要在写回前加这一道**：`.info` 里的 `auth` 有三种状态，长得完全不一样——
 
@@ -191,7 +191,7 @@ refresh 还认这个号就说明只是 accessToken 到期（新的顺手回写�
 
 `oauth_start()` 生成官方 state + 登录链接丢浏览器；`oauth_poll_once()` 按 state 轮询回调；
 拿到 token 后用 `build_session` / `save_oauth_account` 落成标准 `.info` 进账号库。
-**全程不退出、不打断正在用的 WorkBuddy。**
+**全程不退出、不打断正在用的客户端。**
 
 ## 九、每日签到（幂等）
 
@@ -402,7 +402,7 @@ fetch_credits(uid)            # CREDIT_LIVE_FILE = data/credit-live-cache.json
 方角、无阴影、hover 要自己画 `Toplevel`，每加一个交互都得写一遍事件绑定。
 0.8.0 直接换成 pywebview + 本地 HTML，样式归 CSS，逻辑归 JS，Python 只当数据源。
 
-关键约束：**零注入**。新面板不碰 WorkBuddy 页面、不走 CDP、不往别人进程里塞东西，
+关键约束：**零注入**。新面板不碰客户端页面、不走 CDP、不往别人进程里塞东西，
 只是自己起一个 WebView2 窗口读本地数据。这一点是项目底线（见「一、总体链路」）。
 
 | 文件 | 职责 |
@@ -445,9 +445,9 @@ fetch_credits(uid)            # CREDIT_LIVE_FILE = data/credit-live-cache.json
 | 坑 | 现象 | 根因 / 处理 |
 | --- | --- | --- |
 | VBS 换行 | `run_guard.vbs 第2行` / `缺少对象: 's'` / `800A01A8` | VBScript 注释行只认 `CR` 结尾，纯 `LF` 会让第一行注释把 `Set s = ...` 吞掉。`.vbs`/`.bat` 必须 CRLF + 纯 ASCII + 无 BOM |
-| CDP WebSocket 403 | 握手返回 `Rejected an incoming WebSocket connection from ... origin` | 必须绕开 Origin 校验：python 侧 `create_connection(..., suppress_origin=True)`，或给 WorkBuddy 加 `--remote-allow-origins=*` |
-| 页面没开调试端口 | 什么都连不上 | WorkBuddy 启动必须带 `--remote-debugging-port=9226` |
-| **渲染进程主线程卡死** | 反代报 `relay upstream failed: Connection timed out`，`/health` 里 `cdp: ok` 但请求全挂；用 CDP 连页面后 `Runtime.enable` / `Runtime.evaluate` 一律超时无响应 | 页面 JS 卡死（死循环/超大渲染），CDP 命令排不到主线程。`Page.reload` 也救不回来。判断法：浏览器级 `Browser.getVersion` 秒回、页面级 `Runtime.evaluate` 超时 = 渲染器卡死，不是网络问题。**0.5.0 起**：直连通道不受影响，请求照常出字；看门狗会把状态写进 `/health.cdp_health`，`auto_heal=restart` 时可自动 `taskkill` + 带调试端口重启 WorkBuddy |
+| CDP WebSocket 403 | 握手返回 `Rejected an incoming WebSocket connection from ... origin` | 必须绕开 Origin 校验：python 侧 `create_connection(..., suppress_origin=True)`，或给客户端加 `--remote-allow-origins=*` |
+| 页面没开调试端口 | 什么都连不上 | 客户端启动必须带 `--remote-debugging-port=9226` |
+| **渲染进程主线程卡死** | 反代报 `relay upstream failed: Connection timed out`，`/health` 里 `cdp: ok` 但请求全挂；用 CDP 连页面后 `Runtime.enable` / `Runtime.evaluate` 一律超时无响应 | 页面 JS 卡死（死循环/超大渲染），CDP 命令排不到主线程。`Page.reload` 也救不回来。判断法：浏览器级 `Browser.getVersion` 秒回、页面级 `Runtime.evaluate` 超时 = 渲染器卡死，不是网络问题。**0.5.0 起**：直连通道不受影响，请求照常出字；看门狗会把状态写进 `/health.cdp_health`，`auto_heal=restart` 时可自动 `taskkill` + 带调试端口重启客户端 |
 | 上游限流但客户端「看不出原因」 | 客户端只显示「原因暂不明确 / 未知错误」 | 0.4.x 的老坑：429 被兜成 502 空 body。0.5.0 起翻译成 429 + 结构化 body（`code` / `reset_at` / `Retry-After`），并先按 `fallback_models` 自动降级。若仍是空 502，说明跑的是旧进程 |
 | 切号后还是老号 | 切了没效果 | 页面 URL 里的 `accountSnapshot` 没清 |
 | 端口复用 | 反代起不来，日志报 `端口 xxxx 已有程序在监听` | `server.py` 启动前会探测，被占就 `exit(2)` 不硬绑。先跑 `stop_all.bat`；若是别的软件占着，改 `config.json` 的 `relay_port` 换端口（**只改这一处**，`run_relay.vbs` / 守护 / 面板 / 快捷方式都跟着走） |
@@ -466,7 +466,7 @@ python tests/test_relay.py --url http://127.0.0.1:18793     # 只测已在跑的
 
 覆盖：`/health` 字段 / 非流式 / 三协议真流式（首字节 vs 总时长）/ 限额透传 / 6004 翻译 /
 错误体结构化 / 流式 `[DONE]` / 3 路并发（墙钟 < 串行相加）/ 用量账本落盘 / CDP 探活 / Web 面板。
-需要本机 WorkBuddy 已登录（会真打上游）；离线时只有 F2、F3、J 能过。
+需要本机客户端已登录（会真打上游）；离线时只有 F2、F3、J 能过。
 
 改完协议层 / 上游调用后，再按顺序手工补这几条：
 

@@ -6,9 +6,9 @@
 
   1) 检查 Python 版本与工作目录
   2) 检查并安装 Python 依赖
-  3) 自动定位 WorkBuddy 安装位置（注册表 -> 常见目录 -> 运行中进程）
+  3) 自动定位客户端安装位置（注册表 -> 常见目录 -> 运行中进程）
   4) 生成 / 补全 config.json 与 pythonw.txt
-  5) 检查 WorkBuddy 的 CDP 调试端口（不通会先问你，不擅自杀进程）
+  5) 检查客户端的 CDP 调试端口（不通会先问你，不擅自杀进程）
   6) 拉起本地反代做一次端到端自检
   7) 建桌面快捷方式
   8) 注册自愈守护计划任务（每 5 分钟幂等体检 + 登录即跑一次）
@@ -23,7 +23,7 @@
 
 设计原则:
   * 只做幂等操作，重复跑不会破坏已有配置
-  * 涉及关闭 WorkBuddy 这类有副作用的动作，一律先问，默认不执行
+  * 涉及关闭客户端这类有副作用的动作，一律先问，默认不执行
   * 依赖缺失不影响脚本自身运行（workmom_core 只用标准库）
 """
 
@@ -165,7 +165,7 @@ def check_env():
     ok("目录结构完整")
 
     if os.name != "nt":
-        warn("当前不是 Windows，WorkBuddy 桌面端只支持 Windows，后续步骤会跳过")
+        warn("当前不是 Windows，客户端桌面端只支持 Windows，后续步骤会跳过")
     return True
 
 
@@ -291,10 +291,10 @@ def _wb_from_common_fallback():
 def find_workbuddy():
     """返回 WorkBuddy.exe 绝对路径，找不到返回空串。"""
     global WB_EXE
-    step("定位 WorkBuddy")
+    step("定位客户端")
 
     if os.name != "nt":
-        warn("非 Windows，跳过 WorkBuddy 定位")
+        warn("非 Windows，跳过客户端定位")
         return ""
 
     wm = core_mod()
@@ -337,7 +337,7 @@ def find_workbuddy():
         if typed:
             fail("该路径不存在: " + typed)
     else:
-        fail("未定位到 WorkBuddy，后续 CDP 相关步骤会跳过")
+        fail("未定位到客户端，后续 CDP 相关步骤会跳过")
     return ""
 
 
@@ -385,7 +385,7 @@ def write_config():
         "switch_probe": True,                                      # 0.5.8：切号前体检快照，401 拒绝写回
         "switch_probe_timeout": 10,
         "switch_probe_path": "/v2/plugin/login/account",
-        # 0.6.0：移植 WorkDaddy 的「积分有效过期时间」与「派喵喵去旅游」
+        # 0.6.0：移植外部切号服务的「积分有效过期时间」与「派喵喵去旅游」
         "credit_segment_body": True,        # 查余额带上资源明细，否则拿不到每段积分的到期日
         "credit_expiry_warn_days": 7,       # 多少天内到期算「快过期」，面板高亮 + 切号优先
         "credit_expiry_first": True,        # 切号时优先烧快到期的积分
@@ -408,7 +408,7 @@ def write_config():
     else:
         ok("沿用已配置的 wb_exe = " + str(data["wb_exe"]))
 
-    # 端口合理性检查：避开 WorkBuddy 自身常用端口
+    # 端口合理性检查：避开客户端自身常用端口
     for key in ("cdp_port", "relay_port"):
         try:
             data[key] = int(data[key])
@@ -456,7 +456,7 @@ def write_config():
 
 # --------------------------------------------------------------------------- 步骤 5
 def check_cdp(cfgdata):
-    step("检查 WorkBuddy 调试端口")
+    step("检查客户端调试端口")
     if os.name != "nt":
         warn("非 Windows，跳过")
         return False
@@ -484,22 +484,22 @@ def check_cdp(cfgdata):
     running = bool(r and "workbuddy.exe" in (r.stdout or "").lower())
 
     if running:
-        info("WorkBuddy 正在运行，但没带 --remote-debugging-port=%d 参数启动" % port)
+        info("客户端正在运行，但没带 --remote-debugging-port=%d 参数启动" % port)
         info("要打开调试端口只能重启它，重启会关掉当前窗口，未保存的内容可能丢失")
-        if not ask("现在重启 WorkBuddy？（默认否，你可以稍后自己重启）", False):
-            info("已跳过。手动做法：完全退出 WorkBuddy，然后命令行运行")
+        if not ask("现在重启客户端？（默认否，你可以稍后自己重启）", False):
+            info("已跳过。手动做法：完全退出客户端，然后命令行运行")
             info('    "%s" --remote-debugging-port=%d' % (WB_EXE or "WorkBuddy.exe", port))
             warn("CDP 未就绪，反代连不上，第 6 步自检很可能失败")
             return False
     else:
-        info("WorkBuddy 当前没在运行")
+        info("客户端当前没在运行")
         if not ask("现在带调试端口启动它？", True):
             info("已跳过。手动做法：")
             info('    "%s" --remote-debugging-port=%d' % (WB_EXE or "WorkBuddy.exe", port))
             return False
 
     if wm is not None and hasattr(wm, "restart_wb"):
-        info("正在重启 WorkBuddy 并等待 CDP 就绪（最多 120 秒，别急）")
+        info("正在重启客户端并等待 CDP 就绪（最多 120 秒，别急）")
         try:
             done = wm.restart_wb()
         except Exception as e:
@@ -515,7 +515,7 @@ def check_cdp(cfgdata):
         ok("CDP 已就绪（%s）" % detail)
         return True
     fail("CDP 仍未就绪: " + detail)
-    info("常见原因：WorkBuddy 被别的实例占用单例锁；或端口被改过")
+    info("常见原因：客户端被别的实例占用单例锁；或端口被改过")
     return False
 
 
@@ -735,7 +735,7 @@ def main():
     _fix_console()
     print("=" * 70)
     print(" workmom 一键初始化")
-    print(" 本地反代 + WorkBuddy 账号 / 模型总控")
+    print(" 本地反代 + 客户端账号 / 模型总控")
     print("=" * 70)
     if AUTO:
         print(" 运行模式: 无人值守（-y）")

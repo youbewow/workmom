@@ -39,6 +39,29 @@ import traceback
 import urllib.error
 import urllib.request
 
+CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def _hidden_kwargs():
+    """控制台子进程（tasklist / taskkill …）的无窗口启动参数。
+
+    本模块由面板（pythonw，无控制台）调用。父进程没有控制台时，Windows 会给
+    任何新建的控制台程序**新分配一个可见的控制台窗口**，表现就是重启 DSH 的
+    几秒里连闪好几个黑框（dsh_pids() 在等待循环里被反复 tasklist）。统一加
+    CREATE_NO_WINDOW + STARTUPINFO(wShowWindow=0) 兜底，别只加其中一个。
+    """
+    kw = {}
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+        kw["creationflags"] = CREATE_NO_WINDOW
+        kw["startupinfo"] = si
+    return kw
+
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATADIR = os.path.join(BASE, "data")
 BACKUP_DIR = os.path.join(DATADIR, "dsh_backup")
@@ -384,7 +407,7 @@ def dsh_pids():
     try:
         cp = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + EXE_NAME, "/FO", "CSV", "/NH"],
                             capture_output=True, text=True, timeout=15,
-                            encoding="gbk", errors="replace")
+                            encoding="gbk", errors="replace", **_hidden_kwargs())
         for ln in (cp.stdout or "").splitlines():
             parts = [p.strip('"') for p in ln.split('","')]
             if len(parts) >= 2 and parts[0].strip('"').lower() == EXE_NAME.lower():
@@ -654,12 +677,18 @@ def _chat_url(base_url):
     return b + "/v1/chat/completions"
 
 
-def probe_model(model_id, base_url="http://127.0.0.1:18793/v1", api_key=None, timeout=40):
+def probe_model(model_id, base_url="http://127.0.0.1:18793/v1", api_key=None, timeout=40,
+                force=False):
     """打一发最小请求，判断模型在 relay 上是否真的能用。
 
     重点：workmom relay 遇到不认识的模型名不会报错，而是静默回落成当前模型
     并照样返回 200。所以判断标准是「响应里的 model == 请求的 model」，
     只看 HTTP 状态码会被骗。
+
+    force=True 时带上 `X-WM-Model` 头强制点名（server.py 的 resolve_model 对请求头
+    不做「已判死」检查）。作用是：模型刚被写进白名单、但体检台账里还留着旧的死标记时，
+    普通过滤会把它跳过，探活只能看到回落、看不到上游真正的错；带头就能直接问到上游，
+    拿到 11102（没接这个模型）/ 11150（思考档位不支持）这类准确原因。
     """
     model_id = str(model_id or "").strip()
     if not model_id:
@@ -672,6 +701,8 @@ def probe_model(model_id, base_url="http://127.0.0.1:18793/v1", api_key=None, ti
     headers = {"Content-Type": "application/json"}
     key = api_key or os.environ.get("WB_RELAY_API_KEY") or "x"
     headers["Authorization"] = "Bearer " + key
+    if force:
+        headers["X-WM-Model"] = model_id
     req = urllib.request.Request(_chat_url(base_url), data=body, headers=headers)
     t0 = time.time()
     try:
@@ -712,6 +743,346 @@ def probe_many(ids, base_url=None, gap=0.3):
     return out
 
 
+# ------------------------------------------------------------------ 反代白名单
+#
+# 客户端一上新模型，反代（server.py 的 _model_whitelist）认不出这个名字 →
+# resolve_model() 静默回落成面板当前模型 → 客户端看到的还是老模型的回复，且
+# HTTP 200，光看状态码永远发现不了。以前每加一个模型都要人肉：改 config.json
+# 的 known_models → 重启 relay → 手测 → 写 DSH 配置。
+#
+# 这里把这套流程做成一次调用：写进 known_models → 等白名单缓存自然过期（5 秒，
+# 不用重启 relay）→ 经反代实测 → 响应 model 不等于请求名就算失败 → 自动撤回。
+# 「探测通过才留下」是硬约束：只加名字不验证，等于给客户端埋一个永远回落的坑。
+
+CONFIG_FILE = os.path.join(BASE, "config.json")
+WL_CACHE_TTL = 5.0  # server.py _WL_CACHE 的 TTL，改完 config 等它过期即可
+
+
+def config_path():
+    return CONFIG_FILE
+
+
+def _load_config():
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _save_config(cfg):
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def relay_whitelist():
+    """反代 config.json 里的 known_models（只读）。"""
+    try:
+        cfg = _load_config()
+    except Exception as e:
+        return {"ok": False, "msg": "读 config.json 失败：%s: %s" % (type(e).__name__, e)}
+    ids = [str(x) for x in (cfg.get("known_models") or [])]
+    return {"ok": True, "models": ids, "count": len(ids), "file": CONFIG_FILE,
+            "default_model": cfg.get("default_model") or ""}
+
+
+def wb_catalog():
+    """客户端 product.json 里的 chat 模型（点选候选源）。
+
+    只读不改；找不到就返回空列表，面板据此退回「手工输入模型名」。
+    WorkBuddy 是版本化安装（D:\\Nworkbuddy\\versions\\5.12.3\\resources\\...），
+    所以除了固定相对路径，还要按版本号倒序扫 versions/*/。
+    """
+    try:
+        cfg = _load_config()
+    except Exception:
+        cfg = {}
+    roots = []
+    exe = str(cfg.get("wb_exe") or "")
+    if exe:
+        d = os.path.dirname(exe)
+        roots += [d, os.path.dirname(d)]
+    roots += [r"D:\Nworkbuddy", r"C:\Program Files\WorkBuddy",
+              r"C:\Program Files (x86)\WorkBuddy"]
+
+    rel = [r"resources\app.asar.unpacked\cli\product.json",
+           r"resources\app.asar.unpacked\@genie\agent-harness\cli\product.json",
+           r"resources\app.asar.unpacked\renderer\product.json",
+           r"resources\product.json", r"product.json"]
+
+    bases = []
+    for d in roots:
+        if not d or not os.path.isdir(d):
+            continue
+        bases.append(d)
+        vdir = os.path.join(d, "versions")
+        if os.path.isdir(vdir):
+            def _vt(n):
+                return [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", n)]
+            vs = sorted((x for x in os.listdir(vdir) if os.path.isdir(os.path.join(vdir, x))),
+                        key=_vt, reverse=True)
+            bases += [os.path.join(vdir, v) for v in vs]
+
+    skip = ("codewise", "completion", "image", "video", "kling", "sora",
+            "tts", "embed", "rerank", "default-", "vision-alpha")
+    ids, src = [], ""
+    for b in bases:
+        for r in rel:
+            p = os.path.join(b, r)
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "r", encoding="utf-8-sig", errors="replace") as f:
+                    doc = json.load(f)
+            except Exception:
+                continue
+            got = []
+            for m in ((doc.get("models") or []) if isinstance(doc, dict) else []):
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("id") or "").strip()
+                low = mid.lower()
+                if not mid or mid in ("default", "auto") or any(s in low for s in skip):
+                    continue
+                if mid not in got:
+                    got.append(mid)
+            if got:
+                for x in got:
+                    if x not in ids:
+                        ids.append(x)
+                src = src or p
+        if ids:
+            break
+    return {"ok": bool(ids), "models": ids, "source": src}
+
+
+def _norm_id(s):
+    """归一模型名：去前缀/后缀、转小写。客户端 UI 显示 GLM-5.4，上游只认 glm-5.4。"""
+    t = str(s or "").strip().split("/")[-1].split(":")[-1].strip()
+    return t.lower()
+
+
+def whitelist_gaps():
+    """客户端有、但反代白名单里还没有的模型（一键补齐的候选，只读）。"""
+    wl = relay_whitelist()
+    if not wl.get("ok"):
+        return wl
+    lower = [m.lower() for m in wl["models"]]
+    cat = wb_catalog()
+    gaps = [m for m in (cat.get("models") or []) if m.lower() not in lower]
+    return {"ok": True, "gaps": gaps, "catalog_count": len(cat.get("models") or []),
+            "catalog_source": cat.get("source") or "", "whitelist_count": len(wl["models"])}
+
+
+def clear_dead(ids):
+    """把模型在「模型体检台账」里的已判死记录清掉。
+
+    必须做这一步：一个模型在进白名单之前被探过一次，反代认不出这名字就会回落到
+    当前模型，探活判失败 → 台账记 alive=False（30 分钟内有效）。之后即使刚把它写进
+    白名单，resolve_model() 仍会用 _model_known_dead() 把它跳过、继续回落，探活必然
+    假失败，自动加白名单就时好时坏。这里在探活前先把这些死标记清干净。
+    """
+    tgt = set()
+    for x in (ids or []):
+        n = _norm_id(x)
+        if n:
+            tgt.add(n.lower())
+    if not tgt:
+        return {"ok": True, "cleared": []}
+    try:
+        import workmom_core as WM
+    except Exception as e:
+        return {"ok": False, "cleared": [], "msg": "导入 workmom_core 失败：%s" % e}
+    cleared = []
+
+    def fn(d):
+        ms = d.get("models") or {}
+        for k in list(ms.keys()):
+            if str(k).strip().split("/")[-1].lower() in tgt:
+                cleared.append(k)
+                ms.pop(k, None)
+        return True
+
+    try:
+        WM._mh_update(fn)
+    except Exception as e:
+        return {"ok": False, "cleared": cleared, "msg": "清台账失败：%s" % e}
+    return {"ok": True, "cleared": cleared}
+
+
+def _book_rec(m):
+    """读体检台账里这个模型的记录（relay 亲自记的上游错误码）。"""
+    try:
+        import workmom_core as WM
+        ms = (WM.model_health() or {}).get("models") or {}
+    except Exception:
+        return None
+    rec = ms.get(_norm_id(m))
+    return rec if isinstance(rec, dict) else None
+
+
+def probe_strict(m, tries=5, need=4, timeout=45, gap=0.8, force=True):
+    """探活可信化：多次探测 + 台账交叉验证。
+
+    单次探活会被上游偶发骗过去。实测踩到的坑：`minimax-m2.5` 十次里九次回落，
+    但偶尔一次返回 200 且 model 字段就是它，单次探测就"通过"了，写进白名单后客户端
+    天天看到别的模型在回话。所以这里两道关：
+    1) 台账交叉验证：relay 在上游报错时会把 alive=False + 错误码写进 model_health.json，
+       只要探测期间出现该模型的新死记录，直接判失败并带上上游原始错误（11102 等）；
+    2) 命中率：tries 次里至少 need 次响应 model 真的是它。
+    """
+    t0 = time.time()
+    att = []
+    hits = 0
+    for i in range(max(1, int(tries))):
+        r = probe_model(m, timeout=timeout, force=force)
+        ok = bool(r.get("ok"))
+        if ok:
+            hits += 1
+        att.append({"ok": ok, "state": r.get("state"),
+                    "note": str(r.get("note") or "")[:160]})
+        if i + 1 < max(1, int(tries)):
+            time.sleep(gap)
+
+    rec = _book_rec(m)
+    if rec and rec.get("alive") is False:
+        try:
+            at = int(rec.get("at") or 0)
+        except Exception:
+            at = 0
+        if at >= int(t0) - 2:
+            code = str(rec.get("code") or "")
+            msg = str(rec.get("msg") or rec.get("err") or "")[:160]
+            return {"ok": False, "state": "dead",
+                    "note": "上游报错 %s：%s" % (code or "?", msg), "attempts": att,
+                    "code": code}
+
+    if hits >= min(int(need), max(1, int(tries))):
+        return {"ok": True, "state": "ok", "note": "%d/%d 次真实命中" % (hits, tries),
+                "attempts": att}
+    return {"ok": False, "state": "flaky",
+            "note": "只 %d/%d 次真实命中，剩下都被回落成别的模型（不稳定，别加）"
+                    % (hits, tries), "attempts": att}
+
+
+def ensure_whitelist(ids, dry_run=False, wait=WL_CACHE_TTL + 1.0, timeout=45):
+    """把一个或多个模型名加进反代白名单，并用反代实测确认真的能用。
+
+    ids        : 模型名列表（大小写随便，内部统一转小写）
+    dry_run    : 只报「会加什么 / 已有什么」，不写盘不探测
+    返回       : {ok, added[], kept[], already[], failed[], before, after, backup, msg}
+    """
+    if isinstance(ids, str):
+        ids = [ids]
+    want_all = []
+    for x in (ids or []):
+        n = _norm_id(x)
+        if n and n not in want_all:
+            want_all.append(n)
+    if not want_all:
+        return {"ok": False, "msg": "没给模型名"}
+
+    info = relay_whitelist()
+    if not info.get("ok"):
+        return info
+    before = list(info["models"])
+    lower_before = [m.lower() for m in before]
+    already = [m for m in want_all if m in lower_before]
+    todo = [m for m in want_all if m not in lower_before]
+
+    if dry_run:
+        return {"ok": True, "dry_run": True, "before": before,
+                "to_add": todo, "already": already,
+                "after": before + todo,
+                "msg": "演练：%d 个已在白名单，%d 个待加入" % (len(already), len(todo))}
+    if not todo:
+        return {"ok": True, "before": before, "after": before, "added": [],
+                "already": already, "failed": [],
+                "msg": "这 %d 个模型本来就在白名单里" % len(already)}
+
+    # 1) 备份 + 先写进去（不写就探不出来：反代会把陌生名字回落成当前模型）
+    try:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        os.makedirs(DATADIR, exist_ok=True)
+        backup = os.path.join(DATADIR, "config.bak_before_wl_%s.json" % stamp)
+        shutil.copy2(CONFIG_FILE, backup)
+    except Exception as e:
+        return {"ok": False, "msg": "备份 config.json 失败，没敢动：%s: %s" % (type(e).__name__, e)}
+
+    cfg = _load_config()
+    cur = [str(x) for x in (cfg.get("known_models") or [])]
+    for m in todo:
+        if m not in [c.lower() for c in cur]:
+            cur.append(m)
+    cfg["known_models"] = cur
+    try:
+        _save_config(cfg)
+    except Exception as e:
+        return {"ok": False, "msg": "写 config.json 失败：%s: %s" % (type(e).__name__, e),
+                "backup": backup}
+    log("白名单预写入：%s → 现 %d 个（备份 %s）" % (todo, len(cur), os.path.basename(backup)))
+
+    # 2) 先清体检台账里这些模型的死标记（不清就会被 resolve_model 跳过，探活假失败）
+    cl = clear_dead(todo)
+    log("清体检台账死标记：%s" % cl.get("cleared"))
+
+    # 3) 等反代白名单缓存过期（5 秒），不重启 relay
+    time.sleep(wait)
+
+    # 4) 逐个实测：连续 3 次响应 model 都必须等于请求名才算过
+    passed, failed = [], []
+    for m in todo:
+        r = probe_strict(m, timeout=timeout)
+        if r.get("ok"):
+            passed.append(m)
+        else:
+            note = str(r.get("note") or "")
+            st = r.get("state")
+            # 11150 = 模型名被上游认了，但这号当前「思考强度」档位它不吃。
+            # 这种模型可以留在白名单（换档位/换号就能用），但不能算「探活通过」，
+            # 否则等于骗自己。这里单独标出来，人看得懂。
+            code = str(r.get("code") or "")
+            if st in ("dead", "flaky") and code == "11150":
+                st, note = "reasoning", "模型名有效，但当前账号思考档位不支持（11150）"
+            elif st in ("dead", "flaky") and code == "11128":
+                st, note = "channel", "上游随机渠道拦截（11128），重试一般能过"
+            elif st in ("dead", "flaky") and code:
+                st, note = ("notfound" if code == "11102" else st), note
+            if "11102" in note or "service info not found" in note:
+                st = "notfound"
+                note = "上游根本没接这个模型（11102），加了也是回落"
+            elif "11150" in note or "思考强度" in note:
+                st = "reasoning"
+                note = "模型名有效，但当前账号思考档位不支持（11150）"
+            elif "11128" in note or "渠道校验" in note:
+                st = "channel"
+                note = "上游随机渠道拦截（11128），重试一般能过"
+            failed.append({"id": m, "state": st, "note": note,
+                           "attempts": r.get("attempts") or []})
+
+    # 4) 没通的撤回，config 恢复成「原样 + 通过的」
+    keep = [c for c in (before + passed)]
+    if failed:
+        cfg = _load_config()
+        cfg["known_models"] = keep
+        try:
+            _save_config(cfg)
+        except Exception as e:
+            return {"ok": False, "msg": "回滚失败的模型写盘出错，请用备份还原：%s（%s）"
+                                       % (backup, e), "backup": backup,
+                    "added": passed, "failed": failed}
+
+    msg = "白名单：加入 %d 个通过实测的模型" % len(passed)
+    if already:
+        msg += "，%d 个本来就有" % len(already)
+    if failed:
+        msg += "，%d 个没通过已撤回（%s）" % (
+            len(failed), "；".join("%s:%s" % (f["id"], f["state"]) for f in failed))
+    return {"ok": bool(passed) or not failed, "before": before, "after": keep,
+            "added": passed, "already": already, "failed": failed,
+            "backup": backup, "msg": msg}
+
+
+
 # ------------------------------------------------------------------ 重启 DSH
 
 def restart_dsh(wait_close=8):
@@ -723,7 +1094,8 @@ def restart_dsh(wait_close=8):
     if pids:
         try:
             cp = subprocess.run(["taskkill", "/IM", EXE_NAME, "/F"], capture_output=True,
-                                text=True, timeout=20, encoding="gbk", errors="replace")
+                                text=True, timeout=20, encoding="gbk", errors="replace",
+                                **_hidden_kwargs())
             killed = pids
             log("重启 DSH：已结束 %s，rc=%s" % (pids, cp.returncode))
         except Exception as e:
@@ -734,10 +1106,11 @@ def restart_dsh(wait_close=8):
                 break
             time.sleep(0.5)
     try:
-        DETACHED = 0x00000008
-        NEWGRP = 0x00000200
+        # DETACHED_PROCESS：不继承父进程控制台；CREATE_NO_WINDOW 再兜一层，
+        # 免得 exe 带控制台子系统时又被分配可见窗口（用户看到的黑框之一）。
         subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True,
-                         creationflags=DETACHED | NEWGRP)
+                         creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                         startupinfo=_hidden_kwargs()["startupinfo"])
     except Exception as e:
         return {"ok": False, "msg": "启动 DSH 失败：%s: %s" % (type(e).__name__, e)}
     t0 = time.time()

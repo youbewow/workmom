@@ -1,8 +1,8 @@
-﻿# workmom —— WorkBuddy 账号 / 模型 总控（自研，不依赖 WorkDaddy）
+﻿# workmom —— 客户端账号 / 模型 总控（自研，不依赖外部切号服务）
 
-一个本地小工具集，把 WorkBuddy 桌面端的「账号」和「模型」拆成两个互不干扰的维度来管：
+一个本地小工具集，把客户端桌面端的「账号」和「模型」拆成两个互不干扰的维度来管：
 
-- **账号**：无感登录新号、无感切号（不重启 WorkBuddy）、每日自动领积分
+- **账号**：无感登录新号、无感切号（不重启客户端）、每日自动领积分
 - **模型**：随时切换，持久化在本地；换账号**不会**改模型，改模型**不会**动账号
 - **反代**：`http://127.0.0.1:18793`，OpenAI 兼容，给 Marvis 等客户端当上游
 
@@ -10,11 +10,11 @@
 
 ## 零、它解决什么问题
 
-WorkBuddy 桌面端把「用哪个账号」和「用哪个模型」绑在一块：换号要退出重登、换模型要重新点、额度用满了只能干等。
-workmom 把这两件事拆开，并且把 WorkBuddy 已经登录好的渲染进程直接当成本地 LLM 网关来用：
+客户端桌面端把「用哪个账号」和「用哪个模型」绑在一块：换号要退出重登、换模型要重新点、额度用满了只能干等。
+workmom 把这两件事拆开，并且把客户端已经登录好的渲染进程直接当成本地 LLM 网关来用：
 
 - 对外只暴露一个本机回环地址 `http://127.0.0.1:18793`，同时说三种协议（OpenAI Chat / Anthropic Messages / OpenAI Responses）；
-- Claude Code、Codex CLI、各类 OpenAI 兼容客户端只要把 base_url 指过来，就能借 WorkBuddy 的额度干活；
+- Claude Code、Codex CLI、各类 OpenAI 兼容客户端只要把 base_url 指过来，就能借客户端的额度干活；
 - 账号、模型各自独立切换，互不影响；额度爆了自动换号，客户端全程无感。
 
 ## 一、装起来（三步）
@@ -49,8 +49,8 @@ workmom 把这两件事拆开，并且把 WorkBuddy 已经登录好的渲染进�
 
 两个以前最劝退的点，现在都不用管了：
 
-- **WorkBuddy 装在哪都行。** 以前要手工把 `wb_exe` 改成实际路径，而这台机器可能装在 D 盘、E 盘或改过文件夹名。现在脚本从注册表卸载信息、App Paths、常见安装目录、正在运行的进程四个地方找，找到就自动写进配置。
-- **调试端口不用自己加参数。** 以前必须手动退出 WorkBuddy，再用命令行带 `--remote-debugging-port=9226` 启动。现在脚本检测到端口不通会**先问你**：WorkBuddy 在跑就问「要重启它吗（默认否）」，没跑就问「现在启动吗」。关掉它会丢未保存的东西，所以默认不替你做主。
+- **客户端装在哪都行。** 以前要手工把 `wb_exe` 改成实际路径，而这台机器可能装在 D 盘、E 盘或改过文件夹名。现在脚本从注册表卸载信息、App Paths、常见安装目录、正在运行的进程四个地方找，找到就自动写进配置。
+- **调试端口不用自己加参数。** 以前必须手动退出客户端，再用命令行带 `--remote-debugging-port=9226` 启动。现在脚本检测到端口不通会**先问你**：客户端在跑就问「要重启它吗（默认否）」，没跑就问「现在启动吗」。关掉它会丢未保存的东西，所以默认不替你做主。
 
 **第 2 步：双击桌面的 `workmom` 快捷方式**
 
@@ -74,7 +74,7 @@ python dashboard.py                      # 总控面板（另开窗口）
 
 ```powershell
 python setup.py                # 交互式，等同双击 setup.bat
-python setup.py -y             # 全用默认值；关 WorkBuddy 这类动作仍然默认不执行
+python setup.py -y             # 全用默认值；关客户端这类动作仍然默认不执行
 python setup.py --no-selftest  # 跳过第 6 步反代自检
 python setup.py --no-shortcut  # 不建桌面快捷方式
 python setup.py --no-watch     # 不注册自愈守护计划任务
@@ -82,7 +82,7 @@ python setup.py --no-watch     # 不注册自愈守护计划任务
 
 脚本是幂等的，重复跑不会破坏已有配置，随时可以再来一次。
 
-**WorkBuddy 必须带调试端口启动**（用 `setup.bat` 会自动处理，手工部署时的验证方法）：
+**客户端必须带调试端口启动**（用 `setup.bat` 会自动处理，手工部署时的验证方法）：
 
 ```powershell
 # 路径换成你自己的实际位置，不知道在哪就直接搜 WorkBuddy.exe
@@ -151,7 +151,7 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 
 | 以前要你手工做的事 | 现在 |
 | --- | --- |
-| 自己找出 WorkBuddy 装在哪，改 `wb_exe` | 四路自动探测（注册表 / 常见目录 / 运行中进程 / App Paths），装任意盘都认 |
+| 自己找出客户端装在哪，改 `wb_exe` | 四路自动探测（注册表 / 常见目录 / 运行中进程 / App Paths），装任意盘都认 |
 | 自己退出 WB，再用命令行带 `--remote-debugging-port=9226` 重启 | 检测端口，不通会问你要不要重启，并自带等待就绪（最多 120 秒） |
 | 自己 `pip install -r requirements.txt` | 自动检查缺哪个装哪个，失败给换源命令 |
 | 自己 `copy config.example.json config.json` 再逐项改 | 自动生成，保留已改过的值；解析失败的文件改名 `.broken` 留证，不删 |
@@ -161,9 +161,9 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 
 | 前提 | 缺了会怎样 |
 | --- | --- |
-| 本机装了 WorkBuddy，并登录了**你自己的**账号 | 拿不到登录态和密钥，请求全部失败（脚本会提示没装并给下载地址） |
+| 本机装了客户端，并登录了**你自己的**账号 | 拿不到登录态和密钥，请求全部失败（脚本会提示没装并给下载地址） |
 | 端口 9226、18793 没被占用 | 9226 被占改 `config.json` 的 `cdp_port`；18793 被占改 `relay_port`（**改一处就够**，反代 / 守护 / 面板 / 快捷方式全跟着走）。setup 会先探测端口：发现是别的程序占着会直接报出来让你换，不会傻启动 |
-| 账号本身有可用额度 | 这是 WorkBuddy 官方账号体系决定的，跟本仓库无关 |
+| 账号本身有可用额度 | 这是客户端官方账号体系决定的，跟本仓库无关 |
 
 **仓库里没有任何个人数据**：`config.json`、`data/`、`logs/`、`backups/`、`guard_state.json`、
 `rate_limit_ledger.json`、`pythonw.txt` 全在 `.gitignore`，`git clone` 下来是干净的，不会带出别人的账号 uid 或本机路径。
@@ -172,9 +172,9 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 
 - `CDP_PORT` 以前写死 9226，`config.json` 里改 `cdp_port` 不生效（9226 被占用的人直接废）→ 现在真的读 config；
 - `config.json` 带 BOM（Windows 记事本 / PowerShell 存盘默认带 BOM）时配置被静默吞掉，改了不生效 → 现在按 `utf-8-sig` 读；
-- `wb_exe` 只认 `%LOCALAPPDATA%\Programs\WorkBuddy` 一种安装位置，装在别的盘就找不到 → 现在四路探测，找不到还会在运行时自动回填。
+- `wb_exe` 只认 `%LOCALAPPDATA%\Programs\客户端` 一种安装位置，装在别的盘就找不到 → 现在四路探测，找不到还会在运行时自动回填。
 
-**做不到的事**：WorkBuddy 官方接口或密钥机制一旦变化，上游调用就会挂。这不在本仓库能控制的范围，
+**做不到的事**：客户端官方接口或密钥机制一旦变化，上游调用就会挂。这不在本仓库能控制的范围，
 届时更新 `workmom_core.py` 的探测 / 解密逻辑。
 
 ## 二、文件说明
@@ -182,12 +182,12 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 | 文件 | 作用 |
 | --- | --- |
 | `workmom_core.py` | 核心：凭据加解密、账号库、无感切号、无感登录 OAuth、每日签到、模型状态 |
-| `server.py` | 反代（默认 listen `127.0.0.1:18793`），经 CDP 复用 WorkBuddy 登录态转发到上游 |
+| `server.py` | 反代（默认 listen `127.0.0.1:18793`），经 CDP 复用客户端登录态转发到上游 |
 | `dashboard.py` | 总控面板（Tkinter），账号表 + 模型表，双击即切 |
 | `workmom_guard.py` | 自动切号守护：盯反代 `/relay_state`，遇 6004 限流自动换号 |
 | `wm_watch.py` | 进程级自愈体检器：探反代 `/health` 与面板窗口，缺了拉起；`--install` 注册每 5 分钟 + 登录触发的两个计划任务 |
 | `config.json` | 配置：WB 路径、CDP 端口、反代端口、默认模型 |
-| `data/accounts/*.info` | 各账号登录态备份（与 WorkBuddy 登录文件同格式，密文原样） |
+| `data/accounts/*.info` | 各账号登录态备份（与客户端登录文件同格式，密文原样） |
 | `data/current_model.json` | **当前模型**（与账号完全解耦，唯一权威来源） |
 | `data/checkin.json` | 各账号每日领积分结果（按 uid + 日期去重） |
 | `rate_limit_ledger.json` | 限流账本：哪个号哪个模型、限流到什么时候 |
@@ -222,26 +222,26 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 
 ## 四、面板怎么用
 
-- **双击账号行** = 无感切到那个号（写登录文件 + CDP 刷新页面，**不重启 WorkBuddy**，约 3 秒）
+- **双击账号行** = 无感切到那个号（写登录文件 + CDP 刷新页面，**不重启客户端**，约 3 秒）
   - 那个号正在限流里，会提示；5 秒内再双击一次 = 强切
   - 0.5.8 起**写登录文件前先体检快照**：拿快照里的 token 打一发只读鉴权接口，上游 401 就直接拒绝
-    「✘ 没切：X 的快照登录态已被服务端注销，写回去你现在就掉线，已拦住。要切它，先在 WorkBuddy 里重新登录这个号。」
-    —— 这种号一旦被写进官方登录位，WorkBuddy 当场 401 登出，还会把当前健康的登录态一起冲掉
+    「✘ 没切：X 的快照登录态已被服务端注销，写回去你现在就掉线，已拦住。要切它，先在客户端里重新登录这个号。」
+    —— 这种号一旦被写进官方登录位，客户端当场 401 登出，还会把当前健康的登录态一起冲掉
   - 「强切」（5 秒内第二次双击）**只跳过限流判断，不跳过体检**；真要硬写死号走命令行 `--force`
   - 被判死的号在账号表里名字前带 `⚠`，扫一眼就知道得重登
 - **双击模型行** = 把全部请求切到这个模型。跟换账号**完全无关**，切完账号还是原来那个号
   - 0.5.4 起**切之前先探活**：这个模型要是已经被上游下线，会直接提示「✘ 已不可用，没切」，不会让你切进坑里
 - `模型体检`（0.5.4 起）= 当场探一遍当前模型与候选模型还活着没；发现当前模型已被下线会**自动回退**，
   结果直接弹在状态栏。已下线的模型在模型表里标红并注明「（已下线）」
-- `+ 无感登录新号` = 生成官方 OAuth 链接并打开浏览器，登录完自动入库，全程不打断 WorkBuddy
+- `+ 无感登录新号` = 生成官方 OAuth 链接并打开浏览器，登录完自动入库，全程不打断客户端
 - `一键领全部积分` = 给所有号领当日积分（凭证过期会先自动 refresh）
 - `一键派喵喵旅游`（0.6.0 起）= 让所有号的喵喵去成长中心旅行，回来带积分礼物。已在家待着的自动派，正在旅行中的跳过并告诉你几点回来
 - `领喵喵礼物`（0.6.0 起）= 把已经回站的旅行礼物一次性领掉。没到站的不会被算成失败，会提示「还没回站，预计 MM-DD HH:MM 回来」
 - `积分到期分布`（0.6.0 起）= 弹窗看积分按到期时间分桶（24 小时内 / 7 天内 / 30 天内 / 更久 / 未知），并按最近到期排序列出每个号的余额与段数
 - 账号表新增两列：`积分最近到期`（越近越红，`credit_expiry_warn_days` 内标红）与 `喵旅行`（在家待着 / 旅行中 X 分钟 / 可领礼物）
 - 顶部统计条新增 `24h内过期` / `7天内过期` / `喵旅行在途·待领` 三格，积分和旅行状态一眼看清
-- `重启 WB(兜底)` = 只有无感切号失败、CDP 不可用时才用，会重启 WorkBuddy
-  - 0.5.7 起**只杀占着自己调试端口的实例**：别家端口（例如 WorkDaddy 的 9222）的实例一律不碰，
+- `重启 WB(兜底)` = 只有无感切号失败、CDP 不可用时才用，会重启客户端
+  - 0.5.7 起**只杀占着自己调试端口的实例**：别家端口（例如外部切号服务的 9222）的实例一律不碰，
     没带端口的普通实例才接管
   - 杀不掉会明确报原因（`kill_failed`），不再"杀失败也照样拉起、白等 120 秒"；
     失败原因落 `data/restart-state.json`，同步出现在 `/health` 的 `wb_restart` 里，
@@ -265,7 +265,7 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 | Codex CLI | `~/.codex/config.toml` | `base_url` = `http://127.0.0.1:18793/v1`，`wire_api = "responses"` |
 | Marvis / Cherry Studio / Cline 等 OpenAI 兼容客户端 | 客户端「自定义模型 / API 设置」 | Base URL `http://127.0.0.1:18793/v1`；API Key 随便填一个非空串；模型名填面板当前模型 |
 
-要点：**API Key 填任意非空串就行**——反代不校验 key，真正用的凭证是 WorkBuddy 桌面端已经登好的那套。
+要点：**API Key 填任意非空串就行**——反代不校验 key，真正用的凭证是客户端桌面端已经登好的那套。
 完整片段见 `多协议接入说明.md`。
 
 ## 五、两条硬规则（设计核心）
@@ -280,12 +280,12 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `wb_exe` | 自动探测 | WorkBuddy.exe 路径 |
-| `cdp_port` | `9226` | WorkBuddy 的远程调试端口（必须带 `--remote-debugging-port` 启动） |
+| `cdp_port` | `9226` | 客户端的远程调试端口（必须带 `--remote-debugging-port` 启动） |
 | `relay_port` | `18793` | 反代监听端口（命令行参数优先） |
 | `default_model` | `kimi-k3.1-pro` | 兜底默认模型；真正生效的是 `data/current_model.json` |
 | `cdp_timeout_sec` | `300` | 单次 CDP 往返超时 |
 | `cdp_wait` | `120` | 兜底重启后等 CDP 就绪的最长秒数，超时记 `cdp_timeout` |
-| `restart_kill_foreign` | `false` | 带**别家**调试端口（如 WorkDaddy 的 9222）的实例要不要一起杀，默认不碰 |
+| `restart_kill_foreign` | `false` | 带**别家**调试端口（如外部切号服务的 9222）的实例要不要一起杀，默认不碰 |
 | `restart_kill_portless` | `true` | 没带调试端口的普通实例是否接管（杀掉并按自己的 `cdp_port` 重启） |
 | `restart_fail_cooldown` | `600` | 一次重启失败后多久内不再重复尝试（秒），`0` = 每次都试 |
 | `transport` | `auto` | `auto` 直连优先失败回落 / `direct` 只直连 / `cdp` 只走渲染进程 |
@@ -293,7 +293,7 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 | `direct_timeout_sec` | `600` | 直连单次请求总超时 |
 | `stream_idle_timeout_sec` | `180` | 流式「多久没新数据算断」 |
 | `fallback_models` | pro → k3-2 → k3-1 → deepseek → glm | 上游 6004 / 429 时的自动降级顺序 |
-| `auto_heal` | `report` | 看门狗：`off` 关闭 / `report` 只上报 / `restart` 自动重启 WorkBuddy |
+| `auto_heal` | `report` | 看门狗：`off` 关闭 / `report` 只上报 / `restart` 自动重启客户端 |
 | `heal_interval_sec` | `60` | 看门狗探活间隔 |
 | `quota_switch_percent` | `92` | 已用额度到多少就主动换号（`92` = 用掉 92% 才换；想早点换就调小，如 `80`） |
 | `quota_switch_min_secs` | `900` | 两次主动换号的最小间隔（秒），防多号同窗限流原地打转 |
@@ -305,7 +305,7 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 | `switch_probe_path` | `/v2/plugin/login/account` | 快照体检用的只读鉴权端点（0.5.8）：有效 token 回 200（业务码 12151 属正常），失效回 401 |
 | `credit_segment_body` | `true` | 查余额时带上资源明细查询体（0.6.0）。**关掉就只能拿到总余额，看不到每段积分哪天到期** |
 | `credit_expiry_warn_days` | `7` | 多少天内到期算「快过期」（0.6.0）：面板标红 + 统计条计入 7 天内 |
-| `credit_expiry_first` | `true` | 切号时在同额度档内**优先烧快到期的积分**（0.6.0，WorkDaddy credit-rotation 移植）。`false` 退回只看额度 |
+| `credit_expiry_first` | `true` | 切号时在同额度档内**优先烧快到期的积分**（0.6.0，外部切号服务 credit-rotation 移植）。`false` 退回只看额度 |
 | `growth_host` | `""` | 成长中心域名（0.6.0）。留空自动按 token issuer + 官方双域名探测，一般不用填 |
 | `buddy_ttl` | `90` | 喵喵旅行状态缓存秒数（0.6.0）。调小 = 状态更新更勤，向上游请求更多 |
 | `buddy_concurrency` | `3` | 批量派喵喵 / 批量领礼物的并发数（0.6.0）。号多调大，怕限流调小 |
@@ -321,7 +321,7 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 
 改完不需要重装，重启反代生效：`stop_all.bat` 后双击桌面 `workmom`。
 
-| `keepchat` | `{enabled:false, prompt:"1+1=", model:"deepseek-v4.1-flash", interval_days:3, max_accounts:0}` | 0.7.0 逐号会话保活；会真实建 WorkBuddy 会话，默认关 |
+| `keepchat` | `{enabled:false, prompt:"1+1=", model:"deepseek-v4.1-flash", interval_days:3, max_accounts:0}` | 0.7.0 逐号会话保活；会真实建客户端会话，默认关 |
 | `credit_daily_keep_days` | `400` | 0.7.0 每日积分消耗日账保留天数 |
 | `token_stats_dir` | `""` | 0.7.0 Token 统计扫的会话目录，留空自动定位 |
 | `probe_avoid_current` | `true` | 0.7.1 探活/巡检不拿当前登录账号当探针：优先用备份号直连官方，备份号全废才退回本机反代；`false` 恢复旧行为 |
@@ -361,7 +361,7 @@ python wm_watch.py --print-task # 不注册，只打印等价的 schtasks 命令
 | --- | --- | --- |
 | 流式 | 上游全量生成完，Python 侧再按 512 字符切片发 → 首字延迟 = 全量耗时 | 直连上游 SSE，**来一个 chunk 吐一个**，首字节 ≈ 2 秒 |
 | 并发 | `threading.Lock()` 包住整个 CDP 往返，多客户端排队，等效并发 1 | 直连无锁，`max_concurrency` 限流（默认 4） |
-| 传输 | 只能过 WorkBuddy 渲染进程（`window.wb.http.post`），WB 卡死即全挂 | `transport=auto` 优先直连，直连不可用才回落 CDP |
+| 传输 | 只能过客户端渲染进程（`window.wb.http.post`），WB 卡死即全挂 | `transport=auto` 优先直连，直连不可用才回落 CDP |
 
 `config.json` 里 `transport` 可选 `auto`（默认）/ `direct`（只直连，失败直报错）/ `cdp`（只走渲染进程，旧行为）。
 
@@ -583,7 +583,7 @@ curl -s http://127.0.0.1:18793/admin/model_health
 
 ### refresh 到期为什么必须滚动续期
 
-WorkBuddy 的凭证两条命：`access` 约 28 天、`refresh` 约 30 天。前者 WorkBuddy 自己会刷，
+客户端的凭证两条命：`access` 约 28 天、`refresh` 约 30 天。前者客户端自己会刷，
 但**库里的 `refreshExpiresAt` 只在扫码登录那一刻写一次**，到点就整号失效，8 个号就是 8 次重新扫码。
 
 0.5.6 起守护主循环每轮检查 `data/keepalive-state.json` 里的 `last_at`，距上次成功保活满 10 天，
@@ -603,7 +603,7 @@ python -c "import workmom_core as WM, json; print(json.dumps(WM.keepalive_all(),
 
 ## 六·七、积分有效期与喵喵旅行（0.6.0 起）
 
-这两块能力是从 WorkDaddy 搬进来的，搬的方式是**抽出它的接口逻辑重写成 workmom 自己的模块**，不依赖 WorkDaddy 的进程、脚本或数据目录——WorkDaddy 卸载了 workmom 照样用。
+这两块能力是从外部切号服务搬进来的，搬的方式是**抽出它的接口逻辑重写成 workmom 自己的模块**，不依赖外部切号服务的进程、脚本或数据目录——外部切号服务卸载了 workmom 照样用。
 
 ### 积分不是一笔整数，是一堆会过期的段
 
@@ -644,16 +644,16 @@ python -c "import workmom_core as WM, json; uids=[a['uid'] for a in WM.list_acco
 
 ## 六·八、T0 移植：成长中心 / 积分日账 / Token / 逐号保活 / 刷新模型（0.7.0 起）
 
-以上五块都在 `workmom_extras.py`（标准库实现，WorkDaddy 卸了照跑），面板第二行直接点。
+以上五块都在 `workmom_extras.py`（标准库实现，外部切号服务卸了照跑），面板第二行直接点。
 
 ### 刷新可用模型（最常用）
 面板右上角常驻 `当前模型｜可用 N｜未验 M｜目录 K 个`（直连通道时显示 `可用 N｜不可用 M`）；点「刷新可用模型」= 重新读客户端 `product.json` + 逐模型探活，把活的写进 `config.json` 的 `known_models`。想知道「现在到底有哪些能用」，点旁边的「模型清单」按钮（或直接点右上角那行标签），弹窗按可用 / 不可用分组列全部模型，带当前模型 ★、回包码、耗时、失败原因。
 
 - 模型**必须过反代探活**才算可用（只出现在目录里但 ping 不通的记「未验」，不当成可用）。
 - 探活会校验响应 `model` 是否等于请求 `model`，防止上游静默降级成别的模型还被记成可用。
-- **探活链路不通时（没登 WorkBuddy / 反代没起）不会回写白名单**，只刷目录并沿用上次体检结论，状态栏红色提示原因。
-- **反代不通会自动降级**：WorkBuddy 登出（`workbuddy-desktop.info` 变 `logged-out`）时反代拿不到 `current_uid`，此时改用 `accounts/` 里一个备份账号的 token 直连官方 `/v2/chat/completions` 探活，台账记 `probe_via=direct:<uid>`。直连说「模型不存在」只记软死（`direct_dead`），不踢白名单，也不把目录里没验证的模型塞进 `known_models`。
-- 直连探活报 `11102 / 11150 / 11158` 的模型，在客户端 / 反代里未必真死（参数与用户类型不同），想准就等 WorkBuddy 登录后再点一次「刷新可用模型」，走反代口径复核。
+- **探活链路不通时（没登客户端 / 反代没起）不会回写白名单**，只刷目录并沿用上次体检结论，状态栏红色提示原因。
+- **反代不通会自动降级**：客户端登出（`workbuddy-desktop.info` 变 `logged-out`）时反代拿不到 `current_uid`，此时改用 `accounts/` 里一个备份账号的 token 直连官方 `/v2/chat/completions` 探活，台账记 `probe_via=direct:<uid>`。直连说「模型不存在」只记软死（`direct_dead`），不踢白名单，也不把目录里没验证的模型塞进 `known_models`。
+- 直连探活报 `11102 / 11150 / 11158` 的模型，在客户端 / 反代里未必真死（参数与用户类型不同），想准就等客户端登录后再点一次「刷新可用模型」，走反代口径复核。
 - 命令行等价物：`python workmom_extras.py models`（发现+探活）、`python workmom_extras.py all`（全部自测）。
 
 ### 成长中心一键
@@ -668,7 +668,7 @@ python -c "import workmom_core as WM, json; uids=[a['uid'] for a in WM.list_acco
 ### 逐号保活发消息
 切号 → 新建会话发固定提示词 → `session.wait` 等回执 → 恢复原号。9 个号实测约 5.6 秒。
 
-- **默认关闭**（`keepchat.enabled=false`）：会在 WorkBuddy 里真实建会话。
+- **默认关闭**（`keepchat.enabled=false`）：会在客户端里真实建会话。
 - 官方 `/v2/chat/completions` 不支持 `stream=false`（会回 `400 11101`），所以这里走 SSE。
 - `interval_days`：同一个号多少天内不重复发；`max_accounts`：单轮最多几个号，0=不限。
 
@@ -687,12 +687,12 @@ python -c "import workmom_core as WM, json; uids=[a['uid'] for a in WM.list_acco
 
 | 客户端只报「原因暂不明确」/「未知错误」，看不出是不是额度 | 0.4.x 的老问题（上游 429 被兜成空 502）。0.5.0 起已改成结构化 429，可直接看到 `code 6004` + 重置时间。若还看到空 body：`curl -s -i -X POST http://127.0.0.1:18793/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"kimi-k3.1-pro\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"` 亲眼确认状态码与 body；仍是 502 说明跑的还是旧进程，`stop_all.bat` 后重起 |
 | 明明上游限流了，反代却像「没发生」 | 这是降级在起作用：反代按 `fallback_models` 自动换到下一个没用满的模型，客户端拿到的是 200。想确认当下真实状态看 `GET /`（Web 面板「限流冷却」区块）或 `/health` 里的 `cooldowns` / `pro_6004` 计数 |
-| 只有部分请求能出字、偶发卡死，重启 WorkBuddy 就好 | 渲染进程主线程卡死的典型症状。0.5.0 起有看门狗：`/health` 的 `cdp_health` 里看 `ok` / `fail_streak` / `last_err`；`auto_heal=report` 只上报，想让它自动重启 WorkBuddy 就改 `auto_heal=restart`（连续 2 次探活失败且直连 5 分钟没成功才动手） |
+| 只有部分请求能出字、偶发卡死，重启客户端就好 | 渲染进程主线程卡死的典型症状。0.5.0 起有看门狗：`/health` 的 `cdp_health` 里看 `ok` / `fail_streak` / `last_err`；`auto_heal=report` 只上报，想让它自动重启客户端就改 `auto_heal=restart`（连续 2 次探活失败且直连 5 分钟没成功才动手） |
 | 双击 `setup.bat` 窗口一闪就没 | 多半是没装 Python 或没勾 Add to PATH。开个 cmd 把 bat 拖进去运行，就能看到报错 |
-| `setup.bat` 说没找到 WorkBuddy | 先装 WorkBuddy；脚本会问你要路径，也可以自己在 `config.json` 填 `wb_exe`（留空则运行时自动探测） |
-| `setup.bat` 说 CDP 不通、自检失败 | 按它打印的手动命令带 `--remote-debugging-port=9226` 重启 WorkBuddy，再跑一次 `setup.bat` |
+| `setup.bat` 说没找到客户端 | 先装客户端；脚本会问你要路径，也可以自己在 `config.json` 填 `wb_exe`（留空则运行时自动探测） |
+| `setup.bat` 说 CDP 不通、自检失败 | 按它打印的手动命令带 `--remote-debugging-port=9226` 重启客户端，再跑一次 `setup.bat` |
 | 反代没起来 / `端口监听 False` | `logs/relay.out.log`、`logs/relay.err.log`；多半是端口被旧进程占着，跑 `stop_all.bat` 再起 |
-| 切号没反应 | `logs/workmom.log` 里找「无感切号完成」；失败时看是不是 CDP 9226 不通（WorkBuddy 没带 `--remote-debugging-port=9226` 启动） |
+| 切号没反应 | `logs/workmom.log` 里找「无感切号完成」；失败时看是不是 CDP 9226 不通（客户端没带 `--remote-debugging-port=9226` 启动） |
 | 面板「额度已用」列一直显示 `—` | 守护还没跑过一轮额度巡检（等 `quota_sweep_secs`，默认 10 分钟），或探测被上游拒。手动触发一次：`python workmom_guard.py --quota-check`（零副作用）或加 `--probe` 实打一次；看 `logs/workmom.log` 里有没有「全号额度」相关行 |
 | 面板刷新一下就不动了 / 按钮全失灵 | 0.5.2 已修（列数与数据长度不等导致 `_tick` 抛异常中断）。若仍出现：看 `logs/panel_error.log` 最新一行；确认跑的是新进程，`stop_all.bat` 后重起 |
 | 某个号明明没用过，面板却标「额度耗尽」 | 0.5.3 已修（旧快照不看 `reset_at` 就直接判满）。想当场核实：`python workmom_guard.py --quota-check --probe` 看它真实用了多少；若面板仍标红，先确认跑的是新进程（`stop_all.bat` 后重起），再删 `data/quota_probe_cache.json` 让巡检重探一轮 |
@@ -707,8 +707,8 @@ python -c "import workmom_core as WM, json; uids=[a['uid'] for a in WM.list_acco
 | 一直 6004 | 该账号该模型在滚动窗口里用完，看面板「限流倒计时」；换模型或等重置 |
 | 弹 `Windows Script Host` / `run_guard.vbs 第2行` / `缺少对象: 's'` / `800A01A8` | **换行符不是 CRLF**。VBScript 的注释行只认 `CR` 结束，纯 `LF` 的文件会让第 1 行注释把 `Set s = ...` 吞掉，于是 `s` 从未创建。修复：所有 `.vbs`/`.bat` 必须是 **CRLF + 纯 ASCII**（无中文注释、无 BOM）。批量转法：`$t = ($t -replace "`r`n","`n") -replace "`n","`r`n"` 后按单字节编码写回；改完用 `cscript //nologo xxx.vbs` 干跑验证退出码 0 |
 | 双击 `run_*.vbs` 没任何反应 | `logs/launch_error.log`：一定是找不到 `pythonw.exe`。把它写进同目录 `pythonw.txt`，或建 `.venv` |
-| 反代在、`/health` 也 ok，但请求卡很久后回 **504 `cdp_timeout`** | WorkBuddy 渲染进程主线程卡死（CDP 浏览器级能连、页面级 `Runtime.evaluate` 超时）。错误文案里已列出排查顺序；重启 WorkBuddy，`Page.reload` 救不回来。超时时长用 `config.json` 的 `cdp_timeout_sec` 调（默认 300 秒） |
-| `/health` 里 `cdp: error` | 看同响应里的 `hint`：WorkBuddy 没带 `--remote-debugging-port` 启动，或 `config.json` 的 `cdp_port` 跟实际不一致 |
+| 反代在、`/health` 也 ok，但请求卡很久后回 **504 `cdp_timeout`** | 客户端渲染进程主线程卡死（CDP 浏览器级能连、页面级 `Runtime.evaluate` 超时）。错误文案里已列出排查顺序；重启客户端，`Page.reload` 救不回来。超时时长用 `config.json` 的 `cdp_timeout_sec` 调（默认 300 秒） |
+| `/health` 里 `cdp: error` | 看同响应里的 `hint`：客户端没带 `--remote-debugging-port` 启动，或 `config.json` 的 `cdp_port` 跟实际不一致 |
 | `/health` 里 `config_exists: false` / `wb_exe_exists: false` | 还没 `copy config.example.json config.json`，或 `wb_exe` 路径写错（面板切号要用它） |
 
 当前只以本仓库为准。想回退到改造前的版本，用你自己 `backups\` 下的 `server.py.bak-*`（该目录不入库）。
@@ -718,5 +718,5 @@ python -c "import workmom_core as WM, json; uids=[a['uid'] for a in WM.list_acco
 MIT License，见 `LICENSE`。
 
 - 本项目只是把**你自己机器上、你自己已经登录的**桌面客户端复用到本地回环口上，不破解、不分发任何凭证；
-- 它不提供、也不绕过任何账号或额度限制，所有额度仍由 WorkBuddy 官方账号体系决定；
-- 请自行确认你的使用方式符合 WorkBuddy 服务条款；由此产生的任何后果由使用者自负。
+- 它不提供、也不绕过任何账号或额度限制，所有额度仍由客户端官方账号体系决定；
+- 请自行确认你的使用方式符合客户端服务条款；由此产生的任何后果由使用者自负。
