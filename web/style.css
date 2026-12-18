@@ -95,6 +95,9 @@ body {
 .stat b.y { color: var(--yellow); }
 .stat b.b { color: var(--blue); }
 .stat b.m { color: var(--muted); }
+/* 0.9.10：用量库停更时（守护没跑、credit-usage.db 不再写入），请求数/累计消耗两项打黄色底警示 */
+.stat.stale b { color: var(--yellow); }
+.stat.stale { background: rgba(240, 180, 40, .13); border-radius: 6px; padding: 0 4px; cursor: help; }
 
 /* ============================== 表格 ============================== */
 .tablewrap { flex: 1 1 auto; display: flex; min-height: 132px; padding: 8px 14px 0; }
@@ -471,6 +474,9 @@ body.resizing-x, body.resizing-x * { cursor: col-resize !important; user-select:
   opacity: 0; transition: opacity .12s ease; white-space: nowrap;
 }
 .resize-tip.on { opacity: 1; }
+/* 0.9.10：拖列宽/拖分区时那个跟随鼠标的气泡（上面显示 "120 px" 之类）按老马要求不再显示，
+   只保留光标变成 col-resize / row-resize 的提示。想恢复就把下面这行删掉。 */
+.resize-tip { display: none !important; }
 
 /* ---- 列宽：表头右边界热区 ---- */
 table.grid.colres { table-layout: fixed; }
@@ -498,3 +504,64 @@ body.collapsed .topmid { flex: 1 1 auto; }
 body.collapsed .topmid .model { display: none; }
 .btn.collapse { min-width: 56px; }
 .btn.collapse.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* ================= 批3：报表可视化（KPI 卡片 / 迷你柱状 / 定宽宽表） ================= */
+.kpis { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.kpis .kpi {
+  flex: 1 1 130px; min-width: 118px; box-sizing: border-box;
+  background: linear-gradient(180deg, #f8fbff, #f2f6fd);
+  border: 1px solid #e3ebf8; border-radius: 10px; padding: 9px 11px;
+}
+.kpis .kpi i { display: block; font-style: normal; font-size: 11.5px; color: #8b96a8; margin-bottom: 2px; }
+.kpis .kpi b { display: block; font-size: 19px; line-height: 1.25; color: #1f2c46; font-variant-numeric: tabular-nums; }
+.kpis .kpi span { display: block; font-size: 11px; color: #9aa5b6; margin-top: 2px; }
+
+.bars {
+  display: flex; gap: 6px; align-items: flex-end; padding: 10px 12px 8px;
+  margin-bottom: 10px; border: 1px solid #eef2f8; border-radius: 10px; background: #fcfdff;
+}
+.bars .bcol { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; }
+.bars .btrack { width: 100%; height: 64px; display: flex; align-items: flex-end; justify-content: center; }
+.bars .btrack i {
+  display: block; width: 66%; max-width: 40px; min-height: 2px;
+  background: linear-gradient(180deg, #7ea9f2, #c6daf9); border-radius: 4px 4px 2px 2px;
+}
+.bars .bcol em { font-style: normal; font-size: 10.5px; color: #8b95a6; margin-top: 5px; white-space: nowrap; }
+.bars .bcol u {
+  text-decoration: none; font-size: 10.5px; color: #5d6b82;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+
+.note-fold { margin: 0 0 10px; }
+.note-fold summary { cursor: pointer; font-size: 12px; color: #6b7789; padding: 4px 0; }
+.note-fold summary:hover { color: #1f6fd0; }
+.note-fold .modal-note { margin: 6px 0 0; }
+
+table.grid.mini.wide { table-layout: fixed; }
+/* 0.9.9：宽表里的日期/模型不许再被省略号吃掉——列宽之和超过容器时由 .modal-scroll
+   横向滚动，不要靠压缩列宽硬塞。日期列 124px + padding 20px 足够放下 2026-12-17。 */
+table.grid.mini.wide th, table.grid.mini.wide td {
+  white-space: nowrap; overflow: visible; text-overflow: clip;
+  font-variant-numeric: tabular-nums; padding: 7px 10px;
+}
+table.grid.mini.wide td:first-child, table.grid.mini.wide th:first-child { letter-spacing: 0; }
+table.grid.mini.wide th:first-child, table.grid.mini.wide td:first-child { padding-left: 14px; }
+
+/* ================= 0.9.9：图表化（趋势峰值条 / 按模型横向排行） ================= */
+.bars-wrap { border: 1px solid #eef2f8; border-radius: 10px; background: #fcfdff; padding: 8px 12px 6px; margin-bottom: 10px; }
+.bars-wrap .bar-cap { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; color: #8b96a8; margin-bottom: 2px; }
+.bars-wrap .bar-cap b { font-size: 12px; color: #3d4a61; font-weight: 600; }
+.bars-wrap .bars { border: 0; background: none; margin: 0; padding: 0; }
+.bars .bcol .bsub { font-size: 9.5px; color: #b3bdcb; white-space: nowrap; margin-top: 1px; }
+
+.hbars { border: 1px solid #eef2f8; border-radius: 10px; background: #fcfdff; padding: 8px 12px 10px; margin-bottom: 10px; }
+.hbars .hcap { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; color: #8b96a8; margin-bottom: 6px; }
+.hbars .hcap b { font-size: 12px; color: #3d4a61; font-weight: 600; }
+.hbars .hrow { display: flex; align-items: center; gap: 9px; height: 20px; }
+.hbars .hlabel { flex: 0 0 138px; max-width: 138px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11.5px; color: #3d4a61; }
+.hbars .htrack { flex: 1 1 auto; height: 13px; background: #eef3fb; border-radius: 7px; overflow: hidden; }
+.hbars .htrack i { display: block; height: 100%; border-radius: 7px;
+  background: linear-gradient(90deg, #6f9ff0, #b3d0f8); }
+.hbars .hval { flex: 0 0 104px; text-align: right; font-size: 11.5px; color: #1f2c46; font-variant-numeric: tabular-nums; }
+.hbars .hval u { text-decoration: none; color: #97a2b3; margin-left: 5px; font-size: 10.5px; }

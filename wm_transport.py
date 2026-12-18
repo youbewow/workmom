@@ -197,6 +197,27 @@ def parse_error(status, body_bytes, headers=None):
 
 
 # ====================================================================== 凭证
+def _ensure_token(uid, force=False):
+    """取票统一入口（selfheal v1）。
+
+    以前这里直连 WM.ensure_fresh_token：AT 一临期就由反代自己打上游 refresh，
+    而上游 refresh_token 一次一换，反代刷完客户端手里那份立刻变死票，
+    客户端 → 401 → session_expired → 写 .logged-out → 反代读不到 uid → 502 no_account。
+    现在改走 workmom_core.token_for_relay：
+      客户端在线 → 只消费客户端产出的票，绝不代刷；
+      客户端离线且真临期 → 才代刷一次，并把新票回写登录位。
+    core 没升级（没有该函数）时回退老逻辑，保证不把反代搞挂。
+    """
+    fn = getattr(WM, "token_for_relay", None)
+    if callable(fn):
+        try:
+            return fn(uid, force=force)
+        except Exception as e:
+            _LOG("token_for_relay 异常，回退 ensure_fresh_token：%s: %s"
+                 % (type(e).__name__, str(e)[:120]))
+    return WM.ensure_fresh_token(uid, force=force)
+
+
 class _TokenManager(object):
     """access token 缓存：同一 uid 复用，临期自动刷新，刷新失败则强制重试一次。"""
 
@@ -213,7 +234,7 @@ class _TokenManager(object):
                                 type="api_error",
                                 message="未找到客户端登录账号，请先登录客户端桌面端",
                                 fallbackable=False)
-        r = WM.ensure_fresh_token(uid, force=force)
+        r = _ensure_token(uid, force=force)
         token = ""
         err = ""
         if isinstance(r, (tuple, list)):
@@ -276,7 +297,7 @@ class _TokenManager(object):
                     or (server_now() - float(at or 0)) > _PINNED_TTL)
             if not need:
                 return tok
-            r = WM.ensure_fresh_token(uid, force=bool(force or stale_token))
+            r = _ensure_token(uid, force=bool(force or stale_token))
             token, err = "", ""
             # 按位置解析，别按字符串长度猜 —— 真实 token 长短没有保证，
             # 用「长度 > 200 才算 token」这种土办法，遇到短 token 就会把凭证当成错误信息丢掉。

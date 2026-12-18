@@ -1704,7 +1704,7 @@ class App:
             bar("1/3 备份当前登录态 → 写 %s 的登录文件 ……" % name)
             # 注意：这里刻意不把 force 传成"跳过体检"。双击第二下的语义是"限流号也切"，
             # 不是"明知快照已死也要写"——真死号写回去当场掉线，手滑一下代价太大。
-            ok, info = WM.seamless_switch(uid)
+            ok, info = WM.seamless_switch(uid, source="panel_click")
             if not ok:
                 if info.get("need_relogin"):
                     self.msgq.put(("done", "✘ 没切：%s 的快照登录态已被服务端注销，写回去你现在就掉线，"

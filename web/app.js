@@ -76,6 +76,16 @@ function startHeartbeat() {
   beatTimer = setInterval(function () {
     try { if (API && API.heartbeat) API.heartbeat(); } catch (e) {}
   }, 2000);
+  /* 2026-12-19：窗口切到后台时浏览器会把 setInterval 节流，切回来那一刻
+     后端 watchdog 可能刚好判定"心跳断了"就把界面 reload 掉。这里在
+     visibility/focus 恢复时立刻补一跳。 */
+  function beatNow() {
+    try { if (API && API.heartbeat) API.heartbeat(); } catch (e) {}
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) beatNow();
+  });
+  window.addEventListener("focus", beatNow);
 }
 
 /* ---------------------------------------------------------------- 取数 */
@@ -94,6 +104,12 @@ window.__push = function (payload) {
     if (payload.type === "snapshot" && payload.snapshot) {
       var s = payload.snapshot;
       render(s);
+      if (payload.partial) {
+        /* 0.9.11：手动刷新先垫一帧上次快照，界面立刻有数看，真实数据随后覆盖。
+           这里不动 BUSY / 按钮，避免看起来像已经刷新完成。 */
+        setStatus("正在刷新… 先显示 " + (s.fetched_at || "上次缓存") + " 的数据", "warn");
+        return;
+      }
       SNAP_AT = Date.now();
       BUSY = false;
       setBusyUI(false);
@@ -142,15 +158,15 @@ function reloadAll(reason) {
   setBusyUI(true);
   SNAP_AT = Date.now();
   var why = reason || "手动";
-  setStatus("正在拉最新数据…（" + why + "）· 约 10 秒，先把上次的显示出来", "warn");
+  setStatus("正在刷新…（" + why + "）· 先显示上次数据，最新的好了自动换", "warn");
   API.refresh(reason === "自动" ? "auto" : "manual").then(function (res) {
     if (res && res.snapshot) {
       render(res.snapshot);
-      setStatus("正在拉最新数据…（" + why + "）· 当前显示 " +
+      setStatus("正在刷新…（" + why + "）· 当前显示 " +
                 (res.snapshot.fetched_at || "上次缓存") +
-                "，约 10 秒后自动换成最新的", "warn");
+                "，最新的好了自动换", "warn");
     } else {
-      setStatus("首次启动，没有缓存，正在联网拉取（约 10 秒）…", "warn");
+      setStatus("首次启动，没有缓存，正在联网取数…", "warn");
     }
     if (res && res.started === false) {
       toast("后台已经有一轮在拉了，等它推过来就行", "warn");
@@ -201,6 +217,21 @@ function render(s) {
   setStat("s-claim", st.claim, "");
   setStat("s-usage", st.usage, "");
   setStat("s-req", st.req, "");
+  // 用量库截止标注：库停更时别让人把旧数字当成"现在"（0.9.10）
+  (function () {
+    var tip = st.usage_asof_txt
+      ? ("用量库最后一条记录：" + st.usage_asof_txt +
+         (st.usage_stale ? "（之后没再写入，守护没跑就不会有新数据）" : ""))
+      : "没读到用量库";
+    ["s-usage", "s-req"].forEach(function (id) {
+      var e = $(id);
+      if (!e) return;
+      var box = (e.closest ? e.closest(".stat") : null) || e;
+      box.title = tip;
+      if (st.usage_stale) box.classList.add("stale");
+      else box.classList.remove("stale");
+    });
+  })();
   setStat("s-relay", st.relay, s.port_ok ? "g" : "r");
 
   // 账号表
@@ -797,6 +828,8 @@ var ACTIONS = {
   clear_logout_marker: { label: "清登出标记", fn: function () { return API.clear_logout_marker(); } },
   oauth:          { label: "无感登录新号",   fn: function () { return API.oauth(); } },
   rollback:       { label: "回到上一个可用登录位", fn: function () { return API.rollback(""); } },
+  // 现拉官方账单要扫全部账号（十几秒到一分钟），走后台线程；拉完后端把报表一起返回，直接弹卡
+  credit_sync:    { label: "同步官方积分账单", fn: function () { return API.credit_sync(7); } },
   // 积分汇总要现扫账号库+拉积分（十几秒），必须走后台线程，否则同步调用会卡住整个界面
   credit_summary: { label: "积分汇总",       fn: function () { return API.credit_summary(); } }
 };
@@ -1047,16 +1080,98 @@ function cellClass(text, idx) {
   return "";
 }
 
+// 顶部大数字卡片（后端 payload.kpis）
+function renderKpis(kpis) {
+  if (!kpis || !kpis.length) return "";
+  var h = ['<div class="kpis">'];
+  kpis.forEach(function (k) {
+    var v = (k && k.value !== undefined && k.value !== null && k.value !== "") ? k.value : "—";
+    h.push('<div class="kpi"><i>' + esc(String((k && k.label) || "")) + '</i>' +
+      '<b>' + esc(String(v)) + '</b>' +
+      ((k && k.sub) ? '<span>' + esc(String(k.sub)) + '</span>' : '') + '</div>');
+  });
+  h.push('</div>');
+  return h.join("");
+}
+
+// 迷你柱状趋势（后端 payload.bars）
+function renderBars(bars) {
+  if (!bars || !bars.length) return "";
+  var max = 0, peak = null;
+  bars.forEach(function (b) { var v = Number(b && b.value) || 0; if (v > max) { max = v; peak = b; } });
+  var h = ['<div class="bars-wrap">'];
+  if (peak && max > 0) {
+    h.push('<div class="bar-cap"><b>每日趋势</b><span>峰值 ' +
+      esc(String(peak.text || "")) + '（' + esc(String(peak.label || "")) + '）</span></div>');
+  }
+  h.push('<div class="bars">');
+  bars.forEach(function (b) {
+    var v = Number(b && b.value) || 0;
+    var pct = max > 0 ? Math.max(v > 0 ? 8 : 2, Math.round(v / max * 100)) : 2;
+    h.push('<div class="bcol" title="' + esc(String((b && b.label) || "") + ' ' +
+        String((b && b.text) || v) + ' ' + String((b && b.sub) || "")) + '">' +
+      '<div class="btrack"><i style="height:' + pct + '%"></i></div>' +
+      '<em>' + esc(String((b && b.label) || "")) + '</em>' +
+      '<u>' + esc(String((b && b.text) || "")) + '</u>' +
+      ((b && b.sub) ? '<span class="bsub">' + esc(String(b.sub)) + '</span>' : '') +
+      '</div>');
+  });
+  h.push('</div></div>');
+  return h.join("");
+}
+
+// 横向条形排行榜（后端 payload.hbars）：谁在烧钱一眼看出
+function renderHBars(hbars) {
+  if (!hbars || !hbars.length) return "";
+  var h = ['<div class="hbars"><div class="hcap"><b>按模型烧钱排行</b><span>长度＝相对最大值的占比</span></div>'];
+  hbars.forEach(function (b) {
+    var pct = Number(b && b.pct);
+    if (!(pct >= 0)) pct = 0;
+    if (pct > 0 && pct < 2) pct = 2;
+    h.push('<div class="hrow" title="' + esc(String((b && b.label) || "") + ' ' +
+        String((b && b.text) || "") + ' ' + String((b && b.sub) || "")) + '">' +
+      '<span class="hlabel">' + esc(String((b && b.label) || "")) + '</span>' +
+      '<span class="htrack"><i style="width:' + pct + '%"></i></span>' +
+      '<span class="hval">' + esc(String((b && b.text) || "")) +
+      ((b && b.sub) ? '<u>' + esc(String(b.sub)) + '</u>' : '') + '</span></div>');
+  });
+  h.push('</div>');
+  return h.join("");
+}
+
 function showTablePayload(p) {
   var html = [];
+  var wide = p.layout === "wide";
+  if (p.kpis) html.push(renderKpis(p.kpis));
   if (p.summary) html.push('<div class="modal-sum">' + esc(String(p.summary)) + '</div>');
-  if (p.note) html.push('<pre class="modal-note">' + esc(String(p.note)) + '</pre>');
+  if (p.bars) html.push(renderBars(p.bars));
+  if (p.hbars) html.push(renderHBars(p.hbars));
+  if (p.note) {
+    // 宽表模式：口径说明折起来，不占主视野；老卡片仍是原来的平铺 note
+    if (wide) {
+      html.push('<details class="note-fold"><summary>' +
+        esc(String(p.note_title || "口径说明")) + '</summary>' +
+        '<pre class="modal-note">' + esc(String(p.note)) + '</pre></details>');
+    } else {
+      html.push('<pre class="modal-note">' + esc(String(p.note)) + '</pre>');
+    }
+  }
   var defs = normCols(p.cols);
   var rows = p.rows || [];
   if (!rows.length) {
     html.push('<div class="modal-empty">没有数据（可能官方账单还没出，或者都领过了）</div>');
   } else {
-    html.push('<div class="modal-scroll"><table class="grid mini"><thead><tr>');
+    var sumw = 0;
+    defs.forEach(function (d) { sumw += (Number(d.w) || 120); });
+    // 宽表：按后端给的列宽定宽渲染（列内容不再被省略号截断），外层横向滚动
+    html.push('<div class="modal-scroll"><table class="grid mini' + (wide ? ' wide' : '') + '"' +
+      (wide ? ' style="table-layout:fixed;width:' + sumw + 'px;min-width:100%"' : '') + '>');
+    if (wide) {
+      html.push('<colgroup>');
+      defs.forEach(function (d) { html.push('<col style="width:' + (Number(d.w) || 120) + 'px">'); });
+      html.push('</colgroup>');
+    }
+    html.push('<thead><tr>');
     defs.forEach(function (d) {
       var al = d.align === "left" ? "left" : (d.align === "right" ? "right" : "center");
       html.push('<th style="text-align:' + al + '">' + esc(String(d.label)) + '</th>');

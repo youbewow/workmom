@@ -548,13 +548,27 @@ def reload_wb_page(cfg, uid="", wait=45):
 
 
 
-def do_switch_headless(cfg, uid, dry=False, allow_restart=False):
+def do_switch_headless(cfg, uid, dry=False, allow_restart=False, source="guard"):
     """无感切号总入口：daemon API 优先，失败退自研 CDP 刷新，全程不杀客户端。
     allow_restart=True 时两条无感路都失败才退到重启（给无人值守的自动守护用）。
 
     0.5.8 起切之前先体检快照登录态：上游 401 的直接跳过该号，绝不写进官方登录位
     —— 自动巡检半夜切到一个已注销的号，比不切更糟（当场掉线 + 号被清）。
+
+    selfheal v1（2026-12-19）：A 开关默认关闭一切非人工来源的自动切号。
+    自动换号是「一次对话掉线」和「界面账号被顶掉」的放大器：relay 侧的票是切号那刻的快照，
+    切号写盘后 relay 缓存立刻失真，客户端渲染进程又会被 changed 触发 reload。
+    要切号请从面板/命令行手动点（source=manual），无人值守不再自己动登录位。
     """
+    src = str(source or "guard")
+    try:
+        allowed = WM.auto_switch_allowed(src) if hasattr(WM, "auto_switch_allowed") else True
+    except Exception:
+        allowed = True
+    if not allowed:
+        log("!! 自动切号已被自愈开关 A 关闭（source=%s），拒绝切到 %s" % (src, uid[:8]))
+        return False, {"skip": "auto_switch_disabled", "source": src, "uid": uid,
+                       "why": "自愈开关 A 生效：非人工来源的切号一律不做"}
     if dry:
         log("[dry-run] 无感切号到 %s（外部切号服务 API 优先，退自研 CDP 刷新）" % uid)
         return True, {"mode": "dry-run"}
@@ -1858,7 +1872,9 @@ def main():
                     if os.path.exists(bat) and not dry:
                         try:
                             subprocess.Popen(["cmd", "/c", bat], cwd=BASE,
-                                             creationflags=0x00000008,
+                                             # 2026-12-19：DETACHED_PROCESS 只免继承控制台，
+                                             # 叠加 CREATE_NO_WINDOW 才能真正不弹窗
+                                             creationflags=0x08000008,
                                              stdin=subprocess.DEVNULL,
                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         except Exception as e:

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """WorkBuddy HTTP/CDP 桩 —— **骨架，尚未接线**。
 
 ## 现状
@@ -28,3 +28,4 @@ workmom 与 WorkBuddy 之间只有两条链路，桩需要同时拦下这两条�
     start() -> (host, port)   拉起桩服务，返回监听地址
     stop()                    关停并释放端口
     set_mode(mode)            切换响应模式，用于模拟上游故障
+"""

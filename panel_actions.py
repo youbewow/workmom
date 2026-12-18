@@ -116,8 +116,26 @@ def fmtc(v):
         return str(v)
 
 
-def _table(title, note, cols, rows, summary="", raw=None, reload=False):
+def _table(title, note, cols, rows, summary="", raw=None, reload=False,
+           kpis=None, bars=None, layout="", note_title="口径说明", hbars=None):
+    """统一表格 payload。
+
+    可选可视化字段（老调用方不传，行为完全不变）：
+      kpis   : [{label, value, sub}] 顶部大数字卡片
+      bars   : [{label, value, text}] 迷你柱状趋势
+      layout : "wide" 时前端按 cols[].w 定宽渲染，列内容不再被省略号截断
+      hbars  : [{label, value, text, pct}] 横向条形排行（谁在烧钱一眼看出）
+    """
     p = {"title": title, "note": note, "summary": summary, "cols": cols, "rows": rows}
+    if kpis:
+        p["kpis"] = kpis
+    if bars:
+        p["bars"] = bars
+    if hbars:
+        p["hbars"] = hbars
+    if layout:
+        p["layout"] = layout
+        p["note_title"] = note_title
     if raw is not None:
         p["raw"] = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
     return p
@@ -358,34 +376,203 @@ def do_growth():
 
 # ---------------------------------------------------------------- 3. 每日积分 / Token 用量
 
-def credit_daily_payload(days=7):
+def _credit_ledger_freshness():
+    """返回 (本地积分账本里最新的日期, 账本里的账号数)。读不到就当没记过账。"""
+    try:
+        with open(os.path.join(DATADIR, "credit_daily.json"), "r", encoding="utf-8") as f:
+            led = json.load(f) or {}
+    except Exception:
+        return "", 0
+    accs = led.get("accounts") or {}
+    latest = ""
+    for _uid, acc in accs.items():
+        for day in ((acc or {}).get("days") or {}):
+            if str(day) > latest:
+                latest = str(day)
+    return latest, len(accs)
+
+
+def _usage_log_by_day(days=7):
+    """反代记账兜底：按天统计真实请求数/模型数（日志里没有账号和 credits 字段）。"""
+    path = _usage_log_path()
+    out = {}
+    if not os.path.exists(path):
+        return out
+    import datetime as _dt
+    today = _dt.date.today()
+    axis = set((today - _dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(int(days)))
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    d = json.loads(ln)
+                except Exception:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                day = str(d.get("day") or "").strip()
+                if day in axis:
+                    a = out.setdefault(day, {"requests": 0, "models": set()})
+                    a["requests"] += 1
+                    a["models"].add(str(d.get("model") or "unknown"))
+    except Exception:
+        log("统计 usage.jsonl 失败\n" + traceback.format_exc())
+    return out
+
+
+# 同一进程 10 分钟内不重复拉官方账单，避免每点一次就联网扫 9 个号
+_CREDIT_SYNC = {"at": 0.0}
+CREDIT_SYNC_MIN_INTERVAL = 600
+
+
+def credit_daily_payload(days=7, sync="auto"):
     if XM is None:
         return {"ok": False, "error": "workmom_extras 导入失败：%s" % XM_ERR}
+    try:
+        days = max(1, int(days or 7))
+    except Exception:
+        days = 7
+
+    # 1) 账本过期就先拉一次官方账单；失败不影响返回，只是继续用本地数据
+    sync_note = ""
+    latest, n_acc = _credit_ledger_freshness()
+    today_s = time.strftime("%Y-%m-%d")
+    want_sync = str(sync).lower() not in ("0", "false", "no", "off")
+    if want_sync and str(latest) < today_s and time.time() - _CREDIT_SYNC["at"] > CREDIT_SYNC_MIN_INTERVAL:
+        _CREDIT_SYNC["at"] = time.time()
+        try:
+            _progress("正在拉官方 usage 账单（%d 天，逐个账号，可能十几秒）…" % min(days, 7))
+            r = XM.usage_sync_many(days=min(days, 7), workers=3) or {}
+            sync_note = "已同步官方账单：%d/%d 个账号成功，共 %d 条用量" % (
+                r.get("ok") or 0, r.get("accounts") or 0, r.get("rows_total") or 0)
+            latest, n_acc = _credit_ledger_freshness()
+        except Exception as e:
+            log("usage_sync_many 失败\n" + traceback.format_exc())
+            sync_note = "拉官方账单失败（%s: %s），本次用本地账本 + 反代日志" % (
+                type(e).__name__, e)
+
     try:
         rep = XM.daily_summary(days) or {}
     except Exception as e:
         log("daily_summary 失败\n" + traceback.format_exc())
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    # 2) 官方账本没覆盖的天，用反代真实记账的请求数顶上（credits 标「—」，不假造 0）
+    fb_by_day = _usage_log_by_day(days)
     rows = []
+    fallback_days = 0
+    sum_credit = 0.0
+    sum_req = 0
+    today_row = {}
     for it in (rep.get("table") or []):
-        rows.append({
-            "day": str(it.get("day") or ""),
-            "credit": fmtc(it.get("credit") or 0),
-            "req": str(it.get("requests") or 0),
-            "acct": str(it.get("accounts") or 0),
-        })
+        day = str(it.get("day") or "")
+        credit = float(it.get("credit") or 0)
+        req = int(it.get("requests") or 0)
+        acct = int(it.get("accounts") or 0)
+        fb = fb_by_day.get(day) or {}
+        if credit <= 0 and req <= 0 and (fb.get("requests") or 0) > 0:
+            fallback_days += 1
+            r = {"day": day, "credit": "—", "req": str(fb.get("requests") or 0), "acct": "—"}
+            sum_req += int(fb.get("requests") or 0)
+        else:
+            r = {"day": day, "credit": fmtc(credit), "req": str(req), "acct": str(acct)}
+            sum_credit += credit
+            sum_req += req
+        rows.append(r)
+        today_row = r
+
+    bars = []
+    for it in (rep.get("table") or []):
+        _c = float(it.get("credit") or 0)
+        bars.append({"label": str(it.get("day") or "")[5:], "value": round(_c, 4),
+                     "text": (fmtc(_c) if _c > 0 else "—")})
+
+    total = float(rep.get("total") or 0)
+    avg = float(rep.get("avg") or 0)
+    td = rep.get("today") or {}
+    kpis = [
+        {"label": "近 %d 天消耗" % days, "value": fmtc(total), "sub": "credits"},
+        {"label": "日均", "value": fmtc(avg), "sub": "credits/天"},
+        {"label": "今日", "value": fmtc(td.get("credit") or 0),
+         "sub": "%s ／ %d 次请求" % (today_s, int(td.get("requests") or 0))},
+        {"label": "反代请求", "value": "{:,}".format(int(sum_req)), "sub": "近 %d 天（真实记账）" % days},
+        {"label": "账本账号", "value": str(n_acc), "sub": "最后记账 %s" % (latest or "从未")},
+        {"label": "数据完整度",
+         "value": ("%d/%d 天" % (len(rows) - fallback_days, len(rows))) if rows else "—",
+         "sub": ("官方账单；另 %d 天只有反代日志" % fallback_days) if fallback_days else "官方账单全覆盖"},
+    ]
+
+    note_lines = []
+    if sync_note:
+        note_lines.append(sync_note)
+    note_lines.append("数据源：官方 usage 账单（workmom_extras.credit_daily.json 账本）")
+    note_lines.append("账本最后记账 %s，覆盖 %d 个账号；近 %d 天官方账单覆盖 %d 天"
+                      % (latest or "从未", n_acc, days, len(rows) - fallback_days))
+    if fallback_days:
+        note_lines.append("其中 %d 天官方账单没有数据：表格里 credits/账号数显示「—」，"
+                          "请求数取自反代真实记账 logs/usage.jsonl，不是 0" % fallback_days)
+    note_lines.append("要现拉一次官方账单：点「更多 → 报表 → 同步官方积分账单」；"
+                      "本卡片在账本没过期时也会自动拉（同进程 10 分钟内只拉一次，避免频繁扫号）。")
+    note = "\n".join(note_lines)
+
     top = rep.get("by_model") or []
-    top_txt = "　".join("%s %s" % (t.get("model"), fmtc(t.get("credit") or 0)) for t in top[:6])
-    today = rep.get("today") or {}
-    note = ("数据源：官方 usage 账单（credit-usage.db）\n"
-            "近 %s 天合计 %s credits｜日均 %s｜今日 %s credits / %s 次请求\n按模型 TOP：%s"
-            % (rep.get("days") or days, fmtc(rep.get("total") or 0), fmtc(rep.get("avg") or 0),
-               fmtc(today.get("credit") or 0), today.get("requests") or 0, top_txt or "—"))
+    if fallback_days and total <= 0:
+        summary = "近 %d 天：官方账单未覆盖（表里请求数来自反代真实记账）" % days
+    else:
+        summary = "近 %d 天：%s credits%s" % (
+            rep.get("days") or days, fmtc(total),
+            ("（%d 天缺官方账单）" % fallback_days) if fallback_days else "")
+
     return {"ok": True, "payload": _table(
         "每日积分消耗", note,
-        [_col("day", "日期", 140, "left"), _col("credit", "消耗 credits", 160),
-         _col("req", "请求数", 120), _col("acct", "账号数", 120)],
-        rows, summary="近 %s 天：%s credits" % (rep.get("days") or days, fmtc(rep.get("total") or 0)))}
+        [_col("day", "日期", 120, "left"), _col("credit", "消耗 credits", 128, "right"),
+         _col("req", "请求数", 96, "right"), _col("acct", "账号数", 96, "right")],
+        rows, summary=summary,
+        kpis=kpis, bars=bars, layout="wide",
+        note_title="数据来源与同步说明",
+        raw={"days": days, "ledger_latest": latest, "ledger_accounts": n_acc,
+             "sync": sync_note, "fallback_days": fallback_days,
+             "by_model": top, "by_account": rep.get("by_account") or []})}
+
+
+def credit_sync(days=7):
+    """强制现拉一次官方积分账单（忽略 10 分钟节流），给面板「同步官方积分账单」用。
+
+    拉完直接把 7 天报表 payload 一起返回，前端会顺手把卡片打开，省一次点击。
+    """
+    if XM is None:
+        return {"ok": False, "msg": "workmom_extras 导入失败：%s" % XM_ERR}
+    try:
+        days = max(1, min(90, int(days or 7)))
+    except Exception:
+        days = 7
+    _CREDIT_SYNC["at"] = 0.0
+    before = _credit_ledger_freshness()
+    try:
+        _progress("正在拉官方 usage 账单（%d 天，逐个账号，十几秒到一分钟）…" % min(days, 7))
+        r = XM.usage_sync_many(days=min(days, 7), workers=3) or {}
+    except Exception as e:
+        log("credit_sync 失败\n" + traceback.format_exc())
+        return {"ok": False, "msg": "拉官方账单失败：%s: %s" % (type(e).__name__, e)}
+    _CREDIT_SYNC["at"] = time.time()
+    latest, n_acc = _credit_ledger_freshness()
+    msg = "已拉官方账单：%d/%d 个账号成功，%s 条用量；账本 %s → %s，共 %d 个账号" % (
+        int(r.get("ok") or 0), int(r.get("accounts") or 0),
+        "{:,}".format(int(r.get("rows_total") or 0)),
+        before[0] or "从未", latest or "未更新", n_acc)
+    if int(r.get("ok") or 0) <= 0:
+        msg += "（全失败：多半是账号凭据解不开或官方接口不通，看面板日志）"
+    out = {"ok": int(r.get("ok") or 0) > 0, "msg": msg}
+    try:
+        rep = credit_daily_payload(days, sync="0")
+        if rep.get("ok") and rep.get("payload"):
+            out["payload"] = rep["payload"]
+    except Exception:
+        log("credit_sync 取报表失败\n" + traceback.format_exc())
+    return out
 
 
 def _usage_log_path():
@@ -405,44 +592,65 @@ def _pnum(d, keys):
 
 
 # ---------------------------------------------------------------- Token 价值估算
-# 单价口径：各模型官方 API 公开价，单位 元 / 百万 tokens。
-# 输入取「缓存未命中」标准价（偏保守，实际有缓存命中会更便宜）。
-# 可用 config.json 覆盖，不用改代码：
-#   "pricing": {"default": [5.0, 20.0], "models": {"minimax-m4": [5.0, 20.0]}}
-_PRICING_BUILTIN = {
-    "deepseek-v4.1-flash": (2.0, 8.0),     # DeepSeek 官方 deepseek-flash 高峰价
-    "deepseek-v4-flash": (2.0, 8.0),       # 旧名，官方按 Flash 计费
-    "deepseek-v4-pro": (9.0, 27.0),        # DeepSeek 官方 v4-pro 高峰价
-    "minimax-m4": (5.0, 20.0),             # MiniMax 官方 M4
-    "minimax-m3.1": (1.0, 4.0),            # MiniMax M3.1-Flash
-    "minimax-m3": (4.2, 16.8),             # MiniMax M3 ≤512k 标准档
-    "minimax-m2.7": (1.0, 4.0),            # 老小模型，按 Flash 档近似
-    "minimax-m2.5": (1.0, 4.0),
-    "minimax-m2": (4.2, 16.8),
-    "kimi-k3.1-pro": (13.0, 68.0),         # Kimi 官方 k3.1-pro
-    "kimi-k3": (20.0, 100.0),              # Kimi 官方 k3
-    "glm-5.4": (8.0, 28.0),                # 智谱官方
-    "glm-5.3-flash": (0.8, 2.8),
-    "glm-5.3": (8.0, 28.0),
+# 单价口径：真实抓取到的官方 / 中转站公开价，单位 元 / 百万 tokens。
+# 2026-12-17 实测来源（不是拍脑袋估的）：
+#   · 中转站 https://api.mdapi.vip/models  —— 只售 DeepSeek / Claude / GPT / Grok / Gemini
+#     deepseek-v4.1-flash：输入 0.70 / 输出 2.80 / 缓存读 0.014（7 折后价；工作日
+#     09:00-12:00、14:00-18:00 北京时间另 ×2 加价）
+#   · MiniMax 官网 https://platform.minimax.cn/docs/pricing/overview
+#   · Kimi 官网   https://platform.kimi.com/docs/pricing/chat
+#   · 智谱官网    https://docs.bigmodel.cn/cn/guide/start/pricing
+#   · 阿里云百炼  https://help.aliyun.com/zh/model-studio/qwen-long
+# 结构：模型 -> (输入, 输出, 缓存读或 None, 来源标签, 来源URL)
+_PRICING_SRC = {
+    # —— 中转站 mdapi.vip 实价（本机反代走的就是这条通道）
+    "deepseek-v4.1-flash": (0.70, 2.80, 0.014,
+                            "中转站 mdapi.vip（7折后；工作日高峰×2）",
+                            "https://api.mdapi.vip/models"),
+    "deepseek-v4.1-flash-1214": (0.70, 2.80, 0.014,
+                                 "中转站 mdapi.vip（7折后）", "https://api.mdapi.vip/models"),
+    "deepseek-v4.1-flash-1017": (0.70, 2.80, 0.014,
+                                 "中转站 mdapi.vip（7折后）", "https://api.mdapi.vip/models"),
+    # —— 中转站不售的型号，走各家官网
+    "deepseek-v4-flash": (2.0, 8.0, 0.30, "DeepSeek 官网（中转站无此名）",
+                          "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"),
+    "deepseek-v4-pro": (9.0, 27.0, 1.40, "DeepSeek 官网",
+                        "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"),
+    "minimax-m4": (5.0, 20.0, 0.30, "MiniMax 官网",
+                   "https://platform.minimax.cn/docs/pricing/overview"),
+    "minimax-m3.1": (1.0, 4.0, 0.10, "MiniMax 官网（Flash 档近似）",
+                     "https://platform.minimax.cn/docs/pricing/overview"),
+    "minimax-m3": (2.10, 8.40, 0.42, "MiniMax 官网（永久五折后）",
+                   "https://platform.minimax.cn/docs/pricing/overview"),
+    "minimax-m2.7": (1.0, 4.0, 0.10, "MiniMax 官网（Flash 档近似）",
+                     "https://platform.minimax.cn/docs/pricing/overview"),
+    "minimax-m2.5": (1.0, 4.0, 0.10, "MiniMax 官网（Flash 档近似）",
+                     "https://platform.minimax.cn/docs/pricing/overview"),
+    "minimax-m2": (2.10, 8.40, 0.42, "MiniMax 官网（历史模型折后价）",
+                   "https://platform.minimax.cn/docs/pricing/overview"),
+    "kimi-k3.1-pro": (13.0, 68.0, 1.30, "Kimi 官网",
+                      "https://platform.kimi.com/docs/pricing/chat"),
+    "kimi-k3": (20.0, 100.0, 2.00, "Kimi 官网",
+                "https://platform.kimi.com/docs/pricing/chat"),
+    "glm-5.4": (8.0, 28.0, 2.00, "智谱官网",
+                "https://docs.bigmodel.cn/cn/guide/start/pricing"),
+    "glm-5.3-flash": (0.8, 2.8, 0.23, "智谱官网",
+                      "https://docs.bigmodel.cn/cn/guide/start/pricing"),
+    "glm-5.3": (8.0, 28.0, 2.00, "智谱官网",
+                "https://docs.bigmodel.cn/cn/guide/start/pricing"),
+    "qwen-long": (0.50, 2.00, None, "阿里云百炼官网（明确不支持缓存）",
+                  "https://help.aliyun.com/zh/model-studio/qwen-long"),
+    "qwen-long-latest": (0.50, 2.00, None, "阿里云百炼官网（明确不支持缓存）",
+                         "https://help.aliyun.com/zh/model-studio/qwen-long"),
 }
+# 明确不支持 prompt 缓存的型号：下限就等于上限，不能凭空打折
+_NO_CACHE_MODELS = ("qwen-long",)
+
+_PRICING_BUILTIN = {k: (v[0], v[1]) for k, v in _PRICING_SRC.items()}
 _PRICING_DEFAULT = (5.0, 20.0)
 # 缓存命中时的输入单价（元/百万 tokens），用于给出「实际扣费下限」参考
-_PRICING_CACHED = {
-    "deepseek-v4.1-flash": 0.30,   # DeepSeek 官方 缓存命中高峰价
-    "deepseek-v4-flash": 0.30,
-    "deepseek-v4-pro": 1.40,
-    "minimax-m4": 0.30,            # MiniMax 官方 缓存读取
-    "minimax-m3.1": 0.10,
-    "minimax-m3": 0.84,
-    "minimax-m2.7": 0.10,
-    "minimax-m2.5": 0.10,
-    "minimax-m2": 0.84,
-    "kimi-k3.1-pro": 1.30,         # Kimi 官方 缓存命中
-    "kimi-k3": 2.00,
-    "glm-5.4": 2.00,               # 智谱官方 缓存命中
-    "glm-5.3-flash": 0.23,
-    "glm-5.3": 2.00,
-}
+_PRICING_CACHED = {k: v[2] for k, v in _PRICING_SRC.items() if v[2] is not None}
+
 _PRICING_CACHE = {"at": 0.0, "table": None, "default": None}
 
 
@@ -517,6 +725,9 @@ def _price_cached_of(model, table=None, dft=None):
     if dft is None:
         dft = _PRICING_DEFAULT
     m = str(model or "").strip().lower()
+    for key in _NO_CACHE_MODELS:
+        if m == key or m.startswith(key):
+            return _price_of(model, table, dft)[0]
     best = None
     for key in _PRICING_CACHED:
         if m == key or m.startswith(key):
@@ -525,6 +736,20 @@ def _price_cached_of(model, table=None, dft=None):
     if best is not None:
         return _PRICING_CACHED[best]
     return round(_price_of(model, table, dft)[0] * 0.15, 4)
+
+
+def _price_src_of(model):
+    """返回该模型单价的来源标签与来源 URL（最长前缀匹配）。"""
+    m = str(model or "").strip().lower()
+    best = None
+    for key in _PRICING_SRC:
+        if m == key or m.startswith(key):
+            if best is None or len(key) > len(best):
+                best = key
+    if best is None:
+        return "兜底估算（未匹配到官方价）", ""
+    v = _PRICING_SRC[best]
+    return v[3], v[4]
 
 
 def _money(v):
@@ -637,6 +862,7 @@ def token_stats_payload(days=30):
         rows.append({
             "day": k[0],
             "model": k[1],
+            "price": "%.2f/%.2f" % (pin, pout),
             "in": big(a[0]),
             "out": big(a[1]),
             "sum": big(a[0] + a[1]),
@@ -645,64 +871,105 @@ def token_stats_payload(days=30):
         })
 
     tk = sorted(by_model.items(), key=lambda kv: (kv[1][0] + kv[1][1], kv[1][2]), reverse=True)
-    note_lines = [
-        "数据源：反代真实记账 %s" % path,
-        "文件共 %d 条记录（%s ~ %s），近 %d 天命中 %d 条 / %d 天 / %d 个模型"
-        % (lines_cnt, min_day or "-", max_day or "-", days, hits, len(by_day), len(by_model)),
-        "近 %d 天合计：输入 %s　输出 %s　请求 %s 次　约值 %s"
-        % (days, big(tot_in), big(tot_out), tot_req, _money(tot_cost)),
+
+    # 近 N 天日历轴：只从「最早有数据的这一天」开始画，避免几十根空棒把趋势压扁
+    axis_start = time.strftime("%Y-%m-%d", time.localtime(now - (days - 1) * 86400))
+    valid_days = [d for d in by_day.keys() if d >= axis_start]
+    bars = []
+    if valid_days:
+        cur = max(axis_start, min(valid_days))
+        while cur <= today:
+            _a = by_day.get(cur)
+            _c = cost_by_day.get(cur, 0.0)
+            bars.append({"label": cur[5:], "value": round(_c, 4),
+                         "text": (_money(_c) if _a else "—"),
+                         "sub": (big((_a[0] + _a[1]) if _a else 0) + " tok") if _a else ""})
+            try:
+                _t = time.mktime(time.strptime(cur, "%Y-%m-%d")) + 86400
+            except Exception:
+                break
+            cur = time.strftime("%Y-%m-%d", time.localtime(_t))
+
+    avg_cost = tot_cost / float(max(1, len(by_day)))
+    kpis = [
+        {"label": "输入 tokens", "value": big(tot_in), "sub": "近 %d 天" % days},
+        {"label": "输出 tokens", "value": big(tot_out), "sub": "近 %d 天" % days},
+        {"label": "请求", "value": "{:,}".format(int(tot_req)), "sub": "次"},
+        {"label": "日均约值", "value": _money(avg_cost), "sub": "按有记录的 %d 天算" % len(by_day)},
+        {"label": "今日约值", "value": _money(cost_by_day.get(today, 0.0)), "sub": today},
+        {"label": "约值区间", "value": _money(tot_cost),
+         "sub": "%s ~ %s" % (_money(tot_cost_lo), _money(tot_cost))},
+        {"label": "单价来源", "value": "官方/中转站",
+         "sub": "6 家官网 + mdapi 实抓"},
     ]
-    d0 = by_day.get(today)
-    if d0:
-        note_lines.append("今日 %s：输入 %s　输出 %s　请求 %s 次　约值 %s"
-                          % (today, big(d0[0]), big(d0[1]), d0[2],
-                             _money(cost_by_day.get(today, 0.0))))
-    else:
-        note_lines.append("今日 %s：暂无记录" % today)
-    note_lines.append("按模型合计（TOP %d）：" % min(len(tk), 8))
-    for name, a in tk[:8]:
-        pin, pout, _m = _price_of(name, price_table, price_default)
-        note_lines.append("　%s　输入 %s　输出 %s　请求 %s 次　约 %s（单价 %g/%g）"
-                          % (name, big(a[0]), big(a[1]), a[2],
-                             _money(cost_by_model.get(name, 0.0)), pin, pout))
+
+    # 横向条形：哪个模型在烧钱，一眼看出（按金额降序，最多 8 条）
+    hbars = []
+    if cost_by_model:
+        _top = sorted(cost_by_model.items(), key=lambda kv: kv[1], reverse=True)[:8]
+        _mx = _top[0][1] if _top else 0.0
+        for _name, _c in _top:
+            hbars.append({
+                "label": _name,
+                "value": round(_c, 4),
+                "text": _money(_c),
+                "pct": round((_c / _mx * 100.0) if _mx > 0 else 0.0, 1),
+                "sub": "%.1f%%" % ((_c / tot_cost * 100.0) if tot_cost > 0 else 0.0),
+            })
+
+    rest_txt = ""
     if len(tk) > 8:
         rest = [0, 0, 0]
         for _n, a in tk[8:]:
             rest[0] += a[0]
             rest[1] += a[1]
             rest[2] += a[2]
-        note_lines.append("　其余 %d 个模型　输入 %s　输出 %s　请求 %s 次"
-                          % (len(tk) - 8, big(rest[0]), big(rest[1]), rest[2]))
-    note_lines.append("按日合计（最近 %d 天，含约值）：" % min(len(by_day), 7))
-    for day in sorted(by_day.keys(), reverse=True)[:7]:
-        a = by_day[day]
-        note_lines.append("　%s　输入 %s　输出 %s　请求 %s 次　约 %s"
-                          % (day, big(a[0]), big(a[1]), a[2],
-                             _money(cost_by_day.get(day, 0.0))))
-    if bad:
-        note_lines.append("（跳过无法解析的行 %d 条）" % bad)
-    note_lines.append("—— 约值口径 ——")
-    note_lines.append("价值区间：未命中缓存约 %s（上限）　～　全程命中缓存约 %s（下限）"
-                      % (_money(tot_cost), _money(tot_cost_lo)))
-    note_lines.append("按各家官方 API 公开单价折算的「等价价值」，单位 元/百万 tokens，"
-                      "真实消耗落在这个区间内；它不是平台实际扣的积分（平台走 credits 计费）。")
+        rest_txt = "另有 %d 个模型合计：输入 %s ／ 输出 %s ／ 请求 %s 次。" % (
+            len(tk) - 8, big(rest[0]), big(rest[1]), rest[2])
+
+    # 明细已经全量在上面的表里，note 只留「数据从哪来、约值怎么算」
+    note_lines = [
+        "数据源：反代真实记账 %s（共 %d 条，%s ~ %s）"
+        % (path, lines_cnt, min_day or "-", max_day or "-"),
+        "近 %d 天命中 %d 条 ／ %d 天 ／ %d 个模型%s"
+        % (days, hits, len(by_day), len(by_model),
+           ("；跳过无法解析的行 %d 条" % bad) if bad else ""),
+        "明细表排序：日期倒序，同一天按总 token 倒序。" + rest_txt,
+        "约值口径：按各家官方 API 公开单价折算的「等价价值」（元/百万 tokens），"
+        "真实消耗落在 %s（全程命中缓存·下限）~ %s（未命中缓存·上限）之间；"
+        "它不是平台实际扣的积分（平台走 credits 计费，看「每日积分消耗」）。"
+        % (_money(tot_cost_lo), _money(tot_cost)),
+    ]
     if unknown_models:
         note_lines.append("未匹配到官方单价的模型按兜底 %g/%g 估算：%s"
                           % (price_default[0], price_default[1],
                              "、".join(sorted(unknown_models)[:6])))
-    note_lines.append("要改单价：config.json 里加 \"pricing\": "
-                      "{\"default\": [输入价, 输出价], \"models\": {\"模型名\": [输入价, 输出价]}}，改完刷新面板即生效。")
+    note_lines.append("—— 本报表实际使用的单价（元/百万 tokens，入/出）与来源 ——")
+    for _name in sorted(cost_by_model.keys()):
+        _pin, _pout, _hit = _price_of(_name, price_table, price_default)
+        _tag, _url = _price_src_of(_name)
+        note_lines.append("  %-26s 入 %.2f ／ 出 %.2f    ← %s%s"
+                          % (_name, _pin, _pout, _tag, ("  " + _url) if _url else ""))
+    if unknown_models:
+        note_lines.append("  上表标「兜底估算」的型号没查到公开价，按 %g/%g 近似，别当真。"
+                          % (price_default[0], price_default[1]))
+    note_lines.append("单价会在面板启动时重读一次 config.json；要手工改就加 "
+                      "\"pricing\": {\"default\": [输入价, 输出价], "
+                      "\"models\": {\"模型名\": [输入价, 输出价]}}（覆盖上面任何一条）。")
     note = "\n".join(note_lines)
 
     return {"ok": True, "payload": _table(
         "Token 用量", note,
-        [_col("day", "日期", 100, "left"), _col("model", "模型", 160, "left"),
-         _col("in", "输入", 90), _col("out", "输出", 90),
-         _col("sum", "合计", 90), _col("req", "请求", 65),
-         _col("cost", "约值(元)", 95)],
+        [_col("day", "日期", 124, "left"), _col("model", "模型", 168, "left"),
+         _col("price", "单价 入/出", 108, "right"),
+         _col("in", "输入", 84, "right"), _col("out", "输出", 84, "right"),
+         _col("sum", "合计", 86, "right"), _col("req", "请求", 70, "right"),
+         _col("cost", "约值(元)", 100, "right")],
         rows,
         summary="近 %d 天：输入 %s ／ 输出 %s ／ 请求 %s 次 ／ 约值 %s"
                 % (days, big(tot_in), big(tot_out), tot_req, _money(tot_cost)),
+        kpis=kpis, bars=bars, hbars=hbars, layout="wide",
+        note_title="口径说明（数据从哪来、单价从哪来、约值怎么算）",
         raw={"days": days, "source": path, "by_model": by_model, "by_day": by_day,
              "cost_total": round(tot_cost, 4),
              "cost_by_model": {k: round(v, 4) for k, v in cost_by_model.items()},
@@ -710,7 +977,8 @@ def token_stats_payload(days=30):
              "pricing_default": list(price_default),
              "pricing_used": {n: list(_price_of(n, price_table, price_default)[:2])
                               for n in by_model.keys()},
-             "pricing_unknown": sorted(unknown_models)})}
+             "pricing_unknown": sorted(unknown_models),
+             "pricing_src": {n: _price_src_of(n) for n in by_model.keys()}})}
 
 
 
@@ -1243,7 +1511,8 @@ def _ensure_relay(wait=25):
         elif os.path.exists(bat):
             subprocess.Popen(["cmd", "/c", bat], cwd=BASE,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=0x00000008)
+                             # 2026-12-19：补上 CREATE_NO_WINDOW，避免面板自愈拉起反代时闪控制台
+                             stderr=subprocess.DEVNULL, creationflags=0x08000008)
             how = "run_relay.bat"
         else:
             return False, "找不到 run_relay.vbs / run_relay.bat，无法自动拉起反代"

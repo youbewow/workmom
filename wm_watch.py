@@ -40,6 +40,15 @@ import traceback
 import ctypes
 from ctypes import wintypes
 
+# 2026-12-19：本脚本由计划任务以 pythonw.exe 每 5 分钟调一次。pythonw 本身没有控制台，
+# 它拉起的每个子进程（powershell / tasklist / taskkill）默认都会新建一个控制台窗口——
+# 这就是「每次都有」一闪而过那个窗口。所有子进程统一带 CREATE_NO_WINDOW。
+_CNF = 0x08000000 if os.name == "nt" else 0
+WD_LOCK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", ".watchdog.lock")
+# 2026-12-19：锁文件被 msvcrt 独占后整文件不可读（连 open 都 Permission denied），
+# 判活改读 watchdog 自己每轮写的明文 pid 文件；WD_LOCK 只用于兜底日志。
+WD_PID = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "watchdog.pid")
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
 LOGS = os.path.join(BASE, "logs")
@@ -48,6 +57,10 @@ WATCH_STATE = os.path.join(DATA, "watch.json")
 WATCH_LOG = os.path.join(LOGS, "watch.log")
 
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+# 2026-12-19：再叠加 CREATE_NO_WINDOW。DETACHED_PROCESS 只是「不继承父控制台」，
+# 子进程若是控制台程序（python.exe / cmd / taskkill）在某些链路上仍会新建控制台窗口，
+# 表现为一闪而过的蓝/黑窗口（用户反复反馈的「蓝色窗口」）。叠加后彻底静默。
+DETACHED_NO_WIN = DETACHED | 0x08000000  # | CREATE_NO_WINDOW
 
 
 # ---------------------------------------------------------------- 基础设施
@@ -254,6 +267,109 @@ def panels_alive():
     return titles
 
 
+# ---------------------------------------------------------------- 窗口取证
+# 2026-12-19：用户反馈「每次都有弹窗」，但没给截图、也没说是哪个程序弹的。
+# 与其猜，不如每 5 分钟把当时所有可见窗口标题 + 进程名存一份，
+# 再把「这轮新冒出来的、标题像告警的窗口」写进日志。下次再弹就有据可查。
+_WIN_SNAP = os.path.join(DATA, "windows_snapshot.json")
+_WIN_LAST = os.path.join(DATA, "windows_last.json")
+_ALERT_WORDS = ("错误", "失败", "异常", "警告", "提示", "授权", "登录", "掉线", "重连",
+                "过期", "冲突", "占用", "error", "fail", "warning", "alert",
+                "login", "sign in", "expired", "denied")
+
+
+def _exe_of(pid):
+    """按 pid 拿进程名（不引第三方库，直接用 kernel32）。"""
+    try:
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = wintypes.DWORD(1024)
+            if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                return ""
+            return os.path.basename(buf.value or "")
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return ""
+
+
+def _snapshot_windows():
+    """落盘当前可见窗口，并报出这轮新出现的告警类窗口。"""
+    rows = []
+    user32 = ctypes.windll.user32
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            t = (buf.value or "").strip()
+            if not t:
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            rows.append({"title": t[:160], "pid": int(pid.value), "exe": _exe_of(pid.value)})
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(_cb, 0)
+    except Exception:
+        pass
+
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    titles = {r["title"] for r in rows}
+    try:
+        prev = json.load(open(_WIN_LAST, encoding="utf-8"))
+        prev_titles = set(prev.get("titles") or [])
+    except Exception:
+        prev_titles = set()
+
+    fresh = [r for r in rows if r["title"] not in prev_titles]
+    alerts = [r for r in fresh
+              if any(w in r["title"].lower() for w in (x.lower() for x in _ALERT_WORDS))]
+    for r in alerts:
+        log("可疑弹窗窗口：%s | %s | pid=%s" % (r["exe"] or "?", r["title"], r["pid"]))
+
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        hist = []
+        try:
+            hist = json.load(open(_WIN_SNAP, encoding="utf-8"))
+            if not isinstance(hist, list):
+                hist = []
+        except Exception:
+            hist = []
+        hist.append({"ts": now, "total": len(rows),
+                     "new": [r["title"] for r in fresh][:60],
+                     "alerts": alerts[:20],
+                     "windows": rows[:200]})
+        hist = hist[-30:]
+        tmp = _WIN_SNAP + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(hist, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _WIN_SNAP)
+        tmp2 = _WIN_LAST + ".tmp"
+        with open(tmp2, "w", encoding="utf-8") as f:
+            json.dump({"ts": now, "titles": sorted(titles)[:300]}, f, ensure_ascii=False)
+        os.replace(tmp2, _WIN_LAST)
+    except Exception:
+        pass
+
+    return {"total": len(rows), "new": len(fresh),
+            "alerts": [{"exe": r["exe"], "title": r["title"]} for r in alerts][:10]}
+
+
 # ---------------------------------------------------------------- 拉起进程
 # 0.8.25：挑解释器不能只看「同目录有没有 pythonw.exe」。
 # 自愈重启出来的 server 如果跑在缺 cryptography/requests 的解释器上，反代照样转发，
@@ -364,8 +480,11 @@ def _discover_python_dirs():
 def _pick_candidates():
     cur = sys.executable or ""
     cur_dir = os.path.dirname(cur)
-    is_w = os.path.basename(cur).lower().startswith("pythonw")
-    pair = ["pythonw.exe", "python.exe"] if is_w else ["python.exe", "pythonw.exe"]
+    # 2026-12-19 修正：老逻辑按「当前进程是不是 pythonw」决定优先序，若当前是 python.exe
+    # 就把 python.exe 排在前面。结果自愈拉起 server.py / panel_html.py 时优先拿到
+    # python.exe（控制台程序），一旦调用链没带 CREATE_NO_WINDOW 就会闪出一个
+    # 蓝/黑控制台窗口。无窗口化是与父进程形态无关的硬需求，故永远优先 pythonw.exe。
+    pair = ["pythonw.exe", "python.exe"]
     out = []
     env_py = os.environ.get("WORKMOM_PYTHON")
     if env_py:
@@ -408,7 +527,7 @@ def spawn(script):
         return None, "脚本不存在：%s" % path
     try:
         p = subprocess.Popen([_pythonw(), path], cwd=BASE,
-                             creationflags=DETACHED,
+                             creationflags=DETACHED_NO_WIN,
                              stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL,
@@ -416,6 +535,65 @@ def spawn(script):
         return p.pid, ""
     except Exception as ex:
         return None, "%s" % ex
+
+
+def _lock_pid():
+    """watchdog 自己每轮写下的 pid（读不到返回 0）。
+
+    先读 data/watchdog.pid（明文、可读），读不到再退回老的单实例锁文件；
+    锁文件被独占锁锁住时读它必然失败，所以它只算兜底。
+    """
+    for p in (WD_PID, WD_LOCK):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                t = (f.read() or "").strip()
+            if t.isdigit():
+                return int(t)
+        except Exception:
+            continue
+    return 0
+
+
+def _pid_alive_light(pid):
+    """轻量判活：tasklist 单 pid 查询，比全表扫 Win32_Process 快一个量级。"""
+    if not pid:
+        return False
+    try:
+        p = subprocess.run(["tasklist", "/FI", "PID eq %d" % int(pid), "/NH"],
+                           capture_output=True, text=True, timeout=8,
+                           stdin=subprocess.DEVNULL, creationflags=_CNF)
+        return str(int(pid)) in (p.stdout or "")
+    except Exception:
+        return False
+
+
+def _watchdog_pid():
+    """返回正在跑的 workmom_watchdog.py 的 pid，没有则 0。
+
+    2026-12-19 改：先走锁文件快路。watchdog 一起来就把自己的 pid 写进
+    data/.watchdog.lock，读一行就知道它在不在，不用起 PowerShell 全表扫。
+    原实现每 5 分钟扫一次 Win32_Process：一是慢、二是 pythonw 下拉子进程会闪窗口、
+    三是扫不到就 spawn 新的，新的抢不到锁退出，日志里攒一串 Permission denied。
+    锁文件 pid 活着 → 直接认定在跑；只有锁文件缺/pid 已死，才用 PowerShell 兜底。
+    """
+    pid = _lock_pid()
+    if pid and _pid_alive_light(pid):
+        return pid
+    try:
+        # 2026-12-19 修：原来只匹配 Name='pythonw.exe'，可实测常驻的那个 watchdog
+        # 是被 guard/dashboard 用 python.exe 拉起来的（sys.executable 就是 python.exe），
+        # 结果每轮都判「未运行」→ 每 5 分钟 spawn 一个 pythonw 新实例 → 抢锁失败退出 →
+        # 日志里一串 Permission denied。两个进程名都要认。
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+               "(Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' or Name='python.exe'\" | "
+               "Where-Object { $_.CommandLine -match 'workmom_watchdog' } | "
+               "Select-Object -First 1).ProcessId"]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=25,
+                           stdin=subprocess.DEVNULL, creationflags=_CNF)
+        t = (p.stdout or "").strip()
+        return int(t) if t.isdigit() else 0
+    except Exception:
+        return 0
 
 
 # ---------------------------------------------------------------- 主流程
@@ -505,6 +683,31 @@ def ensure(dry=False):
                 out["errors"].append("panel 拉起后仍无窗口")
 
     out["relay_port"] = port
+    # --- 自愈看门狗（2026-12-19 加）：它自己带单实例锁，重复拉起会立刻退出，
+    # 所以这里"见到没有就拉、见到有就跳过"，作为被手动杀掉后的兜底复建通道。
+    try:
+        wd = _watchdog_pid()
+        if wd:
+            out["actions"].append("watchdog: 运行中 pid=%d" % wd)
+        elif dry:
+            out["actions"].append("watchdog: 未运行，dry-run 不拉起")
+        else:
+            pid, err = spawn("workmom_watchdog.py")
+            if pid:
+                out["actions"].append("watchdog: 已拉起 pid=%d" % pid)
+            else:
+                msg = "watchdog 拉起失败：%s" % err
+                out["ok"] = False; out["errors"].append(msg); log(msg)
+    except Exception as ex:
+        msg = "watchdog 检查异常：%s" % ex
+        out["errors"].append(msg); log(msg)
+    # 2026-12-19：把当前所有可见顶层窗口落盘，并标出「这轮新冒出来的告警类窗口」。
+    # 用户反馈「弹窗每次都有」但没说是什么框，靠这个留证：下回再弹，直接看
+    # data/windows_snapshot.json 里哪一轮多出了哪个标题，就能定位是谁弹的。
+    try:
+        out["windows"] = _snapshot_windows()
+    except Exception as ex:
+        out["windows"] = {"error": str(ex)[:200]}
     try:
         _ensure_dirs()
         tmp = WATCH_STATE + ".tmp"
@@ -825,6 +1028,23 @@ def main(argv):
         return 0
     try:
         out = ensure(dry=dry)
+        # 日志治理：随每 5 分钟体检一起跑，超限即切割+压缩+按代数淘汰
+        try:
+            import wm_logctl
+            if dry:
+                wm_logctl.DRY = True
+                wm_logctl.VERBOSE = False
+                _rep = wm_logctl.run()
+            else:
+                _rep = wm_logctl.auto()
+            if _rep:
+                out["logctl"] = {
+                    "rotated": _rep.get("rotated", []),
+                    "freed_bytes": _rep.get("freed_bytes", 0),
+                    "snapshots_removed": _rep.get("snapshots_removed", 0),
+                }
+        except Exception as _e:
+            out["logctl_error"] = str(_e)[:200]
     finally:
         release_lock()
     _emit(json.dumps(out, ensure_ascii=False, indent=1))

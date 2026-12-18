@@ -33,40 +33,71 @@ GEOM_FILE = os.path.join(DATADIR, "ui_geom_html.json")
 WEBVIEW_DATA = os.path.join(DATADIR, "webview2")
 INDEX_HTML = os.path.join(WEBDIR, "index.html")
 
+FE_FILES = ("index.html", "app.js", "style.css", "dsh.js")
+_FE_STAMP_CACHE = {"at": 0.0, "stamp": ""}
+
+
+def _fe_stamp():
+    """前端资源戳：index.html / app.js / style.css / dsh.js 任一改动就换数字。
+
+    0.9.9：WebView2 对 file:// 页面的「子资源」也会强缓存——`app.js?v=0.9.8` 这种
+    固定查询串只要版本号不变，改完 js/css 打开窗口看到的还是旧界面（用户反馈的
+    「日期还是没显示完全」就是旧 app.js 在跑，宽表逻辑根本没生效）。所以戳要跟着
+    文件 mtime 走，而不是跟着 VERSION 走。
+    """
+    now = time.time()
+    if _FE_STAMP_CACHE["stamp"] and now - _FE_STAMP_CACHE["at"] < 5:
+        return _FE_STAMP_CACHE["stamp"]
+    t = 0
+    for name in FE_FILES:
+        try:
+            t = max(t, int(os.path.getmtime(os.path.join(WEBDIR, name))))
+        except Exception:
+            continue
+    stamp = str(t or int(now))
+    _FE_STAMP_CACHE["at"] = now
+    _FE_STAMP_CACHE["stamp"] = stamp
+    return stamp
+
+
 def _boot_html():
-    """按版本号复制一份启动页给 WebView2 用。
+    """按「版本号 + 前端文件戳」复制一份启动页给 WebView2 用。
 
     WebView2 会强缓存 file:// 页面，index.html 改了也不生效（实测：新加的按钮/脚本
-    在窗口里根本看不到）。用 _boot_<VERSION>.html 这种带版本的文件名，版本一变就等于
-    换了个 URL，缓存自然失效，不用去清 AppData 缓存。
+    在窗口里根本看不到）。文件名带上前端戳，任何一个前端文件被改就等于换了 URL，
+    缓存自然失效，不用去清 AppData 缓存；同时把页面里 app.js/style.css 的 ?v=
+    查询串一并换成本次戳，避免子资源仍命中旧缓存。
     """
-    dst = os.path.join(WEBDIR, "_boot_%s.html" % VERSION.replace(".", "_"))
+    stamp = _fe_stamp()
+    dst = os.path.join(WEBDIR, "_boot_%s_%s.html" % (VERSION.replace(".", "_"), stamp))
     try:
-        src_mtime = os.path.getmtime(INDEX_HTML)
-        if not (os.path.exists(dst) and os.path.getmtime(dst) >= src_mtime):
+        if not os.path.exists(dst):
             with open(INDEX_HTML, "rb") as f:
-                data = f.read()
+                data = f.read().decode("utf-8", "replace")
+            data = re.sub(r"((?:app|dsh)\.js|style\.css)\?v=[\w.\-]+",
+                          lambda m: m.group(1) + "?v=" + stamp, data)
             tmp = dst + ".tmp"
             with open(tmp, "wb") as f:
-                f.write(data)
+                f.write(data.encode("utf-8"))
             os.replace(tmp, dst)
     except Exception as e:
         log("[boot] 生成启动页副本失败，回退用 index.html：%s" % e)
         return INDEX_HTML
     return dst
 
+
 def _index_url():
     """页面 URL 带版本戳：WebView2 会缓存 file:// 页面，改 index.html 后必须换 URL 才生效。"""
     p = INDEX_HTML.replace("\\", "/")
     if not p.startswith("/"):
         p = "/" + p
-    return "file://" + p + "?v=" + VERSION
+    return "file://" + p + "?v=" + VERSION + "." + _fe_stamp()
 # 0.8.31：面板窗口/任务栏图标（此前 winforms 后端回落到 pythonw.exe 自带的 Python 图标）
 # 0.9.0：前端布局可调——分区高度拖动 + 表头列宽拖动（纯 web 侧，状态存 localStorage）
 ICON_FILE = os.path.join(BASE, "assets", "workmom_panel.ico")
 APP_USER_MODEL_ID = "Workmom.Panel"
 
-VERSION = "0.9.8"
+VERSION = "0.9.11"
 
 # 0.9.6：方案A 双认证目录适配（WorkBuddy 5.13.1 把登录位迁到 ~/.workbuddy/auth）
 #   workmom 现在同时认新旧两个认证目录，写回时双写并逐份指纹核对，升级前后都能无感切号
@@ -403,11 +434,62 @@ def build_dist(credit_info):
     return {"buckets": buckets, "top": top, "asof": asof}
 
 
+# ---------------------------------------------------------------------------
+# 0.9.11：喵喵（Buddy）旅行状态改成「缓存优先 + 后台补刷」
+#   实测（面板真实解释器 Python311）：buddy 单号约 6s，12 号并发 3 → 12.11s，
+#   并发 12 → 6.36s；而 credits 并发 8 只要 1.96s。原来手动刷新同步等 buddy，
+#   日志里 13.01s 有 12s 都花在这。现在 build 只用现有缓存、不阻塞，
+#   后台补到再推第二帧覆盖，前端体验是「秒出旧数据 → 半秒后变成最新」。
+_BUDDY_KICK = {"busy": False, "at": 0.0, "cool": 8.0}
+_SEG = {"credits": 0.0, "buddy": "cache"}
+
+
+def _kick_buddy(reason="stale"):
+    """后台单飞补刷 Buddy 状态，补完轻量重跑一帧推给前端。
+
+    单飞 + 8s 冷却，避免慢号/掉线时反复打上游。
+    """
+    now = time.time()
+    with _RF_LOCK:
+        if _BUDDY_KICK["busy"]:
+            return False
+        if (now - float(_BUDDY_KICK["at"] or 0)) < float(_BUDDY_KICK["cool"]):
+            return False
+        _BUDDY_KICK["busy"] = True
+        _BUDDY_KICK["at"] = now
+
+    def work():
+        t0 = time.time()
+        try:
+            D.load_buddy(force=True, budget=20)
+            log("[buddy] 后台补刷完成 %.2fs (%s)" % (time.time() - t0, reason))
+        except Exception:
+            log("[buddy] 后台补刷失败\n" + traceback.format_exc())
+        finally:
+            with _RF_LOCK:
+                _BUDDY_KICK["busy"] = False
+        # 补到数据后重推一帧。此刻 credits 命中 TTL 缓存、buddy 已 fresh，
+        # 重跑一般 < 0.5s；若正好有一轮刷新在跑（start_refresh 返回 False）就等一等再试。
+        for _ in range(3):
+            try:
+                if start_refresh("buddy", light=False):
+                    break
+            except Exception:
+                break
+            time.sleep(1.5)
+
+    threading.Thread(target=work, name="buddy-bg", daemon=True).start()
+    return True
+
+
 def build_snapshot(light=False):
     """一次完整取数 + 组装前端要的 JSON。逻辑照抄 dashboard.refresh_all 的数据部分。
 
     light=True 时（自动刷新用）不重拉喵喵旅行状态：缓存 10 分钟内直接复用，
     省掉每个号一次的网络往返；手动刷新仍走完整取数。
+
+    0.9.11：Buddy 不再同步等（见 _kick_buddy），任何模式下都只读缓存，
+           过期就丢后台线程补，build 本身不再被上游 6~12s 拖住。
     """
     t0 = time.time()
     D.sync_accounts()
@@ -421,18 +503,53 @@ def build_snapshot(light=False):
     if light:
         # 自动刷新要快：给整批一个更紧的硬预算，宁可少几个实时值也不让面板转圈
         _bud = max(6.0, _bud * 0.4)
+    t_cred0 = time.time()
     credits = D.load_credits(budget=_bud)
+    _SEG["credits"] = round(time.time() - t_cred0, 3)
+    # 0.9.11：Buddy 只读缓存，过期丢后台补刷，不再让 build 等上游网络。
+    #   冷启动（进程内还没有任何 buddy 数据）时先给空表，第二帧会补上。
     buddy = None
-    if light:
+    try:
+        _buddy_age = time.time() - float((D.BUDDY_AT or {}).get("at") or 0)
+    except Exception:
+        _buddy_age = 1e9
+    if D.BUDDY_INFO:
+        buddy = dict(D.BUDDY_INFO)
+        _SEG["buddy"] = "cache %.0fs" % _buddy_age
+        # 0.9.11：TTL 跟配置走（默认已从 90s 提到 600s）。原来 90s < 自动刷新
+        # 周期 120s，等于每轮自动刷新都要在后台重拉一次 10s 的 buddy，纯浪费。
         try:
-            age = time.time() - float((D.BUDDY_AT or {}).get("at") or 0)
+            _buddy_ttl = int(WM.cfg().get("buddy_ttl") or 600)
         except Exception:
-            age = 1e9
-        if D.BUDDY_INFO and age < 600:
-            buddy = dict(D.BUDDY_INFO)
-    if buddy is None:
-        buddy = D.load_buddy(budget=_bud)
+            _buddy_ttl = 600
+        if _buddy_age >= _buddy_ttl:
+            _kick_buddy("stale")
+    else:
+        buddy = {}
+        _SEG["buddy"] = "cold"
+        _kick_buddy("cold")
     usage = D.load_usage()
+    # 0.9.10：用量库可能整个停更（守护没起时 credit-usage.db 不再写入），
+    # 以前面板照样把旧数字当"现在"显示，看着就是"我明明用过却没显示"。
+    # 这里单独取库里最新一条记录的时间，前端挂到"请求数/累计消耗"上做截止标注。
+    usage_asof = 0.0
+    usage_rows = 0
+    try:
+        if D.USAGE_DB and os.path.exists(D.USAGE_DB):
+            import sqlite3 as _sq
+            _c = _sq.connect("file:%s?mode=ro" % D.USAGE_DB.replace("\\", "/"), uri=True)
+            _r = _c.execute("select max(request_time), count(*) from credit_usage_records").fetchone()
+            _c.close()
+            if _r and _r[0]:
+                usage_asof = float(_r[0]) / 1000.0
+            if _r and _r[1]:
+                usage_rows = int(_r[1])
+    except Exception:
+        usage_asof = 0.0
+        usage_rows = 0
+    usage_asof_txt = time.strftime("%m-%d %H:%M", time.localtime(usage_asof)) if usage_asof else ""
+    usage_stale = bool(usage_asof and (time.time() - usage_asof) > 6 * 3600)
+    usage_gap_h = int((time.time() - usage_asof) / 3600.0) if usage_asof else 0
     ledger = D.read_json(D.LEDGER, {})
     relay = D.load_relay(max_age=1.0)
     cur_uid = WM.current_uid()
@@ -664,6 +781,9 @@ def build_snapshot(light=False):
         "claim": "%d / %d" % (n_claimed, len(D.ACCOUNTS)),
         "usage": D.fmt_credits(grand_used),
         "req": str(grand_req),
+        "usage_asof_txt": usage_asof_txt,
+        "usage_stale": usage_stale,
+        "usage_rows": str(usage_rows),
         "relay": "运行中" if port_ok else "未运行",
     }
 
@@ -691,6 +811,9 @@ def build_snapshot(light=False):
     foot = ("反代 127.0.0.1:%d · 账号库 %s（%d 个）· 模型状态 %s · 更新于 %s · 面板 %s"
             % (D.PORT, WM.ACCOUNTS_DIR, len(D.ACCOUNTS), WM.MODEL_FILE,
                time.strftime("%H:%M:%S"), VERSION))
+    if usage_asof_txt:
+        foot += (" · 用量库截至 %s" % usage_asof_txt) + (
+            "（已停更 %d 小时，数字偏旧）" % usage_gap_h if usage_stale else "")
 
     snap = {
         "asof": time.strftime("%H:%M:%S"),
@@ -781,6 +904,20 @@ def start_refresh(reason="manual", light=False):
     def work():
         t0 = time.time()
         try:
+            # 0.9.11：手动/boot 刷新先把上次快照垫上去，界面立刻有数看，
+            # 真实取数完再推第二帧覆盖。取数语义没变，只是不让眼睛干等。
+            if reason in ("manual", "boot"):
+                try:
+                    _prev = load_snap_cache()
+                    if _prev and _prev.get("rows"):
+                        _prev["from_cache"] = True
+                        _prev["refreshing"] = True
+                        push_to_front({"type": "snapshot", "snapshot": _prev,
+                                       "partial": True})
+                        log("[refresh] %s 先推缓存帧 asof=%s，真实数据随后覆盖"
+                            % (reason, _prev.get("fetched_at") or "?"))
+                except Exception:
+                    log("[refresh] 推缓存帧失败\n" + traceback.format_exc())
             snap = build_snapshot(light=light)
             t_build = time.time() - t0
             snap["from_cache"] = False
@@ -797,6 +934,8 @@ def start_refresh(reason="manual", light=False):
                 % (reason, "(light)" if light else "", time.time() - t0,
                    len(snap.get("rows") or []), len(snap.get("models") or []),
                    t_build, t_save, t_push))
+            log("[refresh] %s 分段 credits=%.2fs buddy=%s"
+                % (reason, float(_SEG.get("credits") or 0), _SEG.get("buddy") or "?"))
         except Exception as e:
             msg = "%s: %s" % (type(e).__name__, e)
             with _RF_LOCK:
@@ -994,7 +1133,7 @@ class Api(object):
         try:
             self._set_state(busy=True, msg="1/3 备份当前登录态 → 写 %s 的登录文件……" % name, kind="warn")
             log("[switch] 开始切号 → %s" % name)
-            ok, info = WM.seamless_switch(uid)
+            ok, info = WM.seamless_switch(uid, source="panel_click")
             if not ok:
                 info = info if isinstance(info, dict) else {}
                 tgt = plain_str(info.get("nickname")) or name
@@ -1148,6 +1287,15 @@ class Api(object):
         except Exception:
             days = 30
         return self._sync(lambda: A.token_stats_payload(days))
+
+    def credit_sync(self, days=7):
+        # 现拉官方账单要扫全部账号，十几秒到一分钟，必须后台跑
+        try:
+            days = max(1, min(90, int(days)))
+        except Exception:
+            days = 7
+        return self._act("credit_sync", lambda: A.credit_sync(days),
+                         "拉官方积分账单（逐个账号，十几秒到一分钟）…")
 
     def credit_summary(self):
         # 现扫账号库 + 拉各号积分，十几秒起步，必须后台跑；同步会把整个界面卡住
@@ -1407,27 +1555,81 @@ def _geom_sampler(window):
         time.sleep(5)
 
 
+def _win_state(window):
+    """窗口是否可见/最小化。拿不到就当作"可见"（宁可不重载也别乱刷界面）。
+
+    2026-12-19：面板每 27 秒自己 reload 一次的元凶就在这里——pywebview 的
+    JS→Python 调用会排队，主线程稍忙就会攒出 12s 以上的空档，watchdog 当成
+    "渲染进程假死"直接 location.reload()，reload 后又重新计数，于是无限循环。
+    现在只在窗口真的可见时才允许重载，最小化/后台一律放过。
+    """
+    try:
+        hwnd = None
+        for attr in ("native_handle", "hwnd"):
+            try:
+                hwnd = getattr(window, attr, None)
+                if hwnd:
+                    break
+            except Exception:
+                hwnd = None
+        if hwnd:
+            import ctypes
+            u = ctypes.windll.user32
+            hwnd = int(hwnd)
+            if u.IsWindow(hwnd):
+                return bool(u.IsWindowVisible(hwnd)), bool(u.IsIconic(hwnd))
+        m = getattr(window, "minimized", None)
+        if isinstance(m, bool):
+            return (not m), m
+    except Exception:
+        pass
+    return True, False
+
+
 def _watchdog(window, api):
-    """渲染进程活着没：前端每 2s 调 heartbeat。超过 12s 没动静就记日志并尝试重载。"""
+    """渲染进程活着没：前端每 2s 调 heartbeat。
+
+    判定阈值放到 45s（原 12s 太紧，主线程忙一下就会连攒好几个心跳空档）；
+    窗口最小化/不可见时直接跳过判定；连续重载 3 次后进入 5 分钟冷却，
+    不再"清零计数 + sleep 30"那样无限循环刷界面。
+    """
+    GAP_LIMIT = 45.0
+    COOLDOWN = 300.0
     time.sleep(6)
+    api._last_reload_at = 0.0
     while not api.closed:
-        time.sleep(3)
+        time.sleep(5)
         try:
             gap = time.time() - api.last_beat
-            if gap > 12:
-                api.reloads += 1
-                log("[watchdog] ✘ 前端心跳断了 %.0fs（心跳总数 %d），第 %d 次尝试重载"
-                    % (gap, api.beat_count, api.reloads))
-                if api.reloads <= 3:
-                    try:
-                        window.evaluate_js("location.reload()")
-                        api.last_beat = time.time()
-                    except Exception:
-                        log("[watchdog] 重载失败\n" + traceback.format_exc())
-                else:
-                    log("[watchdog] 已重载 3 次仍无心跳，放弃自动重载（界面可能白屏，看这里）")
-                    api.reloads = 0
-                    time.sleep(30)
+            if gap <= GAP_LIMIT:
+                if api.reloads and gap < 6:
+                    api.reloads = 0          # 心跳恢复正常，重新计数
+                continue
+            visible, iconic = _win_state(window)
+            if not visible or iconic:
+                # 用户看不见的时候不折腾，等他切回来再说
+                api.last_beat = time.time()
+                api.reloads = 0
+                continue
+            now = time.time()
+            if now - getattr(api, "_last_reload_at", 0.0) < COOLDOWN:
+                api.last_beat = time.time()
+                continue
+            api.reloads += 1
+            log("[watchdog] ✘ 前端心跳断了 %.0fs（心跳总数 %d），第 %d 次尝试重载"
+                % (gap, api.beat_count, api.reloads))
+            if api.reloads <= 3:
+                try:
+                    window.evaluate_js("location.reload()")
+                    api.last_beat = time.time()
+                except Exception:
+                    log("[watchdog] 重载失败\n" + traceback.format_exc())
+            else:
+                log("[watchdog] 已重载 3 次仍无心跳，进入 %.0f 秒冷却（界面若白屏，请看这里）"
+                    % COOLDOWN)
+                api.reloads = 0
+                api._last_reload_at = time.time()
+                api.last_beat = time.time()
         except Exception:
             log("[watchdog] 异常\n" + traceback.format_exc())
 

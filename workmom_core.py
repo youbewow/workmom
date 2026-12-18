@@ -228,7 +228,8 @@ DEF = {
     "credit_segment_body": True,      # 查余额时带上资源明细查询体（不带只能拿到总余额，看不到到期日）
     # ---- 派喵喵去旅游（0.6.0）：成长中心 Buddy 旅行，接口口径照外部切号服务 ----
     "growth_host": "",                # 成长中心域名，留空则按 token issuer + 官方双域名自动探测
-    "buddy_ttl": 90,                  # 旅行状态缓存秒数
+    "buddy_ttl": 600,                 # 旅行状态缓存秒数。0.9.11：90→600——拉一次约 10s，
+                                      # 90s 小于面板 120s 自动刷新周期，等于每轮白拉一次。
     "buddy_concurrency": 3,           # 批量查/批量派时的并发数
 }
 
@@ -542,7 +543,15 @@ def resolve_auth_target(uid="", strict=False, refresh=False):
     d = auth_dir()
     key = (d, uid, bool(strict))
     if not refresh and _AUTH_RESOLVE_CACHE.get("key") == key and _AUTH_RESOLVE_CACHE.get("val"):
-        return _AUTH_RESOLVE_CACHE["val"]
+        _cached = _AUTH_RESOLVE_CACHE.get("val") or ("", "")
+        _cp = _cached[0] if isinstance(_cached, (tuple, list)) and _cached else ""
+        # 2026-12-19：缓存的路径必须还在磁盘上。客户端 5.13.1 迁移会把
+        # workbuddy-desktop.info 换成 auth.info 并把旧名移走，relay 若继续吃缓存里的
+        # 旧路径，read_raw 直接抛错 → current_uid() 空 → 全线 502 no_account，
+        # 而磁盘上明明有个正常的 auth.info。缓存陈旧一律丢缓存重解析。
+        if _cp and os.path.exists(_cp):
+            return _cached
+        _AUTH_RESOLVE_CACHE.update({"key": None, "val": None})
     default_name = _dir_preferred_name(d)
     default_path = os.path.join(d, default_name)
     cands = auth_candidates()
@@ -1881,12 +1890,30 @@ def sweep_stale_tmp(dirs=None, now=None):
 
 
 def current_uid():
-    """当前登录账号 uid（account.uid 是明文字段，不需要解密）。"""
+    """当前登录账号 uid（account.uid 是明文字段，不需要解密）。
+
+    2026-12-19：加了失效兜底。客户端 5.13.1 迁移登录位时会换文件名，如果进程里
+    还压着旧路径缓存，第一次读会直接读空；这里读空就丢掉缓存强制重解析再读一次，
+    避免 relay 因为一次陈旧路径就全线 502 no_account。
+    """
     try:
         obj = read_raw()
     except Exception:
-        return ""
-    return str(((obj or {}).get("account") or {}).get("uid") or "")
+        obj = None
+    uid = str(((obj or {}).get("account") or {}).get("uid") or "")
+    if uid:
+        return uid
+    try:
+        p, why = resolve_auth_target("", strict=False, refresh=True)
+        if p:
+            obj = read_raw(p)
+            uid = str(((obj or {}).get("account") or {}).get("uid") or "")
+            if uid:
+                log("[auth] current_uid 缓存路径失效，已重解析登录位：%s（%s）" % (p, why))
+                return uid
+    except Exception:
+        pass
+    return ""
 
 
 def current_account():
@@ -2585,6 +2612,14 @@ def write_login_from_backup(uid, force=False, probe=None):
         raise AuthWriteDisabled("写回登录位已被硬闸关闭（auth_write_disabled=true）："
                                 "WB 5.12.3 检测到登录存储被外部改写会立刻强制登出，"
                                 "请直接在 WB 里人工登录")
+    # 根治：写回前先把「登录位上客户端刚换出来的票」收回各自快照。
+    # 切号前 backup_current() 只保当前号，restart 那条兜底路径连它都没有，
+    # 漏一次的代价就是那个号的 refresh 被上游 revoke、从此 401。
+    try:
+        harvest_client_tokens(reason="pre_write", log_fn=log)
+    except Exception as _he:
+        log("写回前回收凭证异常（忽略，继续写回）：%s: %s"
+            % (type(_he).__name__, str(_he)[:100]))
     src = backup_path(uid)
     if not os.path.exists(src):
         raise RuntimeError("账号备份不存在: %s" % uid)
@@ -2966,13 +3001,22 @@ def wd_api_switch(uid, timeout=180):
     return False, {"error": "外部切号服务 daemon 未监听"}
 
 
-def seamless_switch(uid, reload=True, allow_restart=False, force=False):
+def seamless_switch(uid, reload=True, allow_restart=False, force=False, source="auto"):
     """无感切号总入口（A1）：全程持有跨进程切号锁。
 
     锁覆盖「备份当前 → 写回登录位 → 清登出标记 → CDP 刷新 → 收尾」整条链路，
     面板点击、guard 自动换号、命令行调用三者并发时只有一个能进，其余拿到 busy 立刻返回。
     """
     uid = str(uid or "").strip()
+    # selfheal v1：切号的第二道总闸。凡非人工来源（auto/guard/rhythm/quota/heal…）
+    # 一律受开关 A 约束，只有面板点击/命令行/用户明确要求才放行。
+    try:
+        if not auto_switch_allowed(source):
+            log("!! 自动切号已被自愈开关 A 关闭（source=%s），拒绝切到 %s" % (source, uid[:8]))
+            return False, {"skip": "auto_switch_disabled", "source": source,
+                           "uid": uid, "why": "自愈开关 A 生效：非人工来源的切号一律不做"}
+    except Exception:
+        pass
     with switch_guard("seamless_switch:%s" % (uid[:8] or "-")) as (got, why):
         if not got:
             return False, {"error": why, "busy": True}
@@ -3301,6 +3345,14 @@ def _seamless_switch_impl(uid, reload=True, allow_restart=False, force=False):
                                renderer_uid=live_uid, why=str(ack.get("why"))[:160])
                 log("! 第五路校验未通过（%s）：%s；renderer 当前 %s"
                     % (ack.get("verdict"), ack.get("why"), live_uid[:8] or "未知"))
+        # 根治：WB 刚用登录位里的 refresh 换过新票（旧 refresh 已被上游作废），
+        # 等它落盘再把新票收回 accounts/<uid>.info，否则这份快照下一轮必 401。
+        hv = {}
+        try:
+            hv = harvest_after_switch(uid, wait_s=6.0)
+        except Exception as _he:
+            log("切号后回收新票异常（不影响切号结果）：%s: %s"
+                % (type(_he).__name__, str(_he)[:100]))
         journal_append("done", uid, fallback="self", rollback=bool(pv.get("rollback")),
                        ack=bool(ack.get("acked") or ack.get("acked_renderer")),
                        secs=round(time.time() - t0, 1))
@@ -3320,11 +3372,19 @@ def _seamless_switch_impl(uid, reload=True, allow_restart=False, force=False):
     journal_append("reload_failed", uid, error=str(info.get("error"))[:200])
     ok2, info2 = wd_api_switch(uid)
     if ok2:
+        try:
+            harvest_after_switch(uid, wait_s=3.0)
+        except Exception:
+            pass
         journal_append("done", uid, fallback="wd-api", secs=round(time.time() - t0, 1))
         return True, dict(info2, fallback="wd-api", secs=round(time.time() - t0, 1))
     if allow_restart:
         log("两条无感路都失败，兜底重启客户端")
         if restart_wb():
+            try:
+                harvest_after_switch(uid, wait_s=8.0)
+            except Exception:
+                pass
             journal_append("done", uid, fallback="restart-wb", secs=round(time.time() - t0, 1))
             return True, {"uid": uid, "mode": "restart-wb", "secs": round(time.time() - t0, 1)}
     journal_append("abort", uid, stage="all_paths",
@@ -3741,6 +3801,243 @@ def update_backup_auth(uid, new_auth, expect_sha=None):
     return True
 
 
+# ---------------------------------------------------------------- 客户端新票回收
+#
+# 事故模型（2026-12-17 实测取证，不是猜的）：
+#   切号 = 把快照字节写进登录位 → WB reload → WB 自己 auth:login，拿登录位里的
+#   refresh_token 去换新票。上游 refresh 是「一次一换」，旧 refresh 当场 revoked。
+#   WB 换出来的新票只会落在它自己写的地方（登录位 / .prev / .bak-*），从来不回流
+#   accounts/<uid>.info。于是快照永远停在切号那一刻的旧 refresh，下一轮 probe 或
+#   refresh 就是 HTTP 401 code 12153 "invalid_grant: refresh token revoked"，
+#   面板再把它标成「快照登录态被服务端注销」—— 号是活的，死的是我们手里那张票。
+#
+#   铁证：12-17 20:31:36 切「新手机号」之前，workbuddy-desktop.info.prev 里躺着
+#   raymond 20:30:47 签发的新票（rt bd414af0f7），而 accounts/ef50ca27.info 还停在
+#   12-16 19:42（rt ce96084d93）。中间那 49 秒，客户端刚换出来的票被下一个人顶掉了。
+#
+# 治法：把「客户端写出来的每一份凭证」都当回收源，exp 比快照新就收进快照。
+#   边界三条，一条都不许松：
+#     1) 只写 data/accounts/，绝不写登录位（WB 5.12.3 见 storage_changed 就强制
+#        登出，写登录位等于亲手制造掉线，这里一步都不碰）；
+#     2) 候选必须 uid 命中已有快照，且 exp 严格更新，拿不到 exp 一律不收；
+#     3) 回写走 update_backup_auth 的 CAS，和 token 刷新共用 token:<uid> 键控锁，
+#        绝不覆盖别人刚刷新落盘的新票。
+
+HARVEST_FILE = os.path.join(DATA, "harvest.json")
+HARVEST_MIN_INTERVAL = 240
+_HARVEST = {"last_at": 0.0, "last_ok_at": 0.0, "adopted_total": 0,
+            "last_reason": "", "last_rows": []}
+_HARVEST_CACHE = {}
+_HARVEST_SIDE_RE = re.compile(r"^.+\.info(?:\.prev|\.(?:bak|retired|stale|logged-out)[-.].*)$")
+_HARVEST_SKIP_RE = re.compile(r"\.tmp-|\.tmp$", re.I)
+
+
+def _harvest_save():
+    try:
+        _atomic_write(HARVEST_FILE, json.dumps(_HARVEST, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+
+
+def harvest_sources():
+    """所有可能存着「客户端新票」的文件：登录位主文件 + .prev + .bak-* + 切号快照。"""
+    out = []
+    try:
+        dirs = auth_dirs()
+    except Exception:
+        dirs = []
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except Exception:
+            continue
+        for n in names:
+            if _HARVEST_SKIP_RE.search(n):
+                continue
+            if n.endswith(".info") or _HARVEST_SIDE_RE.match(n):
+                out.append(os.path.join(d, n))
+    try:
+        for sid in os.listdir(SNAPSHOT_DIR):
+            p = os.path.join(SNAPSHOT_DIR, sid, "auth.info")
+            if os.path.isfile(p):
+                out.append(p)
+    except Exception:
+        pass
+    return out
+
+
+def _harvest_read(path):
+    """读一份文件里的 (uid, auth, exp)；不是登录位/解不开返回 None。按 mtime+size 缓存。"""
+    try:
+        st = os.stat(path)
+    except Exception:
+        return None
+    ck = (st.st_mtime, st.st_size)
+    hit = _HARVEST_CACHE.get(path)
+    if hit and hit.get("ck") == ck:
+        return hit.get("val")
+    val = None
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if len(raw) >= SNAPSHOT_MIN_BYTES:
+            obj = json.loads(raw.decode("utf-8"))
+            u = str(((obj or {}).get("account") or {}).get("uid") or "")
+            plain = decrypt_tree(obj) or {}
+            auth = dict(plain.get("auth") or {})
+            if u and (_tv(auth, "accessToken", "access_token")
+                      or _tv(auth, "refreshToken", "refresh_token")):
+                val = {"uid": u, "auth": auth, "exp": _auth_exp_key({"auth": auth}),
+                       "mtime": st.st_mtime, "path": path}
+    except Exception:
+        val = None
+    _HARVEST_CACHE[path] = {"ck": ck, "val": val}
+    return val
+
+
+def _harvest_newer(a, b):
+    """a 的凭证是否比 b 新（先比 exp，拿不到 exp 退回文件 mtime）。"""
+    ea, eb = a.get("exp"), b.get("exp")
+    if ea and eb and ea[0] == eb[0]:
+        try:
+            return float(ea[1]) > float(eb[1])
+        except Exception:
+            return str(ea[1]) > str(eb[1])
+    if ea and not eb:
+        return True
+    if eb and not ea:
+        return False
+    return float(a.get("mtime") or 0) > float(b.get("mtime") or 0)
+
+
+def harvest_client_tokens(uid=None, dry_run=False, reason="", log_fn=None):
+    """把客户端新换出来的凭证收回 accounts/<uid>.info（只动快照，不碰登录位）。
+
+    返回 {"ok","adopted","rows","reason"}；dry_run=True 只报不写。
+    """
+    say = log_fn or log
+    want = str(uid or "")
+    have = set()
+    try:
+        have = set(list_backups())
+    except Exception:
+        pass
+    best = {}
+    for p in harvest_sources():
+        v = _harvest_read(p)
+        if not v:
+            continue
+        u = v["uid"]
+        if want and u != want:
+            continue
+        if u not in have:
+            # 没有快照的号不建盘：绝不把别号的票凭空写进库里
+            continue
+        cur = best.get(u)
+        if cur is None or _harvest_newer(v, cur):
+            best[u] = v
+    rows = []
+    adopted = 0
+    for u, v in best.items():
+        dst = backup_path(u)
+        try:
+            with open(dst, "rb") as f:
+                raw_b = f.read()
+            plain = decrypt_tree(json.loads(raw_b.decode("utf-8"))) or {}
+            cur_auth = dict(plain.get("auth") or {})
+        except Exception as e:
+            rows.append({"uid": u, "ok": False, "src": os.path.basename(v["path"]),
+                         "why": "快照解不开: %s" % str(e)[:80]})
+            continue
+        cur_exp = _auth_exp_key({"auth": cur_auth})
+        old_rt = _tv(cur_auth, "refreshToken", "refresh_token")
+        new_rt = _tv(v["auth"], "refreshToken", "refresh_token")
+        row = {"uid": u, "src": os.path.basename(v["path"]), "ok": False, "why": "",
+               "rt_old": old_rt[-8:], "rt_new": new_rt[-8:]}
+        if not v.get("exp"):
+            # 客户端那份取不到过期时间，没法判断新旧，宁可不收
+            continue
+        if cur_exp and not _harvest_newer(v, {"exp": cur_exp, "mtime": 0}):
+            continue
+        if old_rt and new_rt and old_rt == new_rt and cur_exp == v.get("exp"):
+            continue
+        if dry_run:
+            row.update({"ok": True, "why": "dry_run 待回收"})
+            rows.append(row)
+            continue
+        try:
+            with keyed_guard("token:%s" % u[:8], owner="harvest:%s" % u[:8], wait=15) as (got, why):
+                if not got:
+                    row.update({"why": "拿不到 token 锁（%s）" % why})
+                    rows.append(row)
+                    continue
+                update_backup_auth(u, v["auth"], expect_sha=hashlib.sha1(raw_b).hexdigest())
+            try:
+                update_meta(u, stale=False, stale_reason="", stale_at=0,
+                            tokenSrc=os.path.basename(v["path"]), tokenAt=int(time.time()))
+            except Exception:
+                pass
+            adopted += 1
+            row.update({"ok": True, "why": "已收回客户端新票（%s）" % (reason or "手动")})
+            say("回收新票 %s ← %s（rt %s → %s）"
+                % (u[:8], os.path.basename(v["path"]), old_rt[-8:] or "-", new_rt[-8:] or "-"))
+            try:
+                journal_append("harvest_token", u, src=os.path.basename(v["path"]),
+                               reason=reason or "manual", rt_old=old_rt[-8:], rt_new=new_rt[-8:])
+            except Exception:
+                pass
+        except StaleBackupError as e:
+            row.update({"why": "CAS 冲突（%s）" % str(e)[:100]})
+        except Exception as e:
+            row.update({"why": "%s: %s" % (type(e).__name__, str(e)[:100])})
+        rows.append(row)
+    now = time.time()
+    _HARVEST.update({"last_at": now, "last_reason": reason or "manual", "last_rows": rows[-40:]})
+    if adopted:
+        _HARVEST["last_ok_at"] = now
+        _HARVEST["adopted_total"] = int(_HARVEST.get("adopted_total") or 0) + adopted
+    if not dry_run:
+        _harvest_save()
+    return {"ok": True, "adopted": adopted, "rows": rows, "reason": reason or "manual"}
+
+
+def harvest_after_switch(uid, wait_s=6.0, log_fn=None):
+    """切号 reload 成功后等几秒，把 WB 刚换出来的新票收回该号快照。
+
+    为什么必须等：WB 读完登录位才去 auth:login，login 回来的新票要等它落盘。
+    等 6 秒是实测值（20:31:38 写登录位 → 20:31:47 切号返回，中间票已换完）。
+    """
+    say = log_fn or log
+    try:
+        if wait_s and float(wait_s) > 0:
+            time.sleep(float(wait_s))
+        r = harvest_client_tokens(uid=uid, reason="after_switch", log_fn=say)
+        if r.get("adopted"):
+            say("切号后已回收 %s 的客户端新票（%d 份）" % (str(uid)[:8], r["adopted"]))
+        return r
+    except Exception as e:
+        say("切号后回收新票异常（不影响切号结果）：%s: %s" % (type(e).__name__, str(e)[:100]))
+        return {"ok": False, "adopted": 0, "rows": [], "err": str(e)[:120]}
+
+
+def _harvest_last_at():
+    """跨进程节流依据：优先读落盘的 last_at（内存那份各进程各算，不算数）。"""
+    try:
+        with open(HARVEST_FILE, encoding="utf-8") as f:
+            return float((json.load(f) or {}).get("last_at") or 0)
+    except Exception:
+        return float(_HARVEST.get("last_at") or 0)
+
+
+def harvest_tick(interval_s=HARVEST_MIN_INTERVAL, force=False, log_fn=None):
+    """常驻钩子：每隔 interval_s 收一次客户端新票。闲置号被 WB 轮换后靠这个续命。"""
+    now = time.time()
+    last = max(_harvest_last_at(), float(_HARVEST.get("last_at") or 0))
+    if not force and (now - last) < float(interval_s):
+        return {"ok": True, "skipped": True, "adopted": 0, "rows": []}
+    return harvest_client_tokens(reason="tick", log_fn=log_fn)
+
+
 # ---- token 刷新单飞（P0）------------------------------------------------------
 # 事故模型：一批请求同时 401，wm_transport / guard / extras / 面板各调一次
 # ensure_fresh_token，几条线程拿同一个 refresh_token 并发去打 /token/refresh。
@@ -3838,7 +4135,39 @@ def ensure_fresh_token(uid, force=False, min_ttl_h=20):
                     log("拿不到 token 刷新锁（%s），本轮沿用现有 token：%s" % (key, why))
                     ok, tok, w2 = _token_now(uid, min_ttl_h)
                     return ok, tok, "" if ok else w2
-                return _refresh_with_cas(uid, force=force, min_ttl_h=min_ttl_h)
+                # selfheal v1 闸门（2026-12-19）：客户端在线时，反代/签到/额度这些旁路
+                # 一律不许自己打上游 refresh —— 上游 refresh_token 一次一换，谁先刷谁把另一方的
+                # 票顶成死票，客户端随即 401 → session_expired → 写 .logged-out → 502 no_account。
+                # 所以这里先收客户端产出的新票，收到就用；收不到就把「等客户端」如实返回。
+                try:
+                    if client_running() and not selfheal_cfg().get("d_allow_client_refresh"):
+                        try:
+                            harvest_client_tokens(reason="pre_refresh_gate")
+                        except Exception as he:
+                            log("闸门回收客户端票失败（%s）：%s" % (key, str(he)[:100]))
+                        okg, tokg, whyg = _token_now(uid, min_ttl_h)
+                        if okg and tokg:
+                            log("客户端在线，已用客户端票，不代刷（%s）" % key)
+                            return True, tokg, ""
+                        log("客户端在线且回收不到新鲜票，放弃代刷交回客户端（%s）：%s" % (key, whyg))
+                        return False, tokg or "", "客户端在线，等待客户端自行刷新（反代不代刷，避免顶掉客户端凭证）"
+                except Exception as e:
+                    log("代刷闸门判断异常，按原逻辑继续（%s）：%s: %s" % (key, type(e).__name__, str(e)[:100]))
+                okr, tokr, whyr = _refresh_with_cas(uid, force=force, min_ttl_h=min_ttl_h)
+                if okr and tokr and selfheal_cfg().get("B", True):
+                    # 代刷成功必须回流登录位，否则客户端下次启动拿着旧 rt 直接 401。
+                    # 放后台线程执行：此刻我们还攥着 token 锁，回写链路里也会碰同一把键控锁，
+                    # 同步调用会自己等自己。
+                    def _bg_push(_uid=uid):
+                        try:
+                            push_token_to_login_slot(_uid, reason="idle_refresh")
+                        except Exception as e2:
+                            log("代刷后回写登录位失败（%s）：%s" % (_uid[:8], str(e2)[:120]))
+                    try:
+                        threading.Thread(target=_bg_push, daemon=True).start()
+                    except Exception:
+                        pass
+                return okr, tokr, whyr
         except Exception as e:
             # 刷新层是凭证链路里最容易出岔子的一环（解密结构变化、CAS 冲突、
             # 锁模块异常……）。这里的任何异常都不许把上层取数 / 保活整批带崩：
@@ -5964,7 +6293,7 @@ def fetch_credits_many(uids, force=False, ttl=CREDIT_LIVE_TTL, concurrency=None,
             return u, {"uid": u, "from": "fail",
                        "err": "%s: %s" % (type(e).__name__, str(e)[:80])}
 
-    n = int(concurrency or cfg().get("credit_concurrency") or 4)
+    n = int(concurrency or cfg().get("credit_concurrency") or 8)
     n = max(1, min(n, len(todo)))
     if n <= 1:
         res = [_one_credit(u) for u in todo]
@@ -6570,6 +6899,593 @@ def maintenance_state():
             return json.load(f)
     except Exception:
         return {}
+
+
+# ============================================================ 自愈层 selfheal v1（2026-12-19）
+# 事故模型（已逐行取证）：
+#   上游 refresh_token 是一次一换的单链，relay 用 data/accounts/<uid>.info 里的 rt 自己刷新，
+#   客户端用登录位文件里的 rt 自己刷新。两边各持一份，谁先刷谁把对方手里的 rt 顶成死票：
+#     relay 先刷 → 客户端 401 → daemon 判 session_expired → 写 <name>.logged-out → relay 读不到 uid → 502 no_account
+#     客户端先刷 → relay 401 → 熔断 1800s
+#   再叠加 relay/guard 的自动切号写盘，就同时出现「掉线」和「界面账号被顶掉」两种现象。
+#
+# 治理原则（用户已授权 A/B/C 全开）：
+#   A  关闭任何非人工来源的自动切号（guard/auto/tick/rhythm 一律拒绝）
+#   B  客户端在线时 relay 绝不代刷；只有客户端离线且 AT 临近过期才代刷，代刷后回写登录位
+#      —— 注意：原作者红线是「平时绝不写登录位」（WB 5.12.3 检测 changed 强制登出），
+#         这里只在「rt 已经被代刷顶掉、客户端必然 401」这一种情况下写，是止损不是常态。
+#   C  掉线（登录位缺失/uid 空/被 logged-out 冻结）且备份票仍可用 → 自动恢复登录位
+SELFHEAL_FILE = os.path.join(DATA, "selfheal.json")
+SELFHEAL_STATE_FILE = os.path.join(DATA, "selfheal_state.json")
+SELFHEAL_JOURNAL = os.path.join(DATA, "selfheal_journal.jsonl")
+_RELAY_STATE_URL = "http://127.0.0.1:18793/relay_state"
+_SELFHEAL_DEFAULTS = {
+    "A": True,                    # 关掉自动切号
+    "B": True,                    # 代刷后回写登录位（且客户端在线时绝不代刷）
+    "C": True,                    # 掉线自动恢复登录位
+    "client_min_ttl_h": 0.0,      # 客户端在线时，relay 接受的最低 AT 剩余（0=只认未过期）
+    "idle_refresh_min_ttl_h": 6.0,  # 客户端离线时，剩余低于这个才允许代刷
+    "push_min_gap_s": 120,        # 同一 uid 回写登录位的节流
+    "probe_gap_s": 600,           # 恢复前体检上游的节流
+    "d_allow_client_refresh": False,  # D：客户端在线时也允许代刷（默认关；开了必然互踢掉线）
+    "updated_at": 0,
+}
+_SELFHEAL_LOCK = threading.RLock()
+_SELFHEAL_PUSH_AT = {}
+_SELFHEAL_PROBE_AT = {}
+
+
+def selfheal_cfg():
+    out = dict(_SELFHEAL_DEFAULTS)
+    try:
+        with open(SELFHEAL_FILE, encoding="utf-8") as f:
+            d = json.load(f) or {}
+        if isinstance(d, dict):
+            out.update({k: v for k, v in d.items() if k in _SELFHEAL_DEFAULTS})
+    except Exception:
+        pass
+    return out
+
+
+def selfheal_set(**kw):
+    """面板/命令行改开关：selfheal_set(A=False) 之类。"""
+    with _SELFHEAL_LOCK:
+        cur = selfheal_cfg()
+        for k in _SELFHEAL_DEFAULTS:
+            if k in kw and kw[k] is not None:
+                cur[k] = kw[k]
+        cur["updated_at"] = int(time.time())
+        try:
+            ensure_dirs()
+            _atomic_write(SELFHEAL_FILE, json.dumps(cur, ensure_ascii=False, indent=2))
+        except Exception as e:
+            log("[selfheal] 写 selfheal.json 失败：%s" % e)
+        return cur
+
+
+def client_running():
+    """客户端桌面进程是否在跑。只要它在跑，它就一定会自己刷 rt，relay 必须让位。"""
+    try:
+        return bool(_wb_processes())
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------------ 流式护栏
+# 2026-12-19 P0：流式响应一旦开始吐字节，账号就不能再被换掉。
+# 上游走的是 rotation（一次一换）凭据链，切号等于把当前活跃票作废，正在读的
+# 那一轮当场断；而且客户端已经把增量渲染出去了，切号救不回来，只会让这轮报废。
+# 标记落在 DATA 下的共享文件里：relay（server.py，独立进程）写，guard/watchdog 读，
+# 跨进程生效。多路并发用 sid 分槽，谁清的谁自己那槽。
+STREAM_GUARD_FILE = os.path.join(DATA, "stream_active.json")
+STREAM_GUARD_TTL = 600.0
+
+
+def _stream_marks():
+    try:
+        with open(STREAM_GUARD_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _stream_marks_write(d):
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        tmp = STREAM_GUARD_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, STREAM_GUARD_FILE)
+        return True
+    except Exception:
+        return False
+
+
+def mark_stream_active(sid=""):
+    """relay 开始吐流时打标：这期间拒绝一切自动切号。"""
+    key = str(sid or ("pid%d" % os.getpid()))[:64]
+    d = _stream_marks()
+    now = time.time()
+    for k in list(d.keys()):
+        try:
+            if now - float((d.get(k) or {}).get("at") or 0) > STREAM_GUARD_TTL:
+                d.pop(k, None)
+        except Exception:
+            d.pop(k, None)
+    d[key] = {"at": now, "pid": os.getpid()}
+    return _stream_marks_write(d)
+
+
+def clear_stream_active(sid=""):
+    """流结束（含异常断开）时清自己那槽，不清别人的。"""
+    key = str(sid or ("pid%d" % os.getpid()))[:64]
+    d = _stream_marks()
+    if key in d:
+        d.pop(key, None)
+    return _stream_marks_write(d)
+
+
+def stream_inflight(max_age=None):
+    """有没有正在吐的流；有则返回一条活的标记（过期的不算，进程已死的也不算）。
+
+    2026-12-19：relay 被强杀时来不及清标记，这里顺手按 pid 存活判定做残留回收，
+    否则一条残标记能把自动自愈挡到 TTL 到期。
+    """
+    ttl = float(max_age or STREAM_GUARD_TTL)
+    now = time.time()
+    live = {}
+    dirty = False
+    for k, v in (_stream_marks() or {}).items():
+        try:
+            at = float((v or {}).get("at") or 0)
+            pid = int((v or {}).get("pid") or 0)
+        except Exception:
+            dirty = True
+            continue
+        if now - at > ttl:
+            dirty = True
+            continue
+        if pid and not _pid_alive(pid):
+            dirty = True
+            continue
+        live[k] = v
+    if dirty:
+        _stream_marks_write(live)
+    if not live:
+        return None
+    k, v = sorted(live.items(), key=lambda x: -(float((x[1] or {}).get("at") or 0)))[0]
+    out = dict(v or {})
+    out["sid"] = k
+    out["count"] = len(live)
+    return out
+
+
+def auto_switch_allowed(source="auto"):
+    """A 开关：非人工来源的切号一律拒绝。
+
+    2026-12-19 加第二道闸（P0）：relay 正在流式输出时，自动切号也一律拒绝 ——
+    流已经开始就换不动了，换只换来一次断流。人工/面板来源不受这条限制。
+    """
+    src = str(source or "").strip().lower()
+    if src in ("manual", "user", "panel", "panel_click", "cli", "dsh"):
+        return True
+    if bool(selfheal_cfg().get("A", True)):
+        # 2026-12-19 修：A 的语义是「关掉自动切号」（_SELFHEAL_DEFAULTS 注释、guard 侧的
+        # 报错文案、面板标签都是这个意思），但这里原来写成了 `if not A: return False`，
+        # 等于 A=True 反而放行——实测 A=True 时 auto/rhythm 全部被允许切号，等于这道闸从来没关上。
+        # 现在按语义改成：A=True 一律拒绝非人工来源，人工/面板/命令行照常放行。
+        try:
+            _selfheal_journal("switch_blocked_a", "", source=src)
+        except Exception:
+            pass
+        log("拒绝自动切号（source=%s）：自愈开关 A 生效，非人工来源不切号" % src)
+        return False
+    inf = stream_inflight()
+    if inf:
+        log("拒绝自动切号（source=%s）：relay 正在流式输出（sid=%s，并行 %d 路），等这轮吐完再说"
+            % (src, str(inf.get("sid") or "-")[:24], int(inf.get("count") or 1)))
+        try:
+            _selfheal_journal("switch_blocked_stream", "",
+                              source=src, sid=str(inf.get("sid") or "")[:24])
+        except Exception:
+            pass
+        return False
+    return True
+
+
+def _selfheal_journal(phase, uid="", **kw):
+    try:
+        line = {"at": int(time.time()),
+                "at_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "phase": str(phase), "uid": str(uid or "")[:8]}
+        line.update(kw)
+        os.makedirs(DATA, exist_ok=True)
+        with open(SELFHEAL_JOURNAL, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ relay 取票
+def token_for_relay(uid, force=False):
+    """relay 专用取票路径（替代直接调 ensure_fresh_token）。
+
+    优先级：
+      1) 备份库里现成且未过期的 AT —— 直接用，不产生任何刷新
+      2) 回收一次客户端新票（harvest 只读登录位/客户端旁证，写 accounts/，不动登录位）
+      3) 客户端在线 → 到此为止，绝不代刷（代刷就是把客户端顶下线的那个动作）
+      4) 客户端离线且 AT 剩余 < idle_refresh_min_ttl_h → 代刷一次，成功后回写登录位
+    """
+    uid = str(uid or "").strip()
+    if not uid:
+        return False, "", "缺少 uid"
+    c = selfheal_cfg()
+    ok, tok, why = _token_now(uid, min_ttl_h=float(c.get("client_min_ttl_h") or 0))
+    if ok and tok and not force:
+        return True, tok, ""
+    try:
+        hv = harvest_client_tokens(reason="relay_need", log_fn=log) or {}
+        if hv.get("adopted"):
+            log("[selfheal] relay 取票时回收客户端新票 %s 条" % hv.get("adopted"))
+            _selfheal_journal("relay_harvest", uid, adopted=hv.get("adopted"))
+    except Exception as e:
+        log("[selfheal] harvest 失败（忽略）：%s: %s" % (type(e).__name__, str(e)[:120]))
+    ok, tok, why = _token_now(uid, min_ttl_h=float(c.get("client_min_ttl_h") or 0))
+    if ok and tok and not force:
+        return True, tok, ""
+    if client_running():
+        _selfheal_journal("relay_need_client", uid, why=str(why or "")[:80])
+        return False, "", "客户端在线，等客户端自己刷新（relay 不代刷，避免顶掉客户端凭证）：%s" % (why or "凭证临期")
+    ok, tok, why = _token_now(uid, min_ttl_h=float(c.get("idle_refresh_min_ttl_h") or 6))
+    if ok and tok and not force:
+        return True, tok, ""
+    if not c.get("B", True):
+        return (True, tok, "") if tok else (False, "", why or "凭证不可用（B 关闭，不代刷）")
+    ok2, tok2, why2 = ensure_fresh_token(uid, force=bool(force))
+    if ok2 and tok2:
+        _selfheal_journal("relay_idle_refresh", uid, why=str(why or "")[:60])
+        try:
+            r = push_token_to_login_slot(uid, reason="idle_refresh")
+            if not r.get("ok"):
+                log("[selfheal] 代刷后回写登录位未完成：%s" % str(r.get("why"))[:140])
+        except Exception as e:
+            log("[selfheal] 代刷后回写登录位异常：%s: %s" % (type(e).__name__, str(e)[:140]))
+        return True, tok2, ""
+    return False, "", why2 or why or "凭证不可用"
+
+
+# ------------------------------------------------------------------ 回写登录位
+def _push_cas_check(uid):
+    """回写前的真 CAS：登录位上的票是否已经比备份新。
+
+    2026-12-19 P0 落地。老实现只有「登录位 uid 一致」这一道（写进去别顶别人的号），
+    但同号也有先后：客户端自己刚用 refresh 换过票、登录位已经是更新的一代，
+    这时拿备份旧票覆盖就是顶掉它刚换到手的票。上游是 rotation（一次一换），
+    旧票一写、客户端手上的新票就被判重放 → 吊销活跃票 → 当场掉线。
+    判据：同 uid + rt 不同 + 登录位 exp 不早于备份 exp。读不到就一律不跳，交原逻辑兜底。
+    返回 {"skip":bool,"why":str,...}。
+    """
+    out = {"skip": False, "why": "", "login_rt": "", "backup_rt": "",
+           "login_exp": None, "backup_exp": None}
+    uid = str(uid or "")
+    if not uid:
+        return out
+    try:
+        lplain = decrypt_tree(read_raw(auth_file())) or {}
+        if not isinstance(lplain, dict):
+            lplain = {}
+        luid = str(((lplain or {}).get("account") or {}).get("uid") or "")
+        lauth = dict((lplain or {}).get("auth") or {})
+        lrt = _tv(lauth, "refreshToken", "refresh_token")
+        lexp = _auth_exp_key(lplain)
+    except Exception as e:
+        out["why"] = "读登录位失败（%s）" % type(e).__name__
+        return out
+    if not luid or luid != uid:
+        return out
+    try:
+        bplain = decrypt_tree(read_raw(backup_path(uid))) or {}
+        if not isinstance(bplain, dict):
+            bplain = {}
+        bauth = dict((bplain or {}).get("auth") or {})
+        brt = _tv(bauth, "refreshToken", "refresh_token")
+        bexp = _auth_exp_key(bplain)
+    except Exception as e:
+        out["why"] = "读备份失败（%s）" % type(e).__name__
+        return out
+    out.update({"login_rt": (lrt or "")[-8:], "backup_rt": (brt or "")[-8:],
+                "login_exp": lexp, "backup_exp": bexp})
+    if not lrt or not brt or lrt == brt:
+        return out
+    newer = False
+    if lexp and bexp and lexp[0] == bexp[0]:
+        try:
+            newer = float(lexp[1]) >= float(bexp[1])
+        except Exception:
+            newer = str(lexp[1]) >= str(bexp[1])
+    elif lexp and not bexp:
+        newer = True
+    if newer:
+        out["skip"] = True
+        out["why"] = ("登录位已是最新一代票（rt …%s exp=%s ≥ 备份 …%s exp=%s），"
+                      "客户端刚自己刷过，覆盖等于顶掉它的新票"
+                      % (out["login_rt"], lexp[1] if lexp else "-",
+                         out["backup_rt"], bexp[1] if bexp else "-"))
+    return out
+
+
+def push_token_to_login_slot(uid, reason="", min_gap=None, force=False):
+    """把备份里最新的票写回登录位。
+
+    只在「登录位当前就是这个 uid」时才写：登录位是别的号时写进去就是顶号，绝对不干。
+    写前留快照、写前清掉 logged-out 冻结标记（客户端是标记优先语义），写后记账。
+    """
+    uid = str(uid or "").strip()
+    if not uid:
+        return {"ok": False, "why": "缺少 uid"}
+    c = selfheal_cfg()
+    if not c.get("B", True) and not force:
+        return {"ok": False, "why": "B 开关关闭"}
+    try:
+        cur = current_uid()
+    except Exception:
+        cur = ""
+    if cur and cur != uid:
+        return {"ok": False, "why": "登录位是别的号（%s），拒绝覆盖" % cur[:8]}
+    gap = float(min_gap if min_gap is not None else (c.get("push_min_gap_s") or 120))
+    now = time.time()
+    if not force and (now - float(_SELFHEAL_PUSH_AT.get(uid) or 0)) < gap:
+        return {"ok": True, "skipped": True, "why": "节流中"}
+    with switch_guard("selfheal_push:%s" % uid[:8]) as (got, why):
+        if not got:
+            return {"ok": False, "busy": True, "why": why}
+        # 2026-12-19 P0：真 CAS。回写前比对「登录位上的票」与「备份里的票」：
+        # 同 uid、rt 不同、且登录位 exp >= 备份 exp，说明客户端自己刚刷出了更新的一代票。
+        # 这时再拿备份旧票覆盖，就是顶掉客户端刚换到手的票 —— 上游 rotation（一次一换）
+        # 会吊销活跃票，客户端当场掉线、还可能触发风控。所以直接放弃本次回写。
+        cas = _push_cas_check(uid)
+        if cas.get("skip"):
+            _selfheal_journal("push_skip_newer", uid, why=str(cas.get("why") or "")[:80],
+                              reason=str(reason or "")[:40])
+            log("[selfheal] 跳过回写 %s：%s" % (uid[:8], cas.get("why")))
+            return {"ok": True, "skipped": True, "why": cas.get("why"), "cas": cas}
+        snap = {}
+        try:
+            snap = snapshot_auth(uid, tag="selfheal_push", why="代刷后回写登录位") or {}
+        except Exception as e:
+            snap = {"error": "%s: %s" % (type(e).__name__, str(e)[:100])}
+        try:
+            retire_logout_marker()
+        except Exception as e:
+            log("[selfheal] 清登出标记失败（忽略继续）：%s: %s" % (type(e).__name__, str(e)[:100]))
+        try:
+            write_login_from_backup(uid, force=False, probe=False)
+        except Exception as e:
+            msg = "%s: %s" % (type(e).__name__, str(e)[:180])
+            _selfheal_journal("push_fail", uid, why=msg, reason=str(reason or "")[:40])
+            log("[selfheal] 回写登录位失败：%s" % msg)
+            return {"ok": False, "why": msg, "snapshot": snap}
+        _SELFHEAL_PUSH_AT[uid] = time.time()
+        _selfheal_journal("push_back", uid, reason=str(reason or "")[:40],
+                          snapshot=str((snap or {}).get("snap_id") or "")[:40])
+        log("[selfheal] 已把 %s 的最新票回写登录位（reason=%s）" % (uid[:8], reason or "-"))
+        return {"ok": True, "snapshot": snap}
+
+
+# ------------------------------------------------------------------ 身份快照
+def _relay_state_http(timeout=2.5):
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(_RELAY_STATE_URL, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+
+
+def identity_snapshot(deep=False):
+    """五方身份快照：登录位 / 备份库 / 客户端进程 / relay / 冻结标记 / 迁移状态。"""
+    out = {"at": int(time.time()),
+           "at_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+           "client_running": client_running(),
+           "client_version": "",
+           "login": {}, "backup": {}, "relay": {}, "markers": {}, "dirs": [],
+           "verdict": "", "actions": []}
+    try:
+        out["client_version"] = wb_running_version(refresh=True) or ""
+    except Exception:
+        pass
+    # 登录位
+    try:
+        lf = auth_file()
+        out["login"]["path"] = lf
+        out["login"]["exists"] = os.path.exists(lf) if lf else False
+        out["login"]["uid"] = ""
+        out["login"]["exp"] = 0
+        out["login"]["mtime"] = 0
+        if lf and os.path.exists(lf):
+            out["login"]["mtime"] = int(os.path.getmtime(lf))
+            raw = read_raw(lf)
+            acc = (raw or {}).get("account") or {}
+            out["login"]["uid"] = str(acc.get("uid") or "")
+            auth = (raw or {}).get("auth") or {}
+            out["login"]["exp"] = _norm_ts(auth.get("expiresAt") or auth.get("expires_at")) or 0
+            out["login"]["rt_exp"] = _norm_ts(auth.get("refreshExpiresAt")) or 0
+    except Exception as e:
+        out["login"]["error"] = "%s: %s" % (type(e).__name__, str(e)[:100])
+    # 备份库
+    uid = out["login"].get("uid") or ""
+    out["backup"]["uid"] = uid
+    if uid:
+        try:
+            bp = backup_path(uid)
+            out["backup"]["path"] = bp
+            out["backup"]["exists"] = os.path.exists(bp)
+            out["backup"]["exp"] = 0
+            out["backup"]["mtime"] = 0
+            if os.path.exists(bp):
+                out["backup"]["mtime"] = int(os.path.getmtime(bp))
+                plain = decrypt_tree(read_raw(bp)) or {}
+                auth = dict(plain.get("auth") or {})
+                out["backup"]["exp"] = _norm_ts(auth.get("expiresAt") or auth.get("expires_at")) or 0
+                out["backup"]["rt_exp"] = _norm_ts(auth.get("refreshExpiresAt")) or 0
+                out["backup"]["lastRefresh"] = int(auth.get("lastRefreshTime") or 0)
+        except Exception as e:
+            out["backup"]["error"] = "%s: %s" % (type(e).__name__, str(e)[:100])
+    # 冻结标记
+    try:
+        mk = logout_marker_state()
+        out["markers"]["logged_out"] = bool(mk.get("exists"))
+        out["markers"]["size"] = mk.get("size") or 0
+    except Exception as e:
+        out["markers"]["error"] = str(e)[:80]
+    try:
+        out["dirs"] = auth_dirs_state()
+    except Exception:
+        pass
+    # relay
+    if deep:
+        st = _relay_state_http()
+        out["relay"] = {"uid": str((st or {}).get("uid") or "")[:8],
+                        "error": (st or {}).get("error") or "",
+                        "auth_file": str(((st or {}).get("auth") or {}).get("file") or "")}
+    return out
+
+
+def _pick_recover_uid():
+    """决定掉线后该恢复哪个号：优先 meta 里 fresh 且最近刷新的快照。"""
+    try:
+        rows = list_accounts() or []
+    except Exception:
+        return ""
+    best, best_exp = "", 0
+    for r in rows:
+        try:
+            if r.get("stale"):
+                continue
+            exp = int(r.get("expiresAt") or 0)
+            if exp > best_exp and r.get("uid"):
+                best, best_exp = r["uid"], exp
+        except Exception:
+            continue
+    return best
+
+
+# ------------------------------------------------------------------ 自愈主循环
+def selfheal_tick(deep=True, log_fn=None):
+    """一次自愈巡检。返回 {ok, verdict, actions, snapshot}，动作全部记账。"""
+    lg = log_fn or log
+    c = selfheal_cfg()
+    snap = identity_snapshot(deep=deep)
+    actions = []
+    login = snap.get("login") or {}
+    backup = snap.get("backup") or {}
+    uid = login.get("uid") or ""
+    login_ok = bool(login.get("exists")) and bool(uid)
+
+    # ---- 1) 登录位缺失/读不出 uid：典型的 502 no_account 现场 → C 自愈
+    if not login_ok:
+        if not c.get("C", True):
+            actions.append({"action": "noop", "why": "登录位不可用，C 开关关闭"})
+        else:
+            rec = _pick_recover_uid()
+            if not rec:
+                actions.append({"action": "noop", "why": "登录位不可用且没有可用快照"})
+            else:
+                probe_ok, pw = True, "未体检"
+                now = time.time()
+                if (now - float(_SELFHEAL_PROBE_AT.get(rec) or 0)) > float(c.get("probe_gap_s") or 600):
+                    try:
+                        pr = probe_backup_token(rec) or {}
+                        _SELFHEAL_PROBE_AT[rec] = now
+                        probe_ok = pr.get("alive") is not False
+                        pw = str(pr.get("msg") or "")[:80]
+                    except Exception as e:
+                        probe_ok, pw = True, "体检异常(%s)" % type(e).__name__
+                if probe_ok:
+                    try:
+                        retire_logout_marker()
+                    except Exception:
+                        pass
+                    try:
+                        write_login_from_backup(rec, force=False, probe=False)
+                        actions.append({"action": "restore_login", "uid": rec[:8], "why": pw})
+                        _selfheal_journal("restore_login", rec, why=pw)
+                        lg("[selfheal] 登录位不可用 → 已从备份恢复 %s（%s）" % (rec[:8], pw))
+                    except Exception as e:
+                        actions.append({"action": "restore_fail", "uid": rec[:8],
+                                        "why": "%s: %s" % (type(e).__name__, str(e)[:140])})
+                else:
+                    actions.append({"action": "noop", "uid": rec[:8],
+                                    "why": "快照登录态已死（%s），不写回，等重新登录" % pw})
+        snap["actions"] = actions
+        snap["verdict"] = "login_slot_broken"
+        return {"ok": not any(a["action"].endswith("fail") for a in actions),
+                "verdict": snap["verdict"], "actions": actions, "snapshot": snap}
+
+    # ---- 2) 登录位正常，但备份里没有这个号 → 立刻备份，避免「切过去没票可用」
+    if not backup.get("exists"):
+        try:
+            r = backup_current()
+            actions.append({"action": "backup_current", "uid": uid[:8], "why": str(r)[:80]})
+            _selfheal_journal("backup_current", uid)
+            lg("[selfheal] 登录位有号但备份缺失 → 已补备份 %s" % uid[:8])
+        except Exception as e:
+            actions.append({"action": "backup_fail", "why": "%s: %s" % (type(e).__name__, str(e)[:120])})
+
+    # ---- 3) 被 logged-out 冻结，但备份票还新鲜 → 解冻恢复（客户端标记优先语义）
+    if snap["markers"].get("logged_out") and c.get("C", True):
+        bexp = int(backup.get("exp") or 0)
+        lext = int(login.get("exp") or 0)
+        if bexp and bexp > int(time.time() * 1000) and bexp >= lext:
+            try:
+                retire_logout_marker()
+                actions.append({"action": "clear_logout_marker", "uid": uid[:8],
+                                "why": "备份票未过期（exp=%s）" % bexp})
+                _selfheal_journal("clear_logout_marker", uid, exp=bexp)
+            except Exception as e:
+                actions.append({"action": "clear_marker_fail", "why": str(e)[:120]})
+
+    # ---- 4) 备份票比登录位新 → 说明被代刷过，回写登录位对齐（B）
+    bexp = int(backup.get("exp") or 0)
+    lexp = int(login.get("exp") or 0)
+    if c.get("B", True) and bexp and lexp and bexp > lexp + 60 * 1000:
+        r = push_token_to_login_slot(uid, reason="watchdog_align")
+        actions.append({"action": "align_push", "uid": uid[:8],
+                        "ok": bool(r.get("ok")), "why": str(r.get("why") or "")[:100]})
+
+    # ---- 5) 版本迁移：新目录已被 5.13.x 接管但首选名登录位缺失 → 双写补齐
+    try:
+        newd = _auth_dir_new()
+        if _has_migrated_marker(newd):
+            pref = _dir_preferred_name(newd)
+            if pref and not os.path.exists(os.path.join(newd, pref)):
+                lf = auth_file()
+                if lf and os.path.exists(lf):
+                    mirror_auth_file(lf, tag="selfheal_migrate", retire_marker=True)
+                    actions.append({"action": "mirror_migrate", "file": pref})
+                    _selfheal_journal("mirror_migrate", uid, file=pref)
+                    lg("[selfheal] 迁移目录缺 %s → 已镜像补齐" % pref)
+    except Exception as e:
+        actions.append({"action": "mirror_check_fail", "why": str(e)[:120]})
+
+    # ---- 6) relay 视角与登录位不一致 → 只告警不写盘
+    if deep and snap.get("relay", {}).get("uid") and uid:
+        if not uid.startswith(snap["relay"]["uid"]):
+            actions.append({"action": "warn_relay_uid", "login": uid[:8],
+                            "relay": snap["relay"]["uid"], "why": "relay 缓存 uid 与登录位不一致（下轮自动重读）"})
+
+    verdict = "healthy" if not [a for a in actions if "fail" in a["action"]] else "degraded"
+    snap["actions"] = actions
+    snap["verdict"] = verdict
+    try:
+        ensure_dirs()
+        _atomic_write(SELFHEAL_STATE_FILE, json.dumps(snap, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+    if actions and [a for a in actions if a["action"] not in ("warn_relay_uid",)]:
+        lg("[selfheal] %s %s" % (verdict, json.dumps(actions, ensure_ascii=False)[:400]))
+    return {"ok": verdict == "healthy", "verdict": verdict, "actions": actions, "snapshot": snap}
 
 
 if __name__ == "__main__":

@@ -2556,6 +2556,17 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in _quota_headers(hd).items():
             self.send_header(k, str(v))
         self.end_headers()
+        # 2026-12-19 P0：流式一旦开始吐字节，就不许再自动切号。
+        # 上游是 rotation 凭据链，切号=把当前活跃票作废，这一轮当场断；客户端已经把
+        # 增量渲染出去了，切也救不回来。标记落到 data/stream_active.json，guard /
+        # watchdog / 自愈 tick 都读同一个文件，跨进程生效；本流的 sid 记在自己身上，
+        # 关闭时只清自己那槽，不误清并发别的流。
+        try:
+            import workmom_core as _WM
+            self._stream_sid = "relay-%d-%d" % (os.getpid(), id(self))
+            _WM.mark_stream_active(self._stream_sid)
+        except Exception:
+            self._stream_sid = ""
 
     def do_OPTIONS(self):
         if self._guard():
@@ -2799,6 +2810,15 @@ class Handler(BaseHTTPRequestHandler):
     def _drop_direct(self, st):
         try:
             st.close()
+        except Exception:
+            pass
+        # 2026-12-19 P0：流关掉就立刻撤掉「不许切号」的标记，别让护栏多挡一秒。
+        try:
+            sid = getattr(self, "_stream_sid", "")
+            if sid:
+                import workmom_core as _WM
+                _WM.clear_stream_active(sid)
+                self._stream_sid = ""
         except Exception:
             pass
         with _DIRECT_LOCK:
@@ -3137,7 +3157,7 @@ def _watchdog():
         time.sleep(45)
 
 
-AUTH_WATCH_INTERVAL = 120
+AUTH_WATCH_INTERVAL = 60
 
 
 def _auth_watch_loop():
@@ -3155,6 +3175,16 @@ def _auth_watch_loop():
         try:
             if WM is not None and hasattr(WM, "auth_watch_tick"):
                 out = WM.auth_watch_tick() or {}
+            # 根治：同一把节拍器顺手把 WB 刚轮换出来的新票收回 accounts/。
+            # 闲置号不会有人去切它，全靠这里定期把客户端那份「更晚的票」收回来，
+            # 否则它的 refresh 一旦被 WB 用掉，我们手里的快照就成了死票。
+            if WM is not None and hasattr(WM, "harvest_tick"):
+                try:
+                    hv = WM.harvest_tick() or {}
+                    if hv.get("adopted"):
+                        _boot_log("[harvest] %s" % json.dumps(hv, ensure_ascii=False)[:300])
+                except Exception as e:
+                    _boot_log("[harvest] !! %s: %s" % (type(e).__name__, str(e)[:150]))
                 if out.get("changed") or out.get("backed_up"):
                     _boot_log("[authwatch] %s" % json.dumps(out, ensure_ascii=False)[:300])
         except Exception as e:

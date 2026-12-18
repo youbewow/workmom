@@ -17,6 +17,8 @@ sh.CurrentDirectory = base
 sh.Run q & "wscript.exe" & q & " " & q & base & "\run_relay.vbs" & q, 0, False
 WScript.Sleep 1500
 sh.Run q & "wscript.exe" & q & " " & q & base & "\run_guard.vbs" & q, 0, False
+WScript.Sleep 800
+sh.Run q & "wscript.exe" & q & " " & q & base & "\run_watchdog.vbs" & q, 0, False
 
 
 ' ---- helpers ----
