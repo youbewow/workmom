@@ -15,6 +15,7 @@
 - **`credit_concurrency` 默认 4 → 8**：压余额取数尾延迟。
 - **垫屏帧**：手动/boot 刷新先推一帧上次快照并带 `partial` 标记，前端只渲染、不解除「刷新中」，界面立刻有数看，真实数据随后覆盖。
 - **分段日志**：`[refresh] 分段 credits=… buddy=…`，下次再慢能直接看出钱花在哪一段。
+- **默认值三处对齐**：`config.example.json` 里 `buddy_ttl` 90→600、`credit_concurrency` 4→8，`buddy_snapshot()` 的兜底值同步为 600，避免新装用户照示例配置写回 90 又回到每轮白拉。
 
 三、实测（12 个账号，日志原文）
 

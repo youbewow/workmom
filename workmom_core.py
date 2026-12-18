@@ -6597,9 +6597,9 @@ def buddy_probe(uid, timeout=12):
 def buddy_snapshot(uid, force=False, ttl=None):
     """带缓存地取一个号的旅行状态；ttl 秒内直接复用。"""
     try:
-        ttl = int(ttl if ttl is not None else (cfg().get("buddy_ttl") or 90))
+        ttl = int(ttl if ttl is not None else (cfg().get("buddy_ttl") or 600))
     except Exception:
-        ttl = 90
+        ttl = 600
     store = _buddy_read()
     ent = dict(store.get(uid) or {})
     if (not force) and ent.get("at") and (int(time.time()) - int(ent["at"])) < ttl and ent.get("state"):
